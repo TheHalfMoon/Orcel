@@ -3,7 +3,7 @@
 //! processes, torn-write recovery, size bounds, anchors and redaction.
 
 use crate::anchor::{AnchorOutcome, Anchorer, UNANCHORED_NOTE};
-use crate::chain::forced::Collisions;
+use crate::chain::forced::{Collisions, Fault};
 use crate::chain::{
     move_aside, ChainError, ChainLink, ChainWriter, EventDraft, ASIDE_ATTEMPTS, MAX_EVENT_BYTES,
 };
@@ -1905,6 +1905,416 @@ fn chain_starting_over_keeps_what_the_holder_said() -> TestResult {
         }
         writer.append(draft(1)).map_err(|e| e.to_string())?;
     }
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+/// The new files prepared beside the chain in `dir`.
+fn staged_files(dir: &Path) -> Result<usize, String> {
+    let mut count = 0;
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let name = entry.map_err(|e| e.to_string())?.file_name();
+        count += usize::from(name.to_string_lossy().contains(".recovering-"));
+    }
+    Ok(count)
+}
+
+/// Replacing a file that fails (a full disk, say) at any step before the
+/// swap leaves everything as it was.
+#[test]
+fn chain_a_failed_replacement_changes_nothing() -> TestResult {
+    for (what, run) in MOVERS {
+        for step in ["kept", "staged"] {
+            let dir = sandbox("replace-failed")?;
+            let path = dir.join("audit-chain.jsonl");
+            write(&path, 3)?;
+            let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+            let fault = Fault::at(step, false);
+            assert!(matches!(run(&path), Err(ChainError::Io(_))), "{what}");
+            assert_eq!(std::fs::read(&path).map_err(|e| e.to_string())?, before);
+            assert_eq!(kept_files(&dir)?, Vec::<String>::new(), "{what} {step}");
+            assert_eq!(staged_files(&dir)?, 0, "{what} {step}");
+            drop(fault);
+            let (kept, _) = run(&path).map_err(|e| e.to_string())?;
+            assert_eq!(
+                std::fs::read(dir.join(kept)).map_err(|e| e.to_string())?,
+                before
+            );
+            assert_eq!(staged_files(&dir)?, 0);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+    Ok(())
+}
+
+/// A crash at any step before the swap leaves the old file at the chain's
+/// path: a writer goes on with it, or still refuses it if it was broken,
+/// instead of opening an unlinked first file, and a second run succeeds.
+#[test]
+fn chain_a_crash_while_replacing_never_leaves_no_chain() -> TestResult {
+    for (what, run) in MOVERS {
+        for step in ["kept", "staged"] {
+            for broken in [false, true] {
+                let case = format!("{what} {step} {broken}");
+                let dir = sandbox("replace-crash")?;
+                let path = dir.join("audit-chain.jsonl");
+                write(&path, 3)?;
+                let mut all = lines(&path)?;
+                if broken {
+                    all[2] = all[2].replace("\"n\":1", "\"n\":8");
+                    rewrite(&path, &all)?;
+                }
+                let fault = Fault::at(step, true);
+                let crashed = std::panic::catch_unwind(|| run(&path));
+                assert!(crashed.is_err(), "{case}");
+                drop(fault);
+                assert_eq!(lines(&path)?, all, "{case}: the old file is in place");
+                assert_eq!(write(&path, 1).is_err(), broken, "{case}");
+                let now = lines(&path)?;
+                assert_eq!(now[0], all[0], "{case}: the same file");
+                let (kept, file_id) = run(&path).map_err(|e| e.to_string())?;
+                assert_eq!(lines(&dir.join(&kept))?, now, "{case}: all of it is kept");
+                let opening = events(&path)?.remove(0);
+                assert_eq!(opening.digest, file_id);
+                assert_eq!(opening.detail["moved_aside"]["file"], kept.as_str());
+                let linked = opening.detail["previous_file_id"] != "none";
+                assert_eq!(linked, what == "moved", "{case}");
+                write(&path, 1)?;
+                let verdict = verify_file(&path).map_err(|e| e.to_string())?.verdict;
+                let expected = match what {
+                    "reset" => Verdict::ResetByOwner,
+                    _ => Verdict::Intact,
+                };
+                assert_eq!(verdict, expected, "{case}");
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// With no old file, a reset's new one appears whole or not at all.
+#[test]
+fn chain_a_reset_without_an_old_file_opens_one_whole_or_not_at_all() -> TestResult {
+    let dir = sandbox("reset-fresh")?;
+    let path = dir.join("audit-chain.jsonl");
+    let reset = || {
+        crate::open_after_reset(&path, ORCELD_LOG, json!({"event_digest": "d".repeat(64)}))
+            .map_err(|e| e.to_string())
+    };
+    let fault = Fault::at("staged", false);
+    assert!(reset().is_err());
+    assert!(!path.exists());
+    assert_eq!(staged_files(&dir)?, 0);
+    drop(fault);
+    let fault = Fault::at("staged", true);
+    assert!(std::panic::catch_unwind(reset).is_err());
+    assert!(!path.exists());
+    drop(fault);
+    let opened = reset()?;
+    assert_eq!(opened.moved_to, None);
+    assert_eq!(events(&path)?.remove(0).digest, opened.file_id);
+    assert_eq!(kept_files(&dir)?, Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+/// A file that appears where a reset found none is not replaced.
+#[test]
+fn chain_a_reset_without_an_old_file_replaces_none() -> TestResult {
+    let dir = sandbox("reset-appeared")?;
+    let path = dir.join("audit-chain.jsonl");
+    let appears = path.clone();
+    let fault = Fault::run("staged", move || std::fs::write(&appears, b"appeared"));
+    let reset = json!({"event_digest": "d".repeat(64)});
+    assert!(crate::open_after_reset(&path, ORCELD_LOG, reset).is_err());
+    drop(fault);
+    let now = std::fs::read(&path).map_err(|e| e.to_string())?;
+    assert_eq!(now, b"appeared");
+    assert_eq!(staged_files(&dir)?, 0);
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+/// The directory is synced after the swap, and an error there is reported
+/// as what it is: the new file is in place.
+#[test]
+fn chain_the_swap_is_synced_once_it_is_done() -> TestResult {
+    for (what, run) in MOVERS {
+        let dir = sandbox("swap-synced")?;
+        let path = dir.join("audit-chain.jsonl");
+        write(&path, 3)?;
+        let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let fault = Fault::at("swapped", false);
+        let error = run(&path).err().ok_or("a failed sync")?.to_string();
+        drop(fault);
+        assert!(
+            error.contains("put in place, but not synced"),
+            "{what}: {error}"
+        );
+        assert_eq!(staged_files(&dir)?, 0);
+        let kept = kept_files(&dir)?;
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            std::fs::read(dir.join(&kept[0])).map_err(|e| e.to_string())?,
+            before
+        );
+        assert_eq!(events(&path)?[0].detail["moved_aside"]["file"], kept[0]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    Ok(())
+}
+
+/// A read-only file is refused with the reason and the remedy, and nothing
+/// is moved or left behind.
+#[cfg(windows)]
+#[test]
+fn chain_a_read_only_file_is_refused_with_its_remedy() -> TestResult {
+    for (what, run) in MOVERS {
+        let dir = sandbox("replace-read-only")?;
+        let path = dir.join("audit-chain.jsonl");
+        write(&path, 3)?;
+        let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let writable = std::fs::metadata(&path)
+            .map_err(|e| e.to_string())?
+            .permissions();
+        let mut permissions = writable.clone();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).map_err(|e| e.to_string())?;
+        let error = run(&path).err().ok_or("read-only")?.to_string();
+        assert!(error.contains("read-only attribute"), "{what}: {error}");
+        assert_eq!(std::fs::read(&path).map_err(|e| e.to_string())?, before);
+        assert_eq!(kept_files(&dir)?, Vec::<String>::new());
+        assert_eq!(staged_files(&dir)?, 0);
+        std::fs::set_permissions(&path, writable).map_err(|e| e.to_string())?;
+        run(&path).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    Ok(())
+}
+
+/// A junction at the chain's path is there, and refused, also when it leads
+/// nowhere (one is made without the privilege a symbolic link takes).
+#[cfg(windows)]
+#[test]
+fn chain_a_junction_is_not_replaced_or_taken_for_a_missing_file() -> TestResult {
+    for (what, run) in MOVERS {
+        for exists in [true, false] {
+            let dir = sandbox("replace-junction")?;
+            let path = dir.join("audit-chain.jsonl");
+            let target = dir.join("elsewhere");
+            if exists {
+                std::fs::create_dir(&target).map_err(|e| e.to_string())?;
+            }
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([&path, &target])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .map_err(|e| e.to_string())?;
+            assert!(made.success());
+            let error = run(&path).err().ok_or("a junction")?.to_string();
+            assert!(error.contains("not a regular file"), "{what}: {error}");
+            assert!(std::fs::symlink_metadata(&path).is_ok());
+            assert_eq!(target.exists(), exists);
+            assert_eq!(staged_files(&dir)?, 0);
+            let _ = std::fs::remove_dir(&path);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+    Ok(())
+}
+
+/// A reader of the old file does not stop it being replaced, and reads on.
+#[test]
+fn chain_a_reader_of_the_old_file_does_not_stop_its_replacement() -> TestResult {
+    use std::io::Read as _;
+    for (what, run) in MOVERS {
+        let dir = sandbox("replace-read")?;
+        let path = dir.join("audit-chain.jsonl");
+        write(&path, 3)?;
+        let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let mut reader = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+        run(&path).map_err(|error| format!("{what}: {error}"))?;
+        let mut read = Vec::new();
+        reader.read_to_end(&mut read).map_err(|e| e.to_string())?;
+        assert_eq!(read, before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    Ok(())
+}
+
+/// Only a missing file is no chain file. Anything else at the path that is
+/// not a regular file is refused and left as it is.
+#[test]
+fn chain_only_a_regular_file_is_replaced() -> TestResult {
+    for (what, run) in MOVERS {
+        let dir = sandbox("replace-folder")?;
+        let path = dir.join("audit-chain.jsonl");
+        std::fs::create_dir(&path).map_err(|e| e.to_string())?;
+        let error = run(&path).err().ok_or("a directory is refused")?;
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "{what}: {error}"
+        );
+        assert!(path.is_dir());
+        #[cfg(unix)]
+        for exists in [true, false] {
+            let dir = sandbox("replace-link")?;
+            let path = dir.join("audit-chain.jsonl");
+            let target = dir.join("elsewhere.jsonl");
+            if exists {
+                write(&target, 2)?;
+            }
+            let before = std::fs::read(&target).ok();
+            std::os::unix::fs::symlink(&target, &path).map_err(|e| e.to_string())?;
+            let error = run(&path).err().ok_or("a link is refused")?;
+            assert!(
+                error.to_string().contains("not a regular file"),
+                "{what} {exists}: {error}"
+            );
+            assert_eq!(
+                std::fs::read_link(&path).map_err(|e| e.to_string())?,
+                target
+            );
+            assert_eq!(std::fs::read(&target).ok(), before);
+            assert_eq!(kept_files(&dir)?, Vec::<String>::new());
+            assert_eq!(staged_files(&dir)?, 0);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        assert_eq!(kept_files(&dir)?, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    Ok(())
+}
+
+/// The directory itself is synced: one that cannot be opened for that is
+/// found out, after the swap.
+#[cfg(unix)]
+#[test]
+fn chain_a_directory_that_cannot_be_synced_is_reported() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = sandbox("swap-unsynced")?;
+    let path = dir.join("audit-chain.jsonl");
+    let at = dir.clone();
+    let mode = move |mode| std::fs::set_permissions(&at, std::fs::Permissions::from_mode(mode));
+    let close = mode.clone();
+    let fault = Fault::run("staged", move || close(0o300));
+    let opened =
+        crate::open_after_reset(&path, ORCELD_LOG, json!({"event_digest": "d".repeat(64)}));
+    drop(fault);
+    let readable = std::fs::File::open(&dir).is_ok();
+    mode(0o700).map_err(|e| e.to_string())?;
+    // The superuser opens it all the same.
+    if !readable {
+        let error = opened.err().ok_or("a failed sync")?.to_string();
+        assert!(error.contains("put in place, but not synced"), "{error}");
+        assert_eq!(events(&path)?.len(), 1);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+/// Another file that takes the chain's path while it is being replaced is
+/// not replaced, and the one that was there stays kept.
+#[test]
+fn chain_a_file_that_took_the_path_is_not_replaced() -> TestResult {
+    for (what, run) in MOVERS {
+        for step in ["kept", "staged"] {
+            let dir = sandbox("path-taken")?;
+            let path = dir.join("audit-chain.jsonl");
+            write(&path, 3)?;
+            let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+            let (at, away) = (path.clone(), dir.join("away"));
+            let fault = Fault::run(step, move || {
+                std::fs::rename(&at, &away)?;
+                std::fs::write(&at, b"another")
+            });
+            let error = run(&path).err().ok_or("another file")?.to_string();
+            drop(fault);
+            assert!(error.contains("took the file's place"), "{what}: {error}");
+            let now = std::fs::read(&path).map_err(|e| e.to_string())?;
+            assert_eq!(now, b"another");
+            let kept = kept_files(&dir)?;
+            assert_eq!(kept.len(), 1, "{what} {step}");
+            let kept = std::fs::read(dir.join(&kept[0])).map_err(|e| e.to_string())?;
+            assert_eq!(kept, before);
+            assert_eq!(staged_files(&dir)?, 0);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+    Ok(())
+}
+
+/// A chain is not replaced through a junction on its path, which may lead
+/// elsewhere the next moment.
+#[cfg(windows)]
+#[test]
+fn chain_a_path_through_a_junction_is_refused() -> TestResult {
+    for (what, run) in MOVERS {
+        let dir = sandbox("junction-path")?;
+        let real = dir.join("real");
+        std::fs::create_dir(&real).map_err(|e| e.to_string())?;
+        write(&real.join("audit-chain.jsonl"), 2)?;
+        let before = lines(&real.join("audit-chain.jsonl"))?;
+        let link = dir.join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([&link, &real])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .map_err(|e| e.to_string())?;
+        assert!(made.success());
+        let error = run(&link.join("audit-chain.jsonl"))
+            .err()
+            .ok_or("a junction")?;
+        assert!(error.to_string().contains("real path"), "{what}: {error}");
+        assert_eq!(lines(&real.join("audit-chain.jsonl"))?, before);
+        assert_eq!(kept_files(&real)?, Vec::<String>::new());
+        assert_eq!(staged_files(&real)?, 0);
+        run(&real.join("audit-chain.jsonl")).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    Ok(())
+}
+
+/// A linked file that continues from the same seq, but from another record
+/// there, is refused, by a writer that verified the record and by one whose
+/// holder holds it.
+#[test]
+fn chain_a_link_to_another_record_at_the_same_seq_is_refused() -> TestResult {
+    let dir = sandbox("same-seq")?;
+    let path = dir.join("audit-chain.jsonl");
+    let verified = write(&path, 3)?;
+    let whole = events(&path)?;
+    let held = AnchorRef {
+        log: ORCELD_LOG.to_owned(),
+        file_id: whole[0].digest.clone(),
+        seq: 3,
+        digest: whole[3].digest.clone(),
+    };
+    let mut now = lines(&path)?;
+    now.truncate(3);
+    rewrite(&path, &now)?;
+    let other = ChainWriter::open(&path, ORCELD_LOG).map_err(|e| e.to_string())?;
+    other.append(draft(7)).map_err(|e| e.to_string())?;
+    let moved = move_aside(&path, ORCELD_LOG).map_err(|e| e.to_string())?;
+    let link = moved.link.ok_or("a link")?;
+    assert_eq!(
+        (link.previous_head_seq, link.previous_file_id),
+        (3, held.file_id.clone())
+    );
+    assert_ne!(link.previous_head_digest, held.digest);
+    refuses(&verified, &path, "records were dropped")?;
+    let (writer, _) = held_by(
+        &path,
+        Some(crate::HeldState {
+            anchor: Some(held),
+            reset: None,
+        }),
+    )?;
+    refuses(&writer, &path, "other than, the anchored record")?;
     let _ = std::fs::remove_dir_all(dir);
     Ok(())
 }

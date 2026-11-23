@@ -1,0 +1,601 @@
+//! Tests of `swap` (`cargo test -p orcel-platform swap`).
+
+use super::*;
+
+/// A directory with the file `name` ("one") and its lock.
+struct Dir {
+    dir: PathBuf,
+    lock_path: PathBuf,
+    lock: File,
+}
+
+impl Dir {
+    fn new(label: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "orcel-platform-swap-{label}-{}",
+            crate::files::unique_token()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("name"), b"one").expect("name");
+        Self::of(dir)
+    }
+
+    fn of(dir: PathBuf) -> Self {
+        let lock_path = dir.join("name.lock");
+        let lock = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&lock_path)
+            .expect("lock");
+        Self {
+            dir,
+            lock_path,
+            lock,
+        }
+    }
+
+    fn at(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    fn place(&self) -> Place {
+        Place::held(&self.lock, &self.lock_path, &self.at("name")).expect("place")
+    }
+
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(&self.dir)
+            .expect("dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn read(&self, name: &str) -> Vec<u8> {
+        std::fs::read(self.at(name)).expect(name)
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) {
+        std::fs::write(self.at(name), bytes).expect(name);
+    }
+
+    /// Moves what is at `name` away and puts another file there.
+    fn take(&self, name: &str) {
+        let away = self.at(&format!("{name}-away"));
+        std::fs::rename(self.at(name), away).expect("away");
+        self.write(name, b"taken");
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn old(place: &Place) -> File {
+    place.open().expect("open").expect("a file")
+}
+
+/// What a filesystem without hard links answers.
+fn no_hard_links(_: &File, _: &Path, _: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    let code = libc::ENOTSUP;
+    #[cfg(not(unix))]
+    let code = 1;
+    Err(io::Error::from_raw_os_error(code))
+}
+
+fn keep_copy(place: &Place, file: &File, to: &Path) -> io::Result<Kept> {
+    place.keep_with(file, to, no_hard_links, File::sync_all, sync_parent_dir)
+}
+
+type Keep = fn(&Place, &File, &Path) -> io::Result<Kept>;
+
+/// Both ways to keep a file: a hard link, and the copy a filesystem without
+/// hard links gets.
+const KEEPERS: [Keep; 2] = [Place::keep, keep_copy];
+
+#[test]
+fn a_file_is_kept_whole_and_where_it_is() {
+    for (index, keep) in KEEPERS.iter().enumerate() {
+        let dir = Dir::new("keep");
+        let place = dir.place();
+        let file = old(&place);
+        io::copy(&mut &file, &mut io::sink()).expect("read to its end");
+        let kept = keep(&place, &file, &dir.at("kept")).expect("keep");
+        assert_eq!(kept.linked.is_none(), index == 1);
+        assert_eq!(dir.read("name"), b"one");
+        assert_eq!(dir.read("kept"), b"one");
+        assert_eq!(dir.names(), ["kept", "name", "name.lock"]);
+        #[cfg(unix)]
+        if index == 1 {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.at("kept"))
+                .expect("meta")
+                .permissions();
+            assert_eq!(mode.mode() & 0o777, 0o600);
+        }
+        // Where the file is still in place, a link can be taken away.
+        kept.remove_spare();
+        assert_eq!(dir.at("kept").exists(), index == 1);
+        assert_eq!(dir.read("name"), b"one");
+        // Where it is replaced or gone, the kept one stays.
+        let kept = keep(&place, &file, &dir.at("only")).expect("keep");
+        dir.write("new", b"new");
+        std::fs::rename(dir.at("new"), dir.at("name")).expect("replaced");
+        kept.remove_spare();
+        assert_eq!(dir.read("only"), b"one");
+        let file = old(&place);
+        let kept = keep(&place, &file, &dir.at("gone")).expect("keep");
+        std::fs::remove_file(dir.at("name")).expect("gone");
+        kept.remove_spare();
+        assert_eq!(dir.read("gone"), b"new");
+        // Another file that took the kept name is not deleted.
+        dir.write("name", b"two");
+        let file = old(&place);
+        let kept = keep(&place, &file, &dir.at("swapped")).expect("keep");
+        dir.take("swapped");
+        kept.remove_spare();
+        assert_eq!(dir.read("swapped"), b"taken");
+    }
+}
+
+#[test]
+fn keeping_a_file_never_replaces_or_follows_what_is_there() {
+    for (index, keep) in KEEPERS.iter().enumerate() {
+        let dir = Dir::new("keep-taken");
+        let place = dir.place();
+        let file = old(&place);
+        dir.write("to", b"kept");
+        std::fs::create_dir(dir.at("folder")).expect("folder");
+        let mut targets = vec!["to"];
+        // A directory refuses a copy with another error on Windows.
+        if index == 0 || cfg!(unix) {
+            targets.push("folder");
+        }
+        #[cfg(unix)]
+        for (name, leads_to) in [("link", "to"), ("dangling", "nowhere")] {
+            std::os::unix::fs::symlink(dir.at(leads_to), dir.at(name)).expect("link");
+            targets.push(name);
+        }
+        for target in targets {
+            let error = keep(&place, &file, &dir.at(target)).expect_err("taken");
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "keep {index}");
+        }
+        assert_eq!(dir.read("to"), b"kept");
+        assert!(!dir.at("nowhere").exists());
+        assert_eq!(dir.read("name"), b"one");
+    }
+}
+
+/// Only a filesystem that has no hard links leads to a copy; any other
+/// failure to link keeps nothing.
+#[test]
+fn only_unsupported_hard_links_lead_to_a_copy() {
+    let dir = Dir::new("keep-link-error");
+    let place = dir.place();
+    let file = old(&place);
+    // Access denied, not found, disk full, too many links, I/O error.
+    #[cfg(windows)]
+    let others = [5, 2, 112, 1142, 1117];
+    #[cfg(unix)]
+    let others = [
+        libc::EACCES,
+        libc::ENOENT,
+        libc::ENOSPC,
+        libc::EMLINK,
+        libc::EIO,
+    ];
+    let others = others.map(io::Error::from_raw_os_error);
+    let unnumbered = [io::ErrorKind::Unsupported, io::ErrorKind::Other].map(io::Error::from);
+    for error in others.into_iter().chain(unnumbered) {
+        let expected = error.to_string();
+        let failed = place
+            .keep_with(
+                &file,
+                &dir.at("to"),
+                |_, _, _| Err(error),
+                File::sync_all,
+                |_| Ok(()),
+            )
+            .expect_err("the error");
+        assert_eq!(failed.to_string(), expected);
+        assert_eq!(dir.names(), ["name", "name.lock"], "{expected}");
+    }
+    #[cfg(windows)]
+    let unsupported = [1, 50];
+    #[cfg(target_os = "linux")]
+    let unsupported = [libc::EPERM, libc::ENOTSUP, libc::ENOSYS];
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let unsupported = [libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS];
+    for (index, code) in unsupported.into_iter().enumerate() {
+        let name = format!("copy-{index}");
+        let no_link = |_: &File, _: &Path, _: &Path| Err(io::Error::from_raw_os_error(code));
+        let kept = place
+            .keep_with(&file, &dir.at(&name), no_link, File::sync_all, |_| Ok(()))
+            .expect("a copy");
+        assert!(kept.linked.is_none());
+        assert_eq!(dir.read(&name), b"one", "{code}");
+    }
+}
+
+/// Another file that took the checked file's place is neither kept under the
+/// name nor copied.
+#[test]
+fn a_file_that_took_the_place_is_never_kept_or_copied() {
+    for (index, keep) in KEEPERS.iter().enumerate() {
+        let dir = Dir::new("keep-swapped");
+        let place = dir.place();
+        let file = old(&place);
+        dir.take("name");
+        match keep(&place, &file, &dir.at("to")) {
+            Ok(_) => assert_eq!(dir.read("to"), b"one", "keep {index}"),
+            Err(_) => assert!(!dir.at("to").exists(), "keep {index}"),
+        }
+        // Linking by name, as Unix does, is found out.
+        let by_name = |_: &File, from: &Path, to: &Path| std::fs::hard_link(from, to);
+        place
+            .keep_with(&file, &dir.at("to-2"), by_name, File::sync_all, |_| Ok(()))
+            .expect_err("another file");
+        assert!(!dir.at("to-2").exists());
+        assert_eq!(dir.read("name"), b"taken");
+    }
+}
+
+/// A copy or a new file is made where the lock is, not in a directory that
+/// took the place of that one.
+#[cfg(windows)]
+#[test]
+fn nothing_is_made_in_or_opened_from_another_directory() {
+    let dir = Dir::new("directory");
+    let place = dir.place();
+    let other = Dir::new("directory-other");
+    let file = old(&place);
+    assert!(keep_copy(&place, &file, &other.at("to")).is_err());
+    assert!(place.stage(&other.at("to")).is_err());
+    let elsewhere = Place {
+        path: other.at("name"),
+        directory: place.directory,
+    };
+    assert!(elsewhere.open().is_err());
+    assert_eq!(other.names(), ["name", "name.lock"]);
+    // And while the lock is held the directory keeps its name.
+    assert!(std::fs::rename(&dir.dir, dir.dir.with_extension("moved")).is_err());
+}
+
+/// The lock must have been opened at its very path.
+#[cfg(windows)]
+#[test]
+fn a_place_behind_a_junction_is_refused() {
+    let dir = Dir::new("junction");
+    let link = dir.dir.with_extension("link");
+    junction(&dir.dir, &link);
+    let through = Dir::of(link.clone());
+    let path = through.at("name");
+    let error = Place::held(&through.lock, &through.lock_path, &path).expect_err("a junction");
+    assert!(error.to_string().contains("real path"), "{error}");
+    let _ = std::fs::remove_dir(link);
+    // The way a path is written makes no difference.
+    let odd = PathBuf::from(dir.lock_path.to_string_lossy().to_uppercase());
+    Place::held(&dir.lock, &odd, &dir.at("name")).expect("another case");
+    let odd = dir.at(".").join("name.lock");
+    Place::held(&dir.lock, &odd, &dir.at("name")).expect("not normalized");
+}
+
+/// A link is never opened, whether it leads anywhere or not, nor is a
+/// directory; only a missing file is none.
+#[test]
+fn only_a_regular_file_is_opened() {
+    let dir = Dir::new("open");
+    let at = |name: &str| {
+        let mut place = dir.place();
+        place.path = dir.at(name);
+        place
+    };
+    assert!(at("missing").open().expect("none").is_none());
+    std::fs::create_dir(dir.at("folder")).expect("folder");
+    let mut refused = vec!["folder".to_owned()];
+    for target in ["name", "nowhere"] {
+        let link = format!("link-to-{target}");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.at(target), dir.at(&link)).expect("link");
+        // Without the privilege to make one there is nothing to test.
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(dir.at(target), dir.at(&link)).is_err() {
+            continue;
+        }
+        refused.push(link);
+    }
+    // Windows lets everyone make a junction. One that leads nowhere is there
+    // all the same.
+    #[cfg(windows)]
+    for target in ["folder", "nowhere"] {
+        let link = format!("junction-to-{target}");
+        junction(&dir.at(target), &dir.at(&link));
+        refused.push(link);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let pipe = dir.at("pipe");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).expect("name");
+        // SAFETY: the path is NUL-terminated and outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        refused.push("pipe".to_owned());
+        // A path that cannot be inspected is not a missing file.
+        assert!(at("name/chain").open().is_err());
+    }
+    for name in refused {
+        let error = at(&name).open().expect_err(&name);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name}: {error}");
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+    }
+}
+
+/// Nor when it takes the place of a regular file in the last moment.
+#[test]
+fn a_link_that_takes_the_place_is_not_followed() {
+    let dir = Dir::new("open-late");
+    dir.write("secret", b"secret");
+    let opened = dir.place().open_with(|| {
+        std::fs::rename(dir.at("name"), dir.at("away")).expect("away");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.at("secret"), dir.at("name")).expect("link");
+        // Without the privilege to make one, a junction has to do.
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(dir.at("secret"), dir.at("name")).is_err() {
+            junction(&dir.dir, &dir.at("name"));
+        }
+    });
+    assert!(opened.is_err());
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(dir.at("name")).expect("link");
+        dir.write("name", b"one");
+        let opened = dir.place().open_with(|| {
+            use std::os::unix::ffi::OsStrExt as _;
+            std::fs::remove_file(dir.at("name")).expect("gone");
+            let name = std::ffi::CString::new(dir.at("name").as_os_str().as_bytes()).expect("name");
+            // SAFETY: the path is NUL-terminated and outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        });
+        let error = opened.expect_err("a pipe, without waiting for it");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+}
+
+#[cfg(windows)]
+fn junction(target: &Path, link: &Path) {
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([link, target])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .expect("mklink");
+    assert!(status.success());
+    assert!(std::fs::symlink_metadata(link).is_ok());
+}
+
+/// Why a read-only file is not kept, and what to do about it.
+#[cfg(windows)]
+#[test]
+fn a_read_only_file_is_refused_with_its_remedy() {
+    let dir = Dir::new("read-only");
+    let place = dir.place();
+    let writable = std::fs::metadata(dir.at("name"))
+        .expect("meta")
+        .permissions();
+    let mut permissions = writable.clone();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(dir.at("name"), permissions).expect("read-only");
+    let error = place.open().expect_err("read-only");
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    for part in ["flush it to disk", "read-only attribute", "permissions"] {
+        assert!(error.to_string().contains(part), "{error}");
+    }
+    std::fs::set_permissions(dir.at("name"), writable).expect("writable");
+    old(&place);
+}
+
+/// A kept file's bytes are on disk before its new name is.
+#[test]
+fn a_kept_file_is_flushed_before_its_name() {
+    let dir = Dir::new("order");
+    let place = dir.place();
+    let file = old(&place);
+    let to = dir.at("to");
+    let steps = std::cell::RefCell::new(Vec::new());
+    let keep = |flushes: bool, syncs: bool| {
+        steps.take();
+        let done = |step, ok: bool| {
+            steps.borrow_mut().push(step);
+            assert!(to.exists(), "{step} comes after the link");
+            if ok {
+                Ok(())
+            } else {
+                Err(io::Error::other(step))
+            }
+        };
+        place.keep_with(
+            &file,
+            &to,
+            hard_link,
+            |_| done("flush", flushes),
+            |synced| {
+                assert_eq!(synced, to);
+                done("sync", syncs)
+            },
+        )
+    };
+    for (flushes, syncs, failed) in [(false, true, "flush"), (true, false, "sync")] {
+        let error = keep(flushes, syncs).expect_err("injected");
+        assert_eq!(error.to_string(), failed);
+        assert!(std::fs::symlink_metadata(&to).is_err(), "{failed}");
+    }
+    keep(true, true).expect("kept").remove_spare();
+    assert_eq!(steps.take(), ["flush", "sync"]);
+}
+
+/// A copy of a file that grew or shrank meanwhile is not the file.
+#[test]
+fn a_copy_of_a_file_that_changed_meanwhile_is_removed() {
+    let dir = Dir::new("changed");
+    let place = dir.place();
+    for now in ["one and more", "o"] {
+        dir.write("name", b"one");
+        let file = old(&place);
+        let error = place
+            .copy(&file, &dir.at("to"), || dir.write("name", now.as_bytes()))
+            .expect_err("changed");
+        assert!(error.to_string().contains("changed"), "{error}");
+        assert!(!dir.at("to").exists(), "{now}");
+        place
+            .copy(&file, &dir.at("to"), || {})
+            .expect("the next try");
+        assert_eq!(dir.read("to"), now.as_bytes());
+        std::fs::remove_file(dir.at("to")).expect("to");
+    }
+}
+
+fn staged(dir: &Dir, place: &Place) -> Staged {
+    let mut staged = place.stage(&dir.at("staged")).expect("stage");
+    staged.write(b"new").expect("write");
+    staged
+}
+
+#[test]
+fn a_swap_replaces_the_old_file_also_while_it_is_open() {
+    for open in [false, true] {
+        let dir = Dir::new("swap");
+        let place = dir.place();
+        let reader = open.then(|| File::open(dir.at("name")).expect("reader"));
+        let staged = staged(&dir, &place);
+        assert_eq!(dir.read("staged"), b"new");
+        place.swap(&staged, Some(old(&place))).expect("swap");
+        assert_eq!(dir.read("name"), b"new");
+        assert_eq!(dir.names(), ["name", "name.lock"]);
+        if let Some(mut reader) = reader {
+            use std::io::Read as _;
+            let mut read = Vec::new();
+            reader.read_to_end(&mut read).expect("read on");
+            assert_eq!(read, b"one");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.at("name"))
+                .expect("meta")
+                .permissions();
+            assert_eq!(mode.mode() & 0o777, 0o600);
+        }
+    }
+}
+
+#[test]
+fn a_swap_without_an_old_file_replaces_nothing() {
+    let dir = Dir::new("swap-fresh");
+    let place = dir.place();
+    let new = staged(&dir, &place);
+    let error = place.swap(&new, None).expect_err("taken");
+    assert!(!error.landed);
+    assert_eq!(error.error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(dir.read("name"), b"one");
+    std::fs::remove_file(dir.at("name")).expect("gone");
+    place.swap(&new, None).expect("swap");
+    assert_eq!(dir.read("name"), b"new");
+    assert_eq!(dir.names(), ["name", "name.lock"]);
+}
+
+/// The file that is replaced is the one that was kept.
+#[test]
+fn a_swap_replaces_no_other_file() {
+    let dir = Dir::new("swap-other");
+    let place = dir.place();
+    let file = old(&place);
+    let staged = staged(&dir, &place);
+    dir.take("name");
+    let error = place.swap(&staged, Some(file)).expect_err("another file");
+    assert!(!error.landed);
+    assert_eq!(dir.read("name"), b"taken");
+    staged.discard();
+    assert_eq!(dir.names(), ["name", "name-away", "name.lock"]);
+}
+
+/// What took the staged name is not put in place, and not deleted.
+#[test]
+fn a_swap_puts_no_other_file_in_place() {
+    let dir = Dir::new("swap-staged");
+    let place = dir.place();
+    let new = staged(&dir, &place);
+    dir.take("staged");
+    match place.swap(&new, Some(old(&place))) {
+        Ok(()) => assert_eq!(dir.read("name"), b"new"),
+        Err(error) => {
+            assert!(!error.landed);
+            assert_eq!(dir.read("name"), b"one");
+        }
+    }
+    assert_eq!(dir.read("staged"), b"taken");
+    let dir = Dir::new("discard-staged");
+    let place = dir.place();
+    let new = staged(&dir, &place);
+    dir.take("staged");
+    new.discard();
+    assert_eq!(dir.read("staged"), b"taken");
+}
+
+/// What took the place right after the rename is not taken for the new file.
+#[test]
+fn a_swap_is_checked_once_it_is_made() {
+    let dir = Dir::new("swap-landed");
+    let place = dir.place();
+    let staged = staged(&dir, &place);
+    let error = place
+        .swap_with(&staged, Some(old(&place)), || dir.take("name"))
+        .expect_err("another file");
+    assert!(error.landed);
+    assert_eq!(dir.read("name"), b"taken");
+}
+
+/// The handle-based calls on Windows take names longer than MAX_PATH, and
+/// stay in the file's directory whatever the current one is.
+#[cfg(windows)]
+#[test]
+fn a_long_path_is_kept_and_swapped() {
+    let top = Dir::new("long");
+    let mut deep = top.dir.clone();
+    while deep.as_os_str().len() < 300 {
+        deep.push("d".repeat(50));
+    }
+    std::fs::create_dir_all(&deep).expect("deep");
+    let dir = Dir::of(deep);
+    dir.write("name", b"one");
+    let place = dir.place();
+    let file = old(&place);
+    let kept = place.keep(&file, &dir.at("kept")).expect("keep");
+    let staged = staged(&dir, &place);
+    place.swap(&staged, Some(file)).expect("swap");
+    kept.remove_spare();
+    assert_eq!(dir.read("name"), b"new");
+    assert_eq!(dir.read("kept"), b"one");
+    assert_eq!(dir.names(), ["kept", "name", "name.lock"]);
+}
+
+/// The plain rename, which a filesystem without POSIX renames gets.
+#[cfg(windows)]
+#[test]
+fn the_plain_rename_replaces_only_when_told() {
+    use windows::Wdk::Storage::FileSystem::FileRenameInformation;
+    let dir = Dir::new("plain");
+    let place = dir.place();
+    let new = staged(&dir, &place);
+    let rename =
+        |flag| super::win::set_name(&new.file, FileRenameInformation, flag, &dir.at("name"));
+    let taken = rename(0).expect_err("taken");
+    assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(dir.read("name"), b"one");
+    rename(1).expect("replaced");
+    assert_eq!(dir.read("name"), b"new");
+}

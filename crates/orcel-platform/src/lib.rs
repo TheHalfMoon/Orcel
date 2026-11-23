@@ -9,6 +9,7 @@
 //! the registry and local IPC bind to: a pid with its start generation, the
 //! current user and login session, and the kernel-reported credentials of a
 //! local socket peer.
+//! `swap` replaces one file in its directory and keeps the old one.
 //! `signature` reports, for display only, who signed an executable image file.
 
 #[cfg(any(windows, test))]
@@ -23,6 +24,7 @@ pub mod process;
 pub mod session;
 pub mod signature;
 pub mod stores;
+pub mod swap;
 
 pub use paths::PlatformError;
 pub use peer::PeerIdentity;

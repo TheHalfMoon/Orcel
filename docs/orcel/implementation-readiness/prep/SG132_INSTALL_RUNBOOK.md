@@ -378,8 +378,12 @@ First try to keep the trail:
 1. `orceld audit-verify` (not elevated) says why. If the file is only broken (an edit, a torn tail, a cut),
    `orceld audit-move-aside` keeps it and opens a new file linked to its last verifiable record; the service
    accepts that continuation, no reset needed.
-2. If the original file still exists somewhere (a backup, the `.quarantine-*` files beside the chain),
-   restore it instead.
+   Both this and the reset below refuse a chain path that is a link or has a junction or a substituted drive
+   on it (use the real path), and a read-only file (clear the attribute). If either says the new file was put
+   in place but something failed after that, run `orceld audit-verify` before another try.
+2. If the original file still exists somewhere (a backup, the `audit-chain.jsonl.quarantine-*` files beside
+   the chain), restore it instead, with every client stopped. Start a client again only when
+   `orceld audit-verify`, with the authority service running, exits 0 (or 8, after a reset).
 
 Only when the file the service holds anchors of is gone for good, reset the anchor:
 
@@ -404,9 +408,21 @@ Only when the file the service holds anchors of is gone for good, reset the anch
    a pending reset can be reset again with the same checks and box, and the new reset replaces the old. Only that file is accepted: until its first anchor, the
    service refuses any other first file (one that does not name the reset record, or a long chain grown
    before it asked), and `orceld audit-verify` reports such a file as broken.
-7. Start your client again. `orceld audit-verify` now reports `reset_by_owner` (exit code 8), never a silent
-   `intact`, and names the reset record; the next anchors the service holds are of the new file. The abandoned
-   file stays refused by id.
+
+   A crash in the middle of `audit-move-aside` or of the reset leaves the old file or the new one at the chain
+   path, never neither, and beside it at most one `audit-chain.jsonl.recovering-*` file and one extra
+   `audit-chain.jsonl.quarantine-moved-*` or `audit-chain.jsonl.quarantine-reset-*` name. They stop neither
+   orceld nor another run, but both block `orcel state migrate` of that folder: it takes any `.recovering-*`
+   name for an interrupted write, and refuses a chain file with a second name. (The approval ledger has its
+   own `approval-history.jsonl.recovering-*` and `.quarantine-*` files: leave those alone here.) They are
+   evidence: with every client stopped, move them out of the state folder to a folder you keep. Never move a
+   name that a file's first record gives as `moved_aside.file`: `audit-verify` needs it. Delete a name only
+   when it is proven redundant: another hard link of the chain file or of a file you keep (`fsutil hardlink
+   list <name>` lists both names), or byte for byte the same as one you keep (`fc /b`). A second name of the
+   chain file blocks the migration wherever on the drive it is moved, so that one, proven, is deleted.
+7. Once `orceld audit-verify`, with the authority service running, exits 8, start your client again. It
+   reports `reset_by_owner` (exit code 8), never a silent `intact`, and names the reset record; the next
+   anchors the service holds are of the new file. The abandoned file stays refused by id.
 
 ## Update after a rebuild
 

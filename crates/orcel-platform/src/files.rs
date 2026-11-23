@@ -59,7 +59,8 @@ pub fn write_private_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// `to` and then loses `from`. An error there takes the link away again where
 /// the directory allows it (an append-only one does not, and the link stays);
 /// that error, or a crash in between, leaves the same file at both names,
-/// never at neither. A filesystem without hard links either fails closed.
+/// never at neither, where the directory can be synced. A filesystem without
+/// hard links either fails closed.
 pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -125,7 +126,6 @@ fn exclusive_rename_unsupported(error: &io::Error) -> bool {
 #[cfg(windows)]
 fn exclusive_rename(from: &Path, to: &Path) -> io::Result<()> {
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::WIN32_ERROR;
     use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
     let (from, to) = (verbatim(from)?, verbatim(to)?);
     // SAFETY: both paths are NUL-terminated and outlive the call.
@@ -136,17 +136,22 @@ fn exclusive_rename(from: &Path, to: &Path) -> io::Result<()> {
             MOVEFILE_WRITE_THROUGH,
         )
     }
-    // The windows crate's own conversion loses the error's kind.
-    .map_err(|error| match WIN32_ERROR::from_error(&error) {
+    .map_err(windows_error)
+}
+
+/// The windows crate's own conversion loses the error's kind.
+#[cfg(windows)]
+pub(crate) fn windows_error(error: windows::core::Error) -> io::Error {
+    match windows::Win32::Foundation::WIN32_ERROR::from_error(&error) {
         Some(code) => io::Error::from_raw_os_error(code.0 as i32),
         None => error.into(),
-    })
+    }
 }
 
 /// `path` as an absolute, NUL-terminated `\\?\` path, so a long one works as
 /// it does through `std::fs`.
 #[cfg(windows)]
-fn verbatim(path: &Path) -> io::Result<Vec<u16>> {
+pub(crate) fn verbatim(path: &Path) -> io::Result<Vec<u16>> {
     std::path::absolute(path).map(|path| verbatim_of(&path))
 }
 
@@ -213,9 +218,9 @@ fn remove_spare_name(from: &Path, to: &Path) {
     let _ = std::fs::remove_file(to);
 }
 
-/// Makes the names in `path`'s directory durable, where the filesystem can.
-#[cfg(any(test, not(windows)))]
-fn sync_parent_dir(path: &Path) -> io::Result<()> {
+/// Makes the names in `path`'s directory durable, where the filesystem can
+/// (on Windows the filesystem's own journal orders them).
+pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         let parent = path
@@ -531,12 +536,7 @@ mod tests {
         }
         let moves: [Move; 2] = [
             |from, to| {
-                link_then_unlink_with(
-                    from,
-                    to,
-                    |_| failed(),
-                    |_| Err(io::Error::other("unlinked before the sync")),
-                )
+                link_then_unlink_with(from, to, |_| failed(), |from| std::fs::remove_file(from))
             },
             |from, to| link_then_unlink_with(from, to, |_| Ok(()), |_| failed()),
         ];

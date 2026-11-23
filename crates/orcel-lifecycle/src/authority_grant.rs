@@ -544,17 +544,15 @@ pub fn run_anchor_reset(
     client.anchor_status(log).map_err(authority)
 }
 
-/// The opening record of the chain file at `chain`, as an anchor of
-/// orceld's log (seq 0, its own digest): what the owner CLI asks the service
-/// to hold right after a reset opened the file.
-pub fn opening_anchor(
-    chain: &std::path::Path,
-) -> Result<orcel_contracts::event::AnchorRef, LifecycleError> {
-    let report = orcel_audit::verify_file(chain)
-        .map_err(|error| LifecycleError::state(format!("read the chain: {error}")))?;
-    let file_id = report
-        .file_id
-        .ok_or_else(|| LifecycleError::state("the chain file has no opening record"))?;
+/// The opening record of the file `opened` ([`open_reset_chain`]'s answer)
+/// says it opened, as an anchor of orceld's log (seq 0, its own digest): what
+/// the owner CLI asks the service to hold right after. Never of whatever file
+/// is at the chain's path by then.
+pub fn opening_anchor(opened: &Value) -> Result<orcel_contracts::event::AnchorRef, LifecycleError> {
+    let file_id = opened["new_file_id"]
+        .as_str()
+        .ok_or_else(|| LifecycleError::state("no chain file was opened"))?
+        .to_owned();
     Ok(orcel_contracts::event::AnchorRef {
         log: orcel_audit::ORCELD_LOG.to_owned(),
         digest: file_id.clone(),
@@ -762,9 +760,16 @@ mod tests {
         let report = orcel_audit::verify_file(&chain).map_err(|e| e.to_string())?;
         assert_eq!(report.verdict, orcel_audit::Verdict::ResetByOwner);
         assert_eq!(
-            opening_anchor(&chain).map_err(|e| e.to_string())?.digest,
+            opening_anchor(&opened).map_err(|e| e.to_string())?.digest,
+            report.file_id.clone().unwrap_or_default()
+        );
+        // Not of whatever is at the path by then.
+        std::fs::write(&chain, "{}\n").map_err(|e| e.to_string())?;
+        assert_eq!(
+            opening_anchor(&opened).map_err(|e| e.to_string())?.file_id,
             opened["new_file_id"].as_str().unwrap_or_default()
         );
+        assert!(opening_anchor(&serde_json::json!({})).is_err());
         // Resumed (the service still reports the same reset): the file found
         // on disk is never kept, even the one this reset opened; it is moved
         // aside and a fresh file opens.

@@ -529,7 +529,7 @@ fn reset_anchor() -> Result<Output, LifecycleError> {
     // Anchor the new file's opening record now (the service accepts this
     // from the owner CLI in the reset state only), so no other file naming
     // the same reset can be adopted; orceld anchors it first otherwise.
-    let anchored = authority_grant::opening_anchor(&chain).and_then(|opening| {
+    let anchored = authority_grant::opening_anchor(&opened).and_then(|opening| {
         client
             .anchor(
                 &opening,
