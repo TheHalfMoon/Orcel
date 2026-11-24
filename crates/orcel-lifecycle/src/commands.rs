@@ -285,7 +285,12 @@ pub fn tunnel(args: &mut Args) -> Result<Output, LifecycleError> {
             // A current key that cannot be read (and so could not be put
             // back) refuses here, before anything changes.
             let platform = host_platform();
-            let renew = || config::renew_setup_id(&layout).map(drop);
+            let renew = || {
+                config::renew_setup_id(&layout)?;
+                // It was about the setup that is being replaced.
+                lifecycle::clear_host_refusal(&layout);
+                Ok(())
+            };
             let apply = || {
                 let previous_key = config::replace_runtime_key(&layout, &key)?;
                 // The old route is revoked before the new one is saved: a crash
@@ -1248,10 +1253,12 @@ pub fn rollback(args: &mut Args) -> Result<Output, LifecycleError> {
         "Rolled back from {} to {}{}.\n",
         report.from,
         report.to,
-        if report.restarted {
-            " and restarted"
-        } else {
-            "; the ChatGPT tunnel is not running, start it with `orcel start` if you use it"
+        match (report.restarted, report.stopped) {
+            (true, _) => " and restarted",
+            (false, true) =>
+                "; the ChatGPT tunnel was running and has been stopped, start it with `orcel start`",
+            (false, false) =>
+                "; the ChatGPT tunnel is not running, start it with `orcel start` if you use it",
         }
     );
     human.push_str(&start_menu_line(&report.start_menu));

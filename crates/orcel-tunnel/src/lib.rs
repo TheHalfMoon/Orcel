@@ -23,7 +23,11 @@ const SECRETISH: &[&str] = &[
 pub const LAUNCH_PIN_ARG: &str = "--launch-pin";
 
 /// What `orcel-tunnel run` says: a client it started would have no pin.
-pub const RUN_REFUSED: &str = "`orcel-tunnel run` does not start the tunnel client; use `orcel start`, which supervises it and pins its setup";
+pub const RUN_REFUSED: &str = if cfg!(windows) {
+    "`orcel-tunnel run` does not start the tunnel client; use `orcel start`, which supervises it and pins its setup"
+} else {
+    "`orcel-tunnel run` does not start the tunnel client; Orcel supervises it on Windows only, with `orcel start`"
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelConfig {

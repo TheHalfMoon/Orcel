@@ -81,6 +81,8 @@ pub struct UpdateReport {
 pub struct RollbackReport {
     pub from: String,
     pub to: String,
+    /// Whether something of the tunnel ran and was stopped for it.
+    pub stopped: bool,
     pub restarted: bool,
     pub start_menu: StartMenuChange,
 }
@@ -475,7 +477,7 @@ impl<'a> Updater<'a> {
     /// version even if the pointer and install record disagree.
     fn recover_pending(&self, marker: &UpdateMarker) -> Result<RollbackReport, LifecycleError> {
         let installer = self.installer();
-        stop_if_running(&self.layout)?;
+        let stopped = stop_if_running(&self.layout)?;
         // Refuse links and reparse points anywhere in the install tree before
         // reading or copying from a retained version directory.
         installer.protect_root()?;
@@ -543,6 +545,7 @@ impl<'a> Updater<'a> {
         Ok(RollbackReport {
             from: marker.to.clone(),
             to: marker.from.clone(),
+            stopped,
             restarted: false,
             start_menu,
         })
@@ -661,6 +664,7 @@ impl<'a> Updater<'a> {
         Ok(RollbackReport {
             from,
             to: previous,
+            stopped: was_running,
             restarted,
             start_menu,
         })
@@ -735,8 +739,12 @@ mod tests {
         refused(updater.rollback().map(|_| ()));
         assert!(supervisor.join().unwrap());
         let supervisor = answer(true);
-        assert!(updater.rollback().is_ok());
+        let report = updater.rollback().unwrap();
         assert!(supervisor.join().unwrap(), "recovery stopped it");
+        assert!(report.stopped && !report.restarted, "{report:?}");
+        // Nothing ran: nothing was stopped.
+        write_marker(&layout, UpdateState::Pending, "0.1.0", "0.2.0", None).unwrap();
+        assert!(!updater.rollback().unwrap().stopped);
     }
 
     /// [`FakePlatform`] with the real Unix owner and mode rules, and the

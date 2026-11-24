@@ -60,6 +60,37 @@ impl Os {
         }
     }
 
+    /// What makes the tunnel client run with the setup saved now. Only Windows
+    /// has a supervisor, so no other OS is told to run a command that refuses.
+    pub fn restart_tunnel(self) -> &'static str {
+        match self {
+            Os::Windows => "run `orcel stop`, then `orcel start`",
+            Os::MacOs | Os::Linux | Os::Other => {
+                "Orcel supervises the tunnel client on Windows only, so it does not run here"
+            }
+        }
+    }
+
+    /// What a setup that changed something says last.
+    pub fn after_setup(self) -> &'static str {
+        match self {
+            Os::Windows => "Next: `orcel start`, then `orcel status` or `orcel doctor`.\n",
+            Os::MacOs | Os::Linux | Os::Other => {
+                "Saved. Orcel supervises the tunnel client on Windows only, so nothing starts it here.\n"
+            }
+        }
+    }
+
+    /// What a setup that changed nothing says last.
+    pub fn after_unchanged_setup(self) -> &'static str {
+        match self {
+            Os::Windows => "The tunnel id, profile and runtime key are unchanged. A running tunnel keeps its client until `orcel stop`; `orcel start` starts it with this one.\n",
+            Os::MacOs | Os::Linux | Os::Other => {
+                "The tunnel id, profile and runtime key are unchanged.\n"
+            }
+        }
+    }
+
     /// The line printed before a request that needs STRONG presence:
     /// "Confirm with <presence method> when prompted. <then>".
     pub fn confirm_when_prompted(self, then: &str) -> String {
@@ -93,6 +124,24 @@ pub fn confirm_when_prompted(then: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SG-000135 OB-09: no OS without a supervisor is told to start or stop
+    /// one, and only an unchanged setup is called unchanged.
+    #[test]
+    fn ob09_tunnel_advice_names_commands_on_windows_only() {
+        for os in [Os::Windows, Os::MacOs, Os::Linux, Os::Other] {
+            for text in [
+                os.restart_tunnel(),
+                os.after_setup(),
+                os.after_unchanged_setup(),
+            ] {
+                let names = text.contains("`orcel start`") || text.contains("`orcel stop`");
+                assert_eq!(names, os == Os::Windows, "{os:?}: {text}");
+            }
+            assert!(!os.after_setup().contains("unchanged"));
+            assert!(os.after_unchanged_setup().contains("are unchanged"));
+        }
+    }
 
     #[test]
     fn windows_names_and_wording_are_the_exact_earlier_strings() {

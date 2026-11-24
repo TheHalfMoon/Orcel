@@ -169,8 +169,13 @@ fn not_opened(error: u32, absent: u32) -> Observed {
 /// Whether the recorded process is running, has gone, or cannot be told.
 /// Unlike [`open_verified`], a process that cannot be opened or inspected is
 /// not taken as gone: only a pid that no process has, an exit that was seen,
-/// and a process with another identity are.
+/// and a process with another identity are, and one from before Windows
+/// started ([`since_boot`]).
 pub fn observe(recorded: &ProcessIdentity) -> Observed {
+    since_boot(look(recorded), recorded.creation_time, boot_time())
+}
+
+fn look(recorded: &ProcessIdentity) -> Observed {
     let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
     let Some(handle) = open_process(recorded.pid, access) else {
         // SAFETY: GetLastError has no preconditions.
@@ -179,6 +184,38 @@ pub fn observe(recorded: &ProcessIdentity) -> Observed {
     // SAFETY: the handle was opened with SYNCHRONIZE access.
     let waited = unsafe { WaitForSingleObject(handle.raw(), 0) };
     opened(waited, recorded, || identity_of(&handle, recorded.pid))
+}
+
+/// When Windows started, as a FILETIME: now less the time since. The time it
+/// slept counts; a Fast Startup does not end it.
+fn boot_time() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64};
+    let mut now = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: out-pointer to a local; GetTickCount64 has no preconditions.
+    let since = unsafe {
+        GetSystemTimeAsFileTime(&mut now);
+        GetTickCount64()
+    };
+    let now = (u64::from(now.dwHighDateTime) << 32) | u64::from(now.dwLowDateTime);
+    now.saturating_sub(since.saturating_mul(10_000))
+}
+
+/// How much earlier than the start of Windows a process must have been
+/// created to have gone with it, for a clock that was set meanwhile.
+const BOOT_MARGIN: u64 = 5 * 60 * 10_000_000;
+
+/// A process that could not be told is gone when Windows has started since it
+/// was created: its pid is now another's, such as one of the system that this
+/// user cannot open. Anything that could be told stays as it is.
+fn since_boot(observed: Observed, creation_time: u64, boot_time: u64) -> Observed {
+    if observed == Observed::Unknown && creation_time.saturating_add(BOOT_MARGIN) < boot_time {
+        Observed::Gone
+    } else {
+        observed
+    }
 }
 
 /// What an opened process is: `waited` is the result of a wait of no time for
@@ -694,6 +731,27 @@ mod tests {
         assert_eq!(opened(WAIT_TIMEOUT, &forged, same), Observed::Gone);
         assert_eq!(opened(WAIT_OBJECT_0, &identity, same), Observed::Gone);
         assert_eq!(opened(u32::MAX, &identity, same), Observed::Unknown);
+        // From before Windows started: gone when it could not be told, as a
+        // pid that the system has now (pid 4 is always one). What could be
+        // told stays, and the clock has some room.
+        let boot = boot_time();
+        assert!(boot < identity.creation_time, "the process is newer");
+        let before = boot - BOOT_MARGIN - 1;
+        for (observed, created, expected) in [
+            (Observed::Unknown, before, Observed::Gone),
+            (Observed::Unknown, boot - BOOT_MARGIN, Observed::Unknown),
+            (Observed::Unknown, identity.creation_time, Observed::Unknown),
+            (Observed::Live, before, Observed::Live),
+            (Observed::Gone, identity.creation_time, Observed::Gone),
+        ] {
+            assert_eq!(since_boot(observed, created, boot), expected);
+        }
+        let reused = ProcessIdentity {
+            pid: 4,
+            creation_time: before - BOOT_MARGIN,
+            image: identity.image.clone(),
+        };
+        assert_eq!(observe(&reused), Observed::Gone);
         let live = open_verified(&identity).unwrap();
         assert!(live.terminate());
         assert!(live.wait(Duration::from_secs(10)));

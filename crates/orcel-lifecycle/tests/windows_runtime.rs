@@ -165,6 +165,7 @@ fn orcel(exe: &Path, local: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+#[track_caller]
 fn json_ok(output: &Output) -> Value {
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -223,7 +224,7 @@ fn install_configure_start_status_doctor_stop_restart_and_uninstall() {
     let cli = root.join("bin").join("orcel.exe");
 
     // Starting before configuration fails closed.
-    let unconfigured = orcel(&cli, &local, &["start", "--json"]);
+    let unconfigured = orcel(&cli, &local, &["start", "--wait", "120", "--json"]);
     assert_eq!(unconfigured.status.code(), Some(7), "{unconfigured:?}");
 
     // A workspace overlapping protected state is refused.
@@ -262,7 +263,7 @@ fn install_configure_start_status_doctor_stop_restart_and_uninstall() {
     let shown = json_ok(&orcel(&cli, &local, &["tunnel", "show", "--json"]));
     assert_eq!(shown["runtime_key_present"], true);
 
-    let started = json_ok(&orcel(&cli, &local, &["start", "--json"]));
+    let started = json_ok(&orcel(&cli, &local, &["start", "--wait", "120", "--json"]));
     assert_eq!(started["status"]["state"], "running", "{started}");
 
     let log = wait_for_log(&root.join("logs").join("tunnel.log"), "mcp-call");
@@ -277,7 +278,7 @@ fn install_configure_start_status_doctor_stop_restart_and_uninstall() {
         "runtime key leaked into the tunnel log"
     );
 
-    let already = orcel(&cli, &local, &["start", "--json"]);
+    let already = orcel(&cli, &local, &["start", "--wait", "120", "--json"]);
     assert_eq!(already.status.code(), Some(6));
 
     // SG-000135 OB-09: while it runs, a setup that changes the tunnel id, the
@@ -358,7 +359,7 @@ fn install_configure_start_status_doctor_stop_restart_and_uninstall() {
     // A new start forgets it.
     let restart = || {
         json_ok(&orcel(&cli, &local, &["stop", "--json"]));
-        json_ok(&orcel(&cli, &local, &["start", "--json"]))
+        json_ok(&orcel(&cli, &local, &["start", "--wait", "120", "--json"]))
     };
     // An install from before setup ids: the start makes one.
     fs::remove_file(&setup_id).unwrap();
@@ -437,8 +438,103 @@ fn install_configure_start_status_doctor_stop_restart_and_uninstall() {
         "{revoked}"
     );
 
+    // An update from a build before setup ids: its `orcel start` runs in the
+    // old version, knows no id and removes no refusal, and starts the new
+    // version's supervisor. The tunnel comes up and is served.
+    fs::remove_file(&setup_id).unwrap();
+    let old_refusal = root.join("run").join("mcp-host-refusal.json");
+    fs::write(&old_refusal, br#"{"reason":"old","at_ms":1}"#).unwrap();
+    let calls_before = calls();
+    let supervise = |expect_running: bool| {
+        let mut supervisor = Command::new(
+            root.join("versions")
+                .join(env!("CARGO_PKG_VERSION"))
+                .join("orcel.exe"),
+        )
+        .arg("supervise")
+        .env("USERPROFILE", &local)
+        .env("LOCALAPPDATA", local.join("AppData").join("Local"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let status = json_ok(&orcel(&cli, &local, &["status", "--json"]));
+            if status["runtime"]["state"] == "running" {
+                assert!(expect_running);
+                return supervisor;
+            }
+            if let Some(exit) = supervisor.try_wait().unwrap() {
+                let last = fs::read_to_string(root.join("run").join("last-exit.json"));
+                assert!(!expect_running, "{exit:?}: {last:?}");
+                return supervisor;
+            }
+            assert!(Instant::now() < deadline, "{status}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let mut supervisor = supervise(true);
+    assert_eq!(fs::read(&setup_id).unwrap().len(), 64);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while calls() <= calls_before && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(calls() > calls_before, "the host did not serve");
+    // A host that someone starts by hand: shown while the tunnel runs, and
+    // forgotten by the stop.
+    let by_hand = || {
+        let refused = Command::new(&host)
+            .env("USERPROFILE", &local)
+            .env("LOCALAPPDATA", local.join("AppData").join("Local"))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    };
+    by_hand();
+    let status = json_ok(&orcel(&cli, &local, &["status", "--json"]));
+    let detail = status["runtime"]["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("mcp-host-refusal.json"), "{status}");
+    let stopped = json_ok(&orcel(&cli, &local, &["stop", "--json"]));
+    assert_eq!(stopped["stop"]["outcome"], "stopped_verified", "{stopped}");
+    assert!(supervisor.wait().unwrap().success());
+    assert!(!old_refusal.exists());
+    // With no tunnel running it does not stick, and a changing setup or a
+    // start removes it.
+    by_hand();
+    let status = json_ok(&orcel(&cli, &local, &["status", "--json"]));
+    assert_eq!(status["runtime"]["state"], "not_running", "{status}");
+    assert!(status["runtime"]["host_refusal"].is_null(), "{status}");
+    let doctor = json_ok(&orcel(&cli, &local, &["doctor", "--json"]));
+    assert_eq!(doctor["doctor"]["healthy"], true, "{doctor}");
+    setup("core");
+    assert!(old_refusal.exists(), "an unchanged setup is about nothing");
+    setup("browser_full");
+    assert!(!old_refusal.exists());
+    setup("core");
+    // A second supervisor beside a running one exits and changes no id.
+    let mut supervisor = supervise(true);
+    let id = fs::read(&setup_id).unwrap();
+    assert!(!Command::new(
+        root.join("versions")
+            .join(env!("CARGO_PKG_VERSION"))
+            .join("orcel.exe")
+    )
+    .arg("supervise")
+    .env("USERPROFILE", &local)
+    .env("LOCALAPPDATA", local.join("AppData").join("Local"))
+    .output()
+    .unwrap()
+    .status
+    .success());
+    assert!(fs::read(&setup_id).unwrap() == id);
+    json_ok(&orcel(&cli, &local, &["stop", "--json"]));
+    assert!(supervisor.wait().unwrap().success());
+
     // Restart, then uninstall stops the running instance first.
-    let restarted = json_ok(&orcel(&cli, &local, &["start", "--json"]));
+    let restarted = json_ok(&orcel(&cli, &local, &["start", "--wait", "120", "--json"]));
     assert_eq!(restarted["status"]["state"], "running");
     let removed = json_ok(&orcel(&exe, &local, &["uninstall", "--json"]));
     assert!(removed["uninstall"]["retained"].as_array().unwrap().len() >= 2);

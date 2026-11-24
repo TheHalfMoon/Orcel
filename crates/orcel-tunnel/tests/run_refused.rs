@@ -38,7 +38,8 @@ fn orcel_tunnel_run_starts_nothing_and_names_orcel_start() {
         assert_eq!(output.status.code(), Some(2), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
         let said = String::from_utf8_lossy(&output.stderr).into_owned();
-        assert!(said.contains("use `orcel start`"), "{said}");
+        assert!(said.contains(orcel_tunnel::RUN_REFUSED), "{said}");
+        assert!(said.contains("`orcel start`"), "{said}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

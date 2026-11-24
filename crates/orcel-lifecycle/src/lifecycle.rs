@@ -81,9 +81,10 @@ pub struct RuntimeStatus {
     pub health_status: Option<u16>,
     pub detail: String,
     pub last_exit: Option<LastExit>,
-    /// Why the MCP host last refused to serve, since the last start and since
-    /// it last served. A client that keeps running is no sign that it serves:
-    /// it starts its host again and again.
+    /// Why the MCP host last refused to serve, since the running supervisor
+    /// started and since it last served; nothing while no supervisor runs. A
+    /// client that keeps running is no sign that it serves: it starts its host
+    /// again and again.
     pub host_refusal: Option<HostRefusal>,
 }
 
@@ -111,15 +112,29 @@ pub fn clear_host_refusal(layout: &Layout) {
     let _ = std::fs::remove_file(layout.host_refusal());
 }
 
-/// The last refusal. A record that cannot be read is one too: something
+/// The last refusal since `started_at_ms`, when the running supervisor
+/// started: one from before says nothing about it (the start of an older build
+/// does not remove it). A record that cannot be read is one too: something
 /// refused and why is not known.
-pub fn host_refusal(layout: &Layout) -> Option<HostRefusal> {
-    crate::layout::read_json(&layout.host_refusal()).unwrap_or_else(|error| {
-        Some(HostRefusal {
-            reason: error.message,
-            at_ms: 0,
+pub fn host_refusal(layout: &Layout, started_at_ms: u64) -> Option<HostRefusal> {
+    crate::layout::read_json(&layout.host_refusal())
+        .unwrap_or_else(|error| {
+            Some(HostRefusal {
+                reason: error.message,
+                at_ms: u64::MAX,
+            })
         })
-    })
+        .filter(|refusal: &HostRefusal| refusal.at_ms >= started_at_ms)
+}
+
+/// How a refusal is shown. A host that someone starts by hand refuses too, and
+/// the record is what says so: deleting it forgets that.
+pub fn describe_host_refusal(layout: &Layout, refusal: &HostRefusal) -> String {
+    format!(
+        "orcel-mcp-host refused to serve: {} (recorded in {}, which goes when a host serves; delete it if you started that host by hand)",
+        refusal.reason,
+        layout.host_refusal().display()
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -154,15 +169,27 @@ pub fn runnable_config(
 }
 
 /// SG-000135 OB-09: [`runnable_config`] for a launch, pinned to exactly this
-/// setup. The setup id is read first, so a setup that is being saved meanwhile
-/// leaves the launch pinned to an id that is not the saved one.
+/// setup. An install from before setup ids gets its id here, in the supervisor,
+/// and not in `orcel start`: the start of an update runs in the old version.
 pub fn pinned_config(
     layout: &Layout,
     active_version: &str,
 ) -> Result<orcel_tunnel::TunnelConfig, LifecycleError> {
-    let setup_id = config::read_setup_id(layout)?;
-    let (config, mut tunnel) = runnable_config(layout, active_version)?;
-    let pin = crate::tunnel_route::launch_pin(&config, setup_id.as_deref())?;
+    pinned(
+        || config::ensure_setup_id(layout),
+        || runnable_config(layout, active_version),
+    )
+}
+
+/// The setup id is taken first, so a setup that is being saved meanwhile
+/// leaves the launch pinned to an id that is not the saved one.
+fn pinned(
+    setup_id: impl FnOnce() -> Result<String, LifecycleError>,
+    runnable: impl FnOnce() -> Result<(Config, orcel_tunnel::TunnelConfig), LifecycleError>,
+) -> Result<orcel_tunnel::TunnelConfig, LifecycleError> {
+    let setup_id = setup_id()?;
+    let (config, mut tunnel) = runnable()?;
+    let pin = crate::tunnel_route::launch_pin(&config, Some(&setup_id))?;
     tunnel.launch_pin = Some(pin);
     Ok(tunnel)
 }
@@ -242,10 +269,7 @@ pub fn observation(
             "A supervisor without a record is running. Run `orcel stop`; if it does not stop, {}",
             end_unrecorded(layout)
         )
-    } else if let Some(((process, _), _)) = client
-        .filter(|(_, observed)| *observed == Observed::Live)
-        .map(|client| (client, ()))
-    {
+    } else if let Some((process, _)) = client.filter(|(_, observed)| *observed == Observed::Live) {
         format!(
             "The tunnel client runs without its supervisor. End process {} ({}): `Stop-Process -Id {}`",
             process.pid, process.image, process.pid
@@ -289,16 +313,30 @@ pub fn stop_if_observed(
     layout: &Layout,
     wait: Duration,
 ) -> Result<Option<Stopped>, LifecycleError> {
-    let before = observe(layout)?;
-    if before.observed == Observed::Gone && !layout.supervisor_record().exists() {
+    stop_between(
+        layout.supervisor_record().exists(),
+        || observe(layout),
+        || stop(layout, wait),
+    )
+}
+
+/// [`stop_if_observed`] with its parts: what is there before, the stop, and
+/// what is there after it, whatever the stop says.
+fn stop_between(
+    recorded: bool,
+    observe: impl Fn() -> Result<Observation, LifecycleError>,
+    stop: impl FnOnce() -> Result<StopReport, LifecycleError>,
+) -> Result<Option<Stopped>, LifecycleError> {
+    let before = observe()?;
+    if before.observed == Observed::Gone && !recorded {
         return Ok(None);
     }
     // Only Windows has a supervisor to stop.
     if !cfg!(windows) {
         return Err(LifecycleError::conflict(before.remedy));
     }
-    let report = stop(layout, wait)?;
-    observe(layout)?.gone()?;
+    let report = stop()?;
+    observe()?.gone()?;
     Ok(Some(Stopped {
         was_live: before.observed == Observed::Live,
         report,
@@ -431,7 +469,6 @@ mod imp {
         layout: &Layout,
         detail: &str,
         last_exit: Option<LastExit>,
-        host_refusal: Option<HostRefusal>,
     ) -> Result<RuntimeStatus, LifecycleError> {
         let seen = observe(layout)?;
         let (state, detail) = match seen.observed {
@@ -446,16 +483,16 @@ mod imp {
             health_status: None,
             detail,
             last_exit,
-            host_refusal,
+            // No client runs that a refusal could be about.
+            host_refusal: None,
         })
     }
 
     pub fn status(layout: &Layout) -> Result<RuntimeStatus, LifecycleError> {
         let last_exit: Option<LastExit> = read_json(&layout.last_exit()).ok().flatten();
         let record = read_supervisor_record(layout)?;
-        let host_refusal = host_refusal(layout);
         let Some(record) = record else {
-            return without_supervisor(layout, "no supervisor record", last_exit, host_refusal);
+            return without_supervisor(layout, "no supervisor record", last_exit);
         };
         let supervisor = runtime::open_verified(&to_identity(&record.supervisor));
         let tunnel = runtime::open_verified(&to_identity(&record.tunnel_client));
@@ -464,9 +501,9 @@ mod imp {
                 layout,
                 "stale supervisor record: the recorded supervisor process is not running",
                 last_exit,
-                host_refusal,
             );
         }
+        let host_refusal = host_refusal(layout, record.started_at_ms);
         let (health_url, health_status) = health_of(layout);
         let (mut state, mut detail) = match (&tunnel, health_status) {
             (None, _) => (
@@ -488,10 +525,7 @@ mod imp {
         };
         if let Some(refusal) = &host_refusal {
             state = RunState::Degraded;
-            detail = format!(
-                "{detail}; orcel-mcp-host refused to serve: {}",
-                refusal.reason
-            );
+            detail = format!("{detail}; {}", describe_host_refusal(layout, refusal));
         }
         Ok(RuntimeStatus {
             state,
@@ -541,8 +575,6 @@ mod imp {
                 seen.remedy
             )));
         }
-        // Nothing runs, so nothing is pinned to an id that is replaced here.
-        config::ensure_setup_id(layout)?;
         for path in [
             layout.supervisor_record(),
             layout.stop_result(),
@@ -669,6 +701,13 @@ mod imp {
     }
 
     pub fn stop(layout: &Layout, wait: Duration) -> Result<StopReport, LifecycleError> {
+        let report = stop_all(layout, wait)?;
+        // What the host refused was about what has stopped.
+        clear_host_refusal(layout);
+        Ok(report)
+    }
+
+    fn stop_all(layout: &Layout, wait: Duration) -> Result<StopReport, LifecycleError> {
         let Some(record) = read_supervisor_record(layout)? else {
             return stop_without_supervisor(layout, None, wait);
         };
@@ -1262,6 +1301,82 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// SG-000135 OB-09: a start beside a supervisor without a record, or a
+    /// client that outlived its supervisor, is refused before anything is
+    /// removed or started.
+    #[cfg(windows)]
+    #[test]
+    fn ob09_a_start_is_refused_beside_what_an_earlier_one_left() {
+        use crate::runtime::{stop_event_name, StopEvent};
+        use crate::test_support::{release_dir, FakePlatform};
+        let dir = crate::test_support::temp_dir("start");
+        let layout = Layout::new(dir.join("Orcel"));
+        let platform = FakePlatform::default();
+        crate::install::Installer::new(layout.clone(), &platform)
+            .install(
+                &release_dir("0.2.0"),
+                &crate::install::InstallOptions {
+                    node: Some(PathBuf::from("/fake/node")),
+                    add_to_path: false,
+                },
+            )
+            .unwrap();
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let client = dir.join("client");
+        std::fs::write(&client, b"x").unwrap();
+        let config = Config {
+            workspaces: vec![config::WorkspaceEntry {
+                id: "default".into(),
+                root: project,
+            }],
+            tunnel: Some(config::TunnelSettings {
+                client,
+                tunnel_id: "tunnel_0123456789abcdefghijklmnopqrstuv".into(),
+                profile: "core".into(),
+            }),
+            ..Config::default()
+        };
+        config.save(&layout).unwrap();
+        config::store_runtime_key(&layout, "key").unwrap();
+        let kept = layout.last_exit();
+        std::fs::create_dir_all(layout.run_dir()).unwrap();
+        std::fs::write(&kept, b"{}").unwrap();
+        let refused = |said: &str| {
+            let error = start(&layout, &platform, Duration::from_secs(1)).unwrap_err();
+            assert_eq!(error.kind, crate::ErrorKind::Conflict, "{}", error.message);
+            assert!(error.message.contains(said), "{}", error.message);
+            assert!(kept.exists(), "a refused start removed something");
+        };
+        let event = StopEvent::create(&stop_event_name(&layout.root)).unwrap();
+        refused("without a record");
+        drop(event);
+        let own = crate::runtime::identify(std::process::id()).unwrap();
+        let process = |creation_time: u64, image: &std::path::Path| RecordedProcess {
+            pid: own.pid,
+            creation_time,
+            image: image.to_string_lossy().into_owned(),
+        };
+        let cli = layout.version_dir("0.2.0").join("orcel.exe");
+        let client = process(own.creation_time, Path::new(&own.image));
+        record_of(&layout, process(1, &cli), client);
+        refused(&format!("Stop-Process -Id {}", own.pid));
+        // A record left by a Windows that has been restarted, whose pid the
+        // system has now, does not stand in the way of a start: what fails is
+        // that this release's `orcel.exe` is not a program.
+        let reused = || RecordedProcess {
+            pid: 4,
+            creation_time: 1,
+            image: cli.to_string_lossy().into_owned(),
+        };
+        record_of(&layout, reused(), reused());
+        assert_eq!(observe(&layout).unwrap().observed, Observed::Gone);
+        let error = start(&layout, &platform, Duration::from_secs(1)).unwrap_err();
+        assert_ne!(error.kind, crate::ErrorKind::Conflict, "{}", error.message);
+        assert!(!kept.exists(), "the start went on");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// SG-000135 OB-09: the supervisor takes its stop event before it reads
     /// anything of the install: on a root with no install, the first thing it
     /// finds is that another supervisor holds the event.
@@ -1288,8 +1403,69 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// SG-000135 OB-09: a launch is pinned to the setup id read before the
-    /// configuration, and needs one.
+    /// SG-000135 OB-09: the id is taken before the configuration is read, and
+    /// nothing is read without one.
+    #[test]
+    fn ob09_the_setup_id_is_taken_before_the_configuration() {
+        let order = std::cell::RefCell::new(Vec::new());
+        let run = |id: Result<String, LifecycleError>| {
+            let failed = pinned(
+                || {
+                    order.borrow_mut().push("id");
+                    id
+                },
+                || {
+                    order.borrow_mut().push("configuration");
+                    Err(LifecycleError::state("stop here"))
+                },
+            );
+            assert!(failed.is_err());
+            std::mem::take(&mut *order.borrow_mut())
+        };
+        assert_eq!(run(Ok("id".into())), ["id", "configuration"]);
+        assert_eq!(run(Err(LifecycleError::state("no id"))), ["id"]);
+    }
+
+    /// SG-000135 OB-09: what is left after a stop decides, whatever the stop
+    /// said; nothing there and nothing recorded is no stop.
+    #[test]
+    fn ob09_a_stop_is_believed_only_when_everything_has_gone() {
+        let seen = |observed| Observation {
+            observed,
+            remedy: "Do this".into(),
+        };
+        let run = |before, after, recorded| {
+            let looks = std::cell::RefCell::new(vec![after, before]);
+            let stopped = std::cell::Cell::new(false);
+            let result = stop_between(
+                recorded,
+                || Ok(seen(looks.borrow_mut().pop().unwrap_or(Observed::Unknown))),
+                || {
+                    stopped.set(true);
+                    Ok(StopReport {
+                        outcome: StopOutcome::StoppedVerified,
+                        detail: String::new(),
+                    })
+                },
+            );
+            let result = result.map(|stopped| stopped.map(|stopped| stopped.was_live));
+            (result.map_err(|error| error.message), stopped.get())
+        };
+        use Observed::{Gone, Live, Unknown};
+        assert_eq!(run(Gone, Gone, false), (Ok(None), false));
+        if !cfg!(windows) {
+            assert_eq!(run(Live, Gone, true), (Err("Do this".into()), false));
+            return;
+        }
+        assert_eq!(run(Live, Gone, false), (Ok(Some(true)), true));
+        assert_eq!(run(Gone, Gone, true), (Ok(Some(false)), true));
+        for left in [Live, Unknown] {
+            assert_eq!(run(Live, left, true), (Err("Do this".into()), true));
+        }
+    }
+
+    /// SG-000135 OB-09: a launch is pinned to the saved setup id, which it
+    /// makes when there is none.
     #[test]
     fn ob09_a_launch_is_pinned_to_the_saved_setup_id() {
         let dir = crate::test_support::temp_dir("pinned");
@@ -1316,10 +1492,10 @@ mod tests {
         };
         config.save(&layout).unwrap();
         config::store_runtime_key(&layout, "key").unwrap();
-        let error = pinned_config(&layout, "0.1.0").unwrap_err();
-        assert!(error.message.contains("`orcel start`"), "{}", error.message);
-        let id = config::renew_setup_id(&layout).unwrap();
+        // An install from before setup ids: the launch makes one.
         let pin = pinned_config(&layout, "0.1.0").unwrap().launch_pin;
+        let id = config::read_setup_id(&layout).unwrap().unwrap();
+        assert_eq!(pinned_config(&layout, "0.1.0").unwrap().launch_pin, pin);
         crate::tunnel_route::check_launch_pin(&config, Some(&id), pin.as_deref()).unwrap();
         // The key is not in it: another key gives the same pin, another id not.
         config::store_runtime_key(&layout, "key-2").unwrap();
@@ -1335,15 +1511,35 @@ mod tests {
     fn ob09_the_hosts_last_refusal_is_kept_and_cleared() {
         let dir = crate::test_support::temp_dir("refusal");
         let layout = Layout::new(dir.join("Orcel"));
-        assert_eq!(host_refusal(&layout), None);
-        record_host_refusal(&layout, "because");
-        assert_eq!(host_refusal(&layout).unwrap().reason, "because");
+        let refusal = || host_refusal(&layout, 0);
+        assert_eq!(refusal(), None);
+        record_host_refusal(&layout, "because Bearer sk-secret-value");
+        let reason = refusal().unwrap().reason;
+        assert!(reason.starts_with("because"), "{reason}");
+        assert!(!reason.contains("sk-secret-value"), "{reason}");
+        // Only one since the running supervisor started counts.
+        let at_ms = refusal().unwrap().at_ms;
+        assert!(host_refusal(&layout, at_ms).is_some());
+        assert_eq!(host_refusal(&layout, at_ms + 1), None);
+        // It names the record to delete.
+        let shown = describe_host_refusal(&layout, &refusal().unwrap());
+        let file = layout.host_refusal().display().to_string();
+        assert!(
+            shown.contains(&file) && shown.contains("because"),
+            "{shown}"
+        );
+        // No client runs: it is not shown, and a stop forgets it.
         #[cfg(windows)]
-        assert!(status(&layout).unwrap().host_refusal.is_some());
+        {
+            assert_eq!(status(&layout).unwrap().host_refusal, None);
+            stop(&layout, Duration::from_secs(1)).unwrap();
+            assert_eq!(refusal(), None);
+        }
         clear_host_refusal(&layout);
-        assert_eq!(host_refusal(&layout), None);
+        assert_eq!(refusal(), None);
+        std::fs::create_dir_all(layout.run_dir()).unwrap();
         std::fs::write(layout.host_refusal(), b"{").unwrap();
-        assert!(host_refusal(&layout).is_some());
+        assert!(host_refusal(&layout, at_ms).is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

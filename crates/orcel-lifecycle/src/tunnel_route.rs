@@ -18,6 +18,7 @@
 
 use crate::config::Config;
 use crate::lifecycle::{Observation, Observed};
+use crate::per_os::Os;
 use crate::LifecycleError;
 use orcel_policy::remote_session::{
     REMOTE_PROFILE_BROWSER_FULL, REMOTE_PROFILE_CORE, REMOTE_SCOPES,
@@ -226,18 +227,17 @@ pub fn under_new_setup_id<T>(
     })?;
     let applied = apply();
     let renewed = renew();
-    const STOP: &str =
-        "run `orcel stop` before `orcel start`, so nothing that started meanwhile is left";
+    let stop = Os::CURRENT.restart_tunnel();
     match (applied, renewed) {
         (applied, Ok(())) => applied,
         (Ok(_), Err(error)) => Err(LifecycleError::state(format!(
-            "the setup is saved, but its id could not be renewed ({}); {STOP}",
+            "the setup is saved, but its id could not be renewed ({}), so a client that started meanwhile may be served: {stop}",
             error.message
         ))),
         (Err(applied), Err(error)) => Err(LifecycleError::new(
             applied.kind,
             format!(
-                "{}; the setup id could not be renewed either ({}): {STOP}",
+                "{}; the setup id could not be renewed either ({}), so a client that started meanwhile may be served: {stop}",
                 applied.message, error.message
             ),
         )),
@@ -248,9 +248,9 @@ pub fn under_new_setup_id<T>(
 /// what runs when it has finished.
 pub fn setup_closing(changes: bool) -> &'static str {
     if changes {
-        "Next: `orcel start`, then `orcel status` or `orcel doctor`.\n"
+        Os::CURRENT.after_setup()
     } else {
-        "The tunnel id, profile and runtime key are unchanged. A running tunnel keeps its client until `orcel stop`; `orcel start` starts it with this one.\n"
+        Os::CURRENT.after_unchanged_setup()
     }
 }
 
@@ -264,9 +264,10 @@ pub fn launch_pin(config: &Config, setup_id: Option<&str>) -> Result<String, Lif
         LifecycleError::state("the tunnel is not configured; orcel-mcp-host serves only the tunnel")
     })?;
     let setup_id = setup_id.ok_or_else(|| {
-        LifecycleError::state(
-            "the saved tunnel setup has no id yet; run `orcel stop`, then `orcel start`, which makes it",
-        )
+        LifecycleError::state(format!(
+            "the saved tunnel setup has no id yet; {} (a start makes one)",
+            Os::CURRENT.restart_tunnel()
+        ))
     })?;
     let mut hasher = Sha256::new();
     for part in [PIN_LABEL, setup_id, &tunnel.tunnel_id, &tunnel.profile] {
@@ -287,12 +288,14 @@ pub fn check_launch_pin(
     let expected = launch_pin(config, setup_id)?;
     match pin {
         Some(pin) if pin == expected => Ok(()),
-        Some(_) => Err(LifecycleError::state(
-            "the saved tunnel setup is not the one this tunnel client was started with; run `orcel stop`, then `orcel start`",
-        )),
-        None => Err(LifecycleError::state(
-            "orcel-mcp-host was started without its launch pin. Either `orcel start` did not start the tunnel client (run `orcel stop`, then `orcel start`), or this version of the tunnel client does not pass on the arguments of --mcp.command (the versions Orcel was checked with are in docs/research/SG-000004_TUNNEL_SOURCE_NOTE.md)",
-        )),
+        Some(_) => Err(LifecycleError::state(format!(
+            "the saved tunnel setup is not the one this tunnel client was started with; {}",
+            Os::CURRENT.restart_tunnel()
+        ))),
+        None => Err(LifecycleError::state(format!(
+            "orcel-mcp-host was started without its launch pin. Either the Orcel supervisor did not start the tunnel client ({}), or this version of the tunnel client does not pass on the arguments of --mcp.command (the versions Orcel was checked with are in docs/research/SG-000004_TUNNEL_SOURCE_NOTE.md)",
+            Os::CURRENT.restart_tunnel()
+        ))),
     }
 }
 
@@ -347,8 +350,9 @@ pub fn revoke_reply(response: Result<Value, LifecycleError>) -> Result<u64, Revo
     })
 }
 
-/// Adds what to do when `error` holds an error of orceld's audit chain: orceld
-/// dispatches nothing without a record there, a lease revoke included.
+/// Adds what to do when `error` holds an error of orceld's audit chain. orceld
+/// dispatches nothing without a record there, a lease revoke included, but the
+/// record of an outcome comes after it: then the revoke may have run.
 pub fn with_audit_remedy(error: LifecycleError, orceld: &Path) -> LifecycleError {
     use orcel_audit::chain::{chain_error_in, ChainErrorText};
     let back = match chain_error_in(&error.message) {
@@ -356,10 +360,17 @@ pub fn with_audit_remedy(error: LifecycleError, orceld: &Path) -> LifecycleError
         Some(ChainErrorText::Broken) => "`orceld audit-verify` says where it does not verify, and `orceld audit-move-aside` keeps that file and opens a new one linked to it; then run this command again",
         Some(ChainErrorText::Other) => "Run this command again; if it fails the same way, `orceld audit-verify` says whether the chain can be read",
     };
+    // orceld's words for a record that failed after the request ran
+    // (`audit write failed: ...`), not before it.
+    let ran = if error.message.contains("audit write failed: ") {
+        "A revoke may have run although its outcome could not be recorded there"
+    } else {
+        "orceld revokes nothing that it cannot record there first"
+    };
     LifecycleError::new(
         error.kind,
         format!(
-            "{} This is orceld's audit chain, which it must write before it revokes a lease. {back}. orceld is {}",
+            "{} This is orceld's audit chain. {ran}. {back}. orceld is {}",
             error.message,
             orceld.display()
         ),
@@ -857,9 +868,8 @@ mod tests {
         .is_ok());
         assert!(!asked.get());
         // "unchanged" is said of an unchanged setup only.
-        assert!(setup_closing(false).contains("are unchanged"));
-        assert!(!setup_closing(true).contains("unchanged"));
-        assert!(setup_closing(true).contains("Next: `orcel start`"));
+        assert_eq!(setup_closing(true), Os::CURRENT.after_setup());
+        assert_eq!(setup_closing(false), Os::CURRENT.after_unchanged_setup());
     }
 
     /// SG-000135 OB-09: a changing setup renews the id before anything else
@@ -908,7 +918,7 @@ mod tests {
             let (steps, result) = run(true, 2, applies);
             assert_eq!(steps, both);
             let message = result.unwrap_err().message;
-            for said in [said, "no renewal", "`orcel stop`"] {
+            for said in [said, "no renewal", Os::CURRENT.restart_tunnel()] {
                 assert!(message.contains(said), "{message}");
             }
         }
@@ -950,7 +960,7 @@ mod tests {
         ] {
             let said = says(&config, id, Some(&pin));
             assert!(said.contains("is not the one"), "{said}");
-            assert!(said.contains("`orcel stop`"), "{said}");
+            assert!(said.contains(Os::CURRENT.restart_tunnel()), "{said}");
         }
         for bad in [
             "",
@@ -962,7 +972,7 @@ mod tests {
             says(&config, id, Some(bad));
         }
         let none = says(&config, id, None);
-        for said in ["`orcel start`", "--mcp.command", "SG-000004"] {
+        for said in [Os::CURRENT.restart_tunnel(), "--mcp.command", "SG-000004"] {
             assert!(none.contains(said), "{none}");
         }
         assert!(says(&config, None, Some(&pin)).contains("has no id yet"));
@@ -1019,6 +1029,24 @@ mod tests {
                 ] {
                     assert!(message.contains(said), "{message}");
                 }
+            }
+        }
+        // A record that failed after the revoke ran does not say it did not.
+        for (error, may_have_run) in [
+            (format!("{before}: {broken}"), false),
+            (format!("audit write failed: {broken}"), true),
+        ] {
+            for message in text(answered(&error)) {
+                assert_eq!(
+                    message.contains("A revoke may have run"),
+                    may_have_run,
+                    "{message}"
+                );
+                assert_eq!(
+                    message.contains("revokes nothing that"),
+                    !may_have_run,
+                    "{message}"
+                );
             }
         }
         // Another chain error: no move-aside, which would not help.

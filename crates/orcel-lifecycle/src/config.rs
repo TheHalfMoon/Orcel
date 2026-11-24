@@ -4,6 +4,7 @@
 //! file reference only.
 
 use crate::layout::{read_json, write_bytes_atomic, write_json_atomic, Layout};
+use crate::per_os::Os;
 use crate::LifecycleError;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -376,9 +377,9 @@ pub fn read_setup_id(layout: &Layout) -> Result<Option<String>, LifecycleError> 
         Ok(bytes) => String::from_utf8(bytes).unwrap_or_default(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(LifecycleError::io(
-                format!("read the tunnel setup id {}", path.display()),
-                error,
+            return Err(setup_id_error(
+                layout,
+                LifecycleError::io("read the tunnel setup id", error),
             ))
         }
     };
@@ -386,8 +387,9 @@ pub fn read_setup_id(layout: &Layout) -> Result<Option<String>, LifecycleError> 
         Ok(Some(text))
     } else {
         Err(LifecycleError::state(format!(
-            "the tunnel setup id {} is malformed; run `orcel stop`, then `orcel start`, which makes a new one",
-            path.display()
+            "the tunnel setup id {} is malformed; {} (a start makes a new one)",
+            path.display(),
+            Os::CURRENT.restart_tunnel()
         )))
     }
 }
@@ -402,12 +404,27 @@ pub fn renew_setup_id(layout: &Layout) -> Result<String, LifecycleError> {
     layout.ensure_private_root()?;
     std::fs::create_dir_all(layout.state_dir())
         .map_err(|error| LifecycleError::io("create state directory", error))?;
-    write_bytes_atomic(&layout.tunnel_setup_id(), id.as_bytes())?;
+    write_bytes_atomic(&layout.tunnel_setup_id(), id.as_bytes())
+        .map_err(|error| setup_id_error(layout, error))?;
     Ok(id)
 }
 
+/// An id that cannot be read or replaced: which file, and what helps. It holds
+/// nothing but the id, and the next start makes a new one.
+fn setup_id_error(layout: &Layout, error: LifecycleError) -> LifecycleError {
+    LifecycleError::new(
+        error.kind,
+        format!(
+            "{}. Make {} a file you can read and replace, or move it away (a start makes a new one)",
+            error.message,
+            layout.tunnel_setup_id().display()
+        ),
+    )
+}
+
 /// The saved setup id, made now when there is none or it is malformed (an
-/// install from before setup ids). Only for a start, when nothing runs.
+/// install from before setup ids). For a supervisor that has taken its stop
+/// event, so in its logon session nothing else runs that is pinned to an id.
 pub fn ensure_setup_id(layout: &Layout) -> Result<String, LifecycleError> {
     match read_setup_id(layout) {
         Ok(Some(id)) => Ok(id),
@@ -586,10 +603,14 @@ mod tests {
         }
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        assert_eq!(
-            ensure_setup_id(&layout).unwrap_err().kind,
-            crate::ErrorKind::Io
-        );
+        let shown = path.display().to_string();
+        for refused in [ensure_setup_id(&layout), renew_setup_id(&layout)] {
+            let error = refused.unwrap_err();
+            assert_eq!(error.kind, crate::ErrorKind::Io);
+            for said in [&*shown, "or move it away", "a start makes a new one"] {
+                assert!(error.message.contains(said), "{}", error.message);
+            }
+        }
         assert!(path.is_dir());
         assert!(!layout.config_file().exists());
         std::fs::remove_dir_all(&dir).unwrap();

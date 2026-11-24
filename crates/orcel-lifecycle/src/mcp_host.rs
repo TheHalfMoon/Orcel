@@ -167,8 +167,8 @@ fn pin_argument(args: &[OsString]) -> Result<Option<&str>, LifecycleError> {
     }
 }
 
-/// [`prepare`] with the process's arguments. A refusal is recorded in the
-/// install's state, and serving forgets it.
+/// [`prepare`] with the process's arguments. A refusal is recorded under the
+/// install's `run` folder, and serving forgets it.
 fn serve(
     exe: &Path,
     platform: &dyn Platform,
@@ -334,7 +334,7 @@ mod tests {
         let pinned = args(&["--launch-pin", &pin]);
         let serves = |args: &[OsString]| {
             let outcome = serve(&exe, &platform, args);
-            let recorded = host_refusal(&layout).map(|refusal| refusal.reason);
+            let recorded = host_refusal(&layout, 0).map(|refusal| refusal.reason);
             let refused = outcome.map(|_| ()).map_err(|error| error.message).err();
             assert_eq!(recorded, refused, "recorded as refused, or forgotten");
             refused
