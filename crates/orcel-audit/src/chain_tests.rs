@@ -2268,7 +2268,7 @@ fn chain_a_path_through_a_junction_is_refused() -> TestResult {
         let error = run(&link.join("audit-chain.jsonl"))
             .err()
             .ok_or("a junction")?;
-        assert!(error.to_string().contains("real path"), "{what}: {error}");
+        assert!(error.to_string().contains("a link"), "{what}: {error}");
         assert_eq!(lines(&real.join("audit-chain.jsonl"))?, before);
         assert_eq!(kept_files(&real)?, Vec::<String>::new());
         assert_eq!(staged_files(&real)?, 0);
@@ -2276,6 +2276,139 @@ fn chain_a_path_through_a_junction_is_refused() -> TestResult {
         let _ = std::fs::remove_dir(&link);
         let _ = std::fs::remove_dir_all(dir);
     }
+    Ok(())
+}
+
+/// A folder at the chain's path, and the same for a link at its lock's.
+fn unreplaceable(dir: &Path) -> Result<Vec<(&'static str, PathBuf)>, String> {
+    let made = |what: &str| {
+        let at = dir.join(what);
+        std::fs::create_dir(&at).map_err(|e| e.to_string())?;
+        Ok::<_, String>(at.join("audit-chain.jsonl"))
+    };
+    let mut paths = Vec::new();
+    let folder = made("folder")?;
+    std::fs::create_dir(&folder).map_err(|e| e.to_string())?;
+    paths.push(("a folder", folder));
+    let linked = made("lock")?;
+    write(&linked, 2)?;
+    let lock = linked.with_file_name("audit-chain.jsonl.lock");
+    std::fs::remove_file(&lock).map_err(|e| e.to_string())?;
+    link(&dir.join("nowhere"), &lock)?;
+    paths.push(("a link at the lock", linked));
+    let at = made("link")?;
+    link(&dir.join("nowhere"), &at)?;
+    paths.push(("a link", at));
+    #[cfg(windows)]
+    {
+        let real = made("real")?;
+        write(&real, 2)?;
+        let through = dir.join("through");
+        link(&dir.join("real"), &through)?;
+        paths.push(("a junction on the path", through.join("audit-chain.jsonl")));
+        let read_only = made("read-only")?;
+        write(&read_only, 2)?;
+        let mut permissions = std::fs::metadata(&read_only)
+            .map_err(|e| e.to_string())?
+            .permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&read_only, permissions).map_err(|e| e.to_string())?;
+        paths.push(("a read-only file", read_only));
+        let stream = made("stream")?.with_file_name("audit-chain.jsonl:stream");
+        paths.push(("a stream", stream));
+    }
+    Ok(paths)
+}
+
+/// A link (a junction on Windows, where everyone may make one) at `at`.
+fn link(target: &Path, at: &Path) -> TestResult {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, at).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([at, target])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .map_err(|e| e.to_string())?;
+        assert!(made.success());
+    }
+    Ok(())
+}
+
+/// Every file below `dir`, with its bytes.
+fn all_files(dir: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let found = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if found.is_dir() {
+            files.extend(all_files(&path)?);
+        } else if found.is_file() && path.extension().is_none_or(|it| it != "lock") {
+            files.push((
+                path.clone(),
+                std::fs::read(&path).map_err(|e| e.to_string())?,
+            ));
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// What replacing a chain refuses, the check before it refuses, and neither
+/// changes anything.
+#[test]
+fn chain_what_cannot_be_replaced_is_found_out_before() -> TestResult {
+    let dir = sandbox("unreplaceable")?;
+    let paths = unreplaceable(&dir)?;
+    let before = all_files(&dir)?;
+    for (what, path) in &paths {
+        let check = crate::check_replaceable(path);
+        assert!(check.is_err(), "{what}");
+        for (mover, run) in MOVERS {
+            assert!(run(path).is_err(), "{what}, {mover}");
+        }
+        assert_eq!(all_files(&dir)?, before, "{what}");
+        assert!(!dir.join("nowhere").exists(), "{what}");
+    }
+    #[cfg(windows)]
+    for (what, path) in paths.iter().filter(|(what, _)| what.contains("read-only")) {
+        let mut permissions = std::fs::metadata(path)
+            .map_err(|e| e.to_string())?
+            .permissions();
+        permissions.set_readonly(what.is_empty());
+        std::fs::set_permissions(path, permissions).map_err(|e| e.to_string())?;
+    }
+    // What can be replaced is left as it is by the check; so is nothing.
+    let path = dir.join("audit-chain.jsonl");
+    assert_eq!(crate::check_replaceable(&path), Ok(()));
+    assert!(!path.exists());
+    write(&path, 2)?;
+    let whole = std::fs::read(&path).map_err(|e| e.to_string())?;
+    assert_eq!(crate::check_replaceable(&path), Ok(()));
+    assert_eq!(std::fs::read(&path).map_err(|e| e.to_string())?, whole);
+    assert_eq!(kept_files(&dir)?, Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+/// A writer does not lock what a link at its lock's path leads to.
+#[test]
+fn chain_a_link_at_the_locks_path_is_refused() -> TestResult {
+    let dir = sandbox("lock-link")?;
+    let path = dir.join("audit-chain.jsonl");
+    let writer = write(&path, 2)?;
+    let whole = lines(&path)?;
+    let lock = dir.join("audit-chain.jsonl.lock");
+    std::fs::remove_file(&lock).map_err(|e| e.to_string())?;
+    let target = dir.join("elsewhere");
+    link(&target, &lock)?;
+    let attempt = writer.append(draft(1));
+    assert!(matches!(attempt, Err(ChainError::Io(_))), "{attempt:?}");
+    assert!(!target.exists());
+    assert_eq!(lines(&path)?, whole);
+    let _ = std::fs::remove_dir_all(dir);
     Ok(())
 }
 

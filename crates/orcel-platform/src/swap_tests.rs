@@ -2,11 +2,9 @@
 
 use super::*;
 
-/// A directory with the file `name` ("one") and its lock.
+/// A directory with the file `name` ("one").
 struct Dir {
     dir: PathBuf,
-    lock_path: PathBuf,
-    lock: File,
 }
 
 impl Dir {
@@ -17,21 +15,7 @@ impl Dir {
         ));
         std::fs::create_dir_all(&dir).expect("dir");
         std::fs::write(dir.join("name"), b"one").expect("name");
-        Self::of(dir)
-    }
-
-    fn of(dir: PathBuf) -> Self {
-        let lock_path = dir.join("name.lock");
-        let lock = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&lock_path)
-            .expect("lock");
-        Self {
-            dir,
-            lock_path,
-            lock,
-        }
+        Self { dir }
     }
 
     fn at(&self, name: &str) -> PathBuf {
@@ -39,7 +23,7 @@ impl Dir {
     }
 
     fn place(&self) -> Place {
-        Place::held(&self.lock, &self.lock_path, &self.at("name")).expect("place")
+        Place::hold(&self.at("name")).expect("place")
     }
 
     fn names(&self) -> Vec<String> {
@@ -108,7 +92,7 @@ fn a_file_is_kept_whole_and_where_it_is() {
         assert_eq!(kept.linked.is_none(), index == 1);
         assert_eq!(dir.read("name"), b"one");
         assert_eq!(dir.read("kept"), b"one");
-        assert_eq!(dir.names(), ["kept", "name", "name.lock"]);
+        assert_eq!(dir.names(), ["kept", "name"]);
         #[cfg(unix)]
         if index == 1 {
             use std::os::unix::fs::PermissionsExt;
@@ -202,7 +186,7 @@ fn only_unsupported_hard_links_lead_to_a_copy() {
             )
             .expect_err("the error");
         assert_eq!(failed.to_string(), expected);
-        assert_eq!(dir.names(), ["name", "name.lock"], "{expected}");
+        assert_eq!(dir.names(), ["name"], "{expected}");
     }
     #[cfg(windows)]
     let unsupported = [1, 50];
@@ -255,14 +239,26 @@ fn nothing_is_made_in_or_opened_from_another_directory() {
     let file = old(&place);
     assert!(keep_copy(&place, &file, &other.at("to")).is_err());
     assert!(place.stage(&other.at("to")).is_err());
-    let elsewhere = Place {
-        path: other.at("name"),
-        directory: place.directory,
-    };
+    assert!(place
+        .contains(&File::open(other.at("name")).expect("open"))
+        .is_err());
+    place.contains(&file).expect("the same directory");
+    let mut elsewhere = place;
+    elsewhere.path = other.at("name");
     assert!(elsewhere.open().is_err());
-    assert_eq!(other.names(), ["name", "name.lock"]);
-    // And while the lock is held the directory keeps its name.
+    assert_eq!(other.names(), ["name"]);
+    // And while it is held, nothing open in it, the directory, and what it is
+    // in, keep their names.
+    drop(file);
     assert!(std::fs::rename(&dir.dir, dir.dir.with_extension("moved")).is_err());
+    let inner = dir.at("inner");
+    std::fs::create_dir(&inner).expect("inner");
+    let place = Place::hold(&inner.join("name")).expect("place");
+    drop(elsewhere);
+    assert!(std::fs::rename(&dir.dir, dir.dir.with_extension("moved")).is_err());
+    assert!(std::fs::remove_dir(&inner).is_err());
+    drop(place);
+    std::fs::remove_dir(&inner).expect("no longer held");
 }
 
 /// The lock must have been opened at its very path.
@@ -272,16 +268,166 @@ fn a_place_behind_a_junction_is_refused() {
     let dir = Dir::new("junction");
     let link = dir.dir.with_extension("link");
     junction(&dir.dir, &link);
-    let through = Dir::of(link.clone());
-    let path = through.at("name");
-    let error = Place::held(&through.lock, &through.lock_path, &path).expect_err("a junction");
+    let error = Place::hold(&link.join("name")).expect_err("a junction");
+    assert!(
+        error.to_string().contains("link or not a folder"),
+        "{error}"
+    );
+    // Also further up.
+    std::fs::create_dir(dir.at("inner")).expect("inner");
+    let error = Place::hold(&link.join("inner").join("name")).expect_err("a junction");
     assert!(error.to_string().contains("real path"), "{error}");
     let _ = std::fs::remove_dir(link);
     // The way a path is written makes no difference.
-    let odd = PathBuf::from(dir.lock_path.to_string_lossy().to_uppercase());
-    Place::held(&dir.lock, &odd, &dir.at("name")).expect("another case");
-    let odd = dir.at(".").join("name.lock");
-    Place::held(&dir.lock, &odd, &dir.at("name")).expect("not normalized");
+    let odd = PathBuf::from(dir.at("name").to_string_lossy().to_uppercase());
+    Place::hold(&odd).expect("another case");
+    Place::hold(&dir.at(".").join("name")).expect("not normalized");
+}
+
+/// A name that Windows takes for a stream, a device or another name is none
+/// of a file to replace.
+#[cfg(windows)]
+#[test]
+fn only_a_plain_name_is_held() {
+    let dir = Dir::new("plain");
+    for name in [
+        "name:stream",
+        "name::$DATA",
+        "name.",
+        "name ",
+        "na?me",
+        "na\u{1}me",
+        "..",
+        "NUL",
+    ] {
+        let error = Place::hold(&dir.at(name)).expect_err(name);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name}: {error}");
+    }
+    // Neither where the path is taken as it is.
+    let mut verbatim = std::ffi::OsString::from(r"\\?\");
+    verbatim.push(dir.at("name."));
+    for path in [Path::new(&verbatim), Path::new(r"\\.\pipe\name")] {
+        let error = Place::hold(path).expect_err("not plain");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+    }
+    assert_eq!(dir.names(), ["name"]);
+}
+
+/// A longer path than there is room for is an error, not a piece of memory.
+#[cfg(windows)]
+#[test]
+fn a_path_that_does_not_fit_is_an_error() {
+    assert!(win::filled(vec![7; 4], 4).is_err());
+    assert!(win::filled(vec![7; 4], 5).is_err());
+    assert_eq!(win::filled(vec![7; 4], 3).expect("fits"), [7; 3]);
+}
+
+/// A file with a reparse point that is no link is not opened: its own bytes
+/// need not be the file's.
+#[cfg(windows)]
+#[test]
+fn a_reparse_point_that_is_no_link_is_refused() {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::IO::DeviceIoControl;
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    let dir = Dir::new("reparse");
+    let place = dir.place();
+    let file = OpenOptions::new()
+        .write(true)
+        .open(dir.at("name"))
+        .expect("open");
+    // A REPARSE_GUID_DATA_BUFFER of a tag nobody owns: tag, length, reserved,
+    // GUID, four bytes of data.
+    let mut buffer = Vec::new();
+    buffer.extend_from_slice(&0x0000_7ABC_u32.to_le_bytes());
+    buffer.extend_from_slice(&4_u32.to_le_bytes());
+    buffer.extend_from_slice(&[0x5A; 16]);
+    buffer.extend_from_slice(b"data");
+    let mut returned = 0;
+    // SAFETY: the handle is open for the call, and `buffer` holds as many
+    // bytes as are named.
+    unsafe {
+        DeviceIoControl(
+            HANDLE(file.as_raw_handle()),
+            FSCTL_SET_REPARSE_POINT,
+            Some(buffer.as_ptr().cast()),
+            buffer.len() as u32,
+            None,
+            0,
+            Some(&mut returned),
+            None,
+        )
+    }
+    .expect("a reparse point");
+    drop(file);
+    assert!(std::fs::symlink_metadata(dir.at("name"))
+        .expect("there")
+        .is_file());
+    let error = place.open().expect_err("a reparse point");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("reparse point"), "{error}");
+}
+
+/// The lock, too, is opened itself, and is a regular file.
+#[test]
+fn only_a_regular_file_is_opened_as_itself() {
+    let dir = Dir::new("itself");
+    let open = |name: &str| {
+        let mut options = OpenOptions::new();
+        open_itself(options.read(true).append(true).create(true), &dir.at(name))
+    };
+    open("name").expect("a file");
+    open("new").expect("a new file");
+    std::fs::create_dir(dir.at("folder")).expect("folder");
+    assert!(open("folder").is_err());
+    #[cfg(unix)]
+    for target in ["name", "nowhere"] {
+        let link = format!("link-to-{target}");
+        std::os::unix::fs::symlink(dir.at(target), dir.at(&link)).expect("link");
+        assert!(open(&link).is_err());
+        assert!(!dir.at("nowhere").exists());
+    }
+    #[cfg(windows)]
+    for target in ["folder", "nowhere"] {
+        let link = format!("link-to-{target}");
+        junction(&dir.at(target), &dir.at(&link));
+        assert!(open(&link).is_err());
+        assert!(!dir.at("nowhere").exists());
+    }
+}
+
+/// A copy is of the file that is replaced: one that changed since is not.
+#[test]
+fn a_file_that_changed_since_it_was_copied_is_not_replaced() {
+    let dir = Dir::new("swap-copied");
+    let place = dir.place();
+    for (round, changes) in [true, false].into_iter().enumerate() {
+        let file = old(&place);
+        let kept = keep_copy(&place, &file, &dir.at(&format!("kept-{round}"))).expect("keep");
+        let staged = staged(&dir, &place);
+        if changes {
+            let modified = file.metadata().expect("meta").modified().expect("modified");
+            dir.write("name", b"two");
+            let now = OpenOptions::new()
+                .write(true)
+                .open(dir.at("name"))
+                .expect("open");
+            now.set_modified(modified + std::time::Duration::from_secs(9))
+                .expect("modified");
+            let error = place
+                .swap(&staged, Some((file, &kept)))
+                .expect_err("changed");
+            assert!(!error.landed);
+            assert!(error.error.to_string().contains("since it was copied"));
+            assert_eq!(dir.read("name"), b"two");
+            staged.discard();
+        } else {
+            place.swap(&staged, Some((file, &kept))).expect("swap");
+            assert_eq!(dir.read("name"), b"new");
+            assert_eq!(dir.read("kept-1"), b"two");
+        }
+    }
 }
 
 /// A link is never opened, whether it leads anywhere or not, nor is a
@@ -392,11 +538,23 @@ fn a_read_only_file_is_refused_with_its_remedy() {
     std::fs::set_permissions(dir.at("name"), permissions).expect("read-only");
     let error = place.open().expect_err("read-only");
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-    for part in ["flush it to disk", "read-only attribute", "permissions"] {
+    for part in ["flush it to disk", "clear its read-only attribute"] {
         assert!(error.to_string().contains(part), "{error}");
     }
     std::fs::set_permissions(dir.at("name"), writable).expect("writable");
     old(&place);
+    // Another cause gets no such advice.
+    let denied = std::process::Command::new("icacls")
+        .arg(dir.at("name"))
+        .args(["/deny", "*S-1-1-0:(WD)"])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .expect("icacls");
+    assert!(denied.success());
+    let error = place.open().expect_err("denied");
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(!error.to_string().contains("attribute"), "{error}");
+    assert!(error.to_string().contains("permissions"), "{error}");
 }
 
 /// A kept file's bytes are on disk before its new name is.
@@ -473,9 +631,12 @@ fn a_swap_replaces_the_old_file_also_while_it_is_open() {
         let reader = open.then(|| File::open(dir.at("name")).expect("reader"));
         let staged = staged(&dir, &place);
         assert_eq!(dir.read("staged"), b"new");
-        place.swap(&staged, Some(old(&place))).expect("swap");
+        let file = old(&place);
+        let kept = place.keep(&file, &dir.at("kept")).expect("keep");
+        place.swap(&staged, Some((file, &kept))).expect("swap");
         assert_eq!(dir.read("name"), b"new");
-        assert_eq!(dir.names(), ["name", "name.lock"]);
+        assert_eq!(dir.read("kept"), b"one");
+        assert_eq!(dir.names(), ["kept", "name"]);
         if let Some(mut reader) = reader {
             use std::io::Read as _;
             let mut read = Vec::new();
@@ -505,7 +666,7 @@ fn a_swap_without_an_old_file_replaces_nothing() {
     std::fs::remove_file(dir.at("name")).expect("gone");
     place.swap(&new, None).expect("swap");
     assert_eq!(dir.read("name"), b"new");
-    assert_eq!(dir.names(), ["name", "name.lock"]);
+    assert_eq!(dir.names(), ["name"]);
 }
 
 /// The file that is replaced is the one that was kept.
@@ -514,13 +675,16 @@ fn a_swap_replaces_no_other_file() {
     let dir = Dir::new("swap-other");
     let place = dir.place();
     let file = old(&place);
+    let kept = place.keep(&file, &dir.at("kept")).expect("keep");
     let staged = staged(&dir, &place);
     dir.take("name");
-    let error = place.swap(&staged, Some(file)).expect_err("another file");
+    let error = place
+        .swap(&staged, Some((file, &kept)))
+        .expect_err("another file");
     assert!(!error.landed);
     assert_eq!(dir.read("name"), b"taken");
     staged.discard();
-    assert_eq!(dir.names(), ["name", "name-away", "name.lock"]);
+    assert_eq!(dir.names(), ["kept", "name", "name-away"]);
 }
 
 /// What took the staged name is not put in place, and not deleted.
@@ -530,7 +694,9 @@ fn a_swap_puts_no_other_file_in_place() {
     let place = dir.place();
     let new = staged(&dir, &place);
     dir.take("staged");
-    match place.swap(&new, Some(old(&place))) {
+    let file = old(&place);
+    let kept = place.keep(&file, &dir.at("kept")).expect("keep");
+    match place.swap(&new, Some((file, &kept))) {
         Ok(()) => assert_eq!(dir.read("name"), b"new"),
         Err(error) => {
             assert!(!error.landed);
@@ -552,8 +718,10 @@ fn a_swap_is_checked_once_it_is_made() {
     let dir = Dir::new("swap-landed");
     let place = dir.place();
     let staged = staged(&dir, &place);
+    let file = old(&place);
+    let kept = place.keep(&file, &dir.at("kept")).expect("keep");
     let error = place
-        .swap_with(&staged, Some(old(&place)), || dir.take("name"))
+        .swap_with(&staged, Some((file, &kept)), || dir.take("name"))
         .expect_err("another file");
     assert!(error.landed);
     assert_eq!(dir.read("name"), b"taken");
@@ -570,17 +738,17 @@ fn a_long_path_is_kept_and_swapped() {
         deep.push("d".repeat(50));
     }
     std::fs::create_dir_all(&deep).expect("deep");
-    let dir = Dir::of(deep);
+    let dir = Dir { dir: deep };
     dir.write("name", b"one");
     let place = dir.place();
     let file = old(&place);
     let kept = place.keep(&file, &dir.at("kept")).expect("keep");
     let staged = staged(&dir, &place);
-    place.swap(&staged, Some(file)).expect("swap");
+    place.swap(&staged, Some((file, &kept))).expect("swap");
     kept.remove_spare();
     assert_eq!(dir.read("name"), b"new");
     assert_eq!(dir.read("kept"), b"one");
-    assert_eq!(dir.names(), ["kept", "name", "name.lock"]);
+    assert_eq!(dir.names(), ["kept", "name"]);
 }
 
 /// The plain rename, which a filesystem without POSIX renames gets.

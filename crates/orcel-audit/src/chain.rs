@@ -33,8 +33,11 @@
 //!
 //! Only a regular file is replaced. A link at the chain's path, which a
 //! writer does follow, is refused by both operations, and so is, on Windows,
-//! a path with a link, junction, substituted or mapped drive on it, and a
-//! file that cannot be opened to be flushed (a read-only one).
+//! any other reparse point there, a path with a link, junction, substituted
+//! or mapped drive on it, a name that is not a plain file name, and a file
+//! that cannot be opened to be flushed (a read-only one, or one that another
+//! program has open without sharing it for writing). [`check_replaceable`]
+//! says so beforehand. A link at the lock's path is refused by writers too.
 //!
 //! Appending takes an OS lock on `<chain>.lock` (several orcelds append to
 //! one file), brings this writer's view up to the file's end (verifying
@@ -79,7 +82,7 @@ use orcel_contracts::job::ExecutionState;
 use orcel_contracts::lease::DispatchAuthority;
 use orcel_contracts::Contract;
 use orcel_platform::files::{sync_parent_dir, unique_token};
-use orcel_platform::swap::{Kept, Place, SwapError};
+use orcel_platform::swap::{open_itself, Kept, Place, SwapError};
 use serde_json::{json, Value};
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -791,9 +794,7 @@ fn lock(lock_path: &Path) -> Result<Held, ChainError> {
     Ok(Held { file, _turn: turn })
 }
 fn os_lock(lock_path: &Path) -> Result<File, ChainError> {
-    let file = crate::open_options()
-        .read(true)
-        .open(lock_path)
+    let file = open_itself(crate::open_options().read(true), lock_path)
         .map_err(|error| io_error("open the chain lock", error))?;
     let deadline = Instant::now() + LOCK_WAIT;
     loop {
@@ -1007,10 +1008,29 @@ struct Old {
     stopped: String,
 }
 
-/// The chain's place, with its lock held.
-fn place_of(lock: &Held, path: &Path) -> Result<Place, ChainError> {
-    Place::held(&lock.file, &lock_path_of(path), path)
-        .map_err(|error| io_error("look at the chain's path", error))
+/// The chain's place, and its lock: its folder is held before the lock in it
+/// is opened.
+fn lock_place(path: &Path) -> Result<(Place, Held), ChainError> {
+    let failed = |error| io_error("look at the chain's path", error);
+    let place = Place::hold(path).map_err(failed)?;
+    let lock = lock(&lock_path_of(path))?;
+    place.contains(&lock.file).map_err(failed)?;
+    Ok((place, lock))
+}
+
+/// The chain file at `place`, if there is one.
+fn open_old(place: &Place) -> Result<Option<File>, ChainError> {
+    place
+        .open()
+        .map_err(|error| io_error("open the chain", error))
+}
+
+/// Whether [`move_aside`] or [`open_after_reset`] could replace what is at
+/// `path` now (nothing there can be replaced too): what they refuse is refused
+/// here, before anything is done that cannot be taken back. They check again.
+pub fn check_replaceable(path: &Path) -> Result<(), ChainError> {
+    let (place, _lock) = lock_place(path)?;
+    open_old(&place).map(drop)
 }
 
 /// How [`replace_file`] opens the new file.
@@ -1043,6 +1063,7 @@ fn replace_file(
     let (name, kept): (_, Option<Kept>) = kept.unzip();
     const IN_PLACE: &str = "the new chain file was put in place, but";
     const NEXT: &str = "run `orceld audit-verify` before another try";
+    let old = old.zip(kept.as_ref());
     match write_and_swap(place, path, old, opening, moved) {
         Ok(file_id) => {
             step("swapped")
@@ -1068,7 +1089,7 @@ fn replace_file(
 fn write_and_swap(
     place: &Place,
     path: &Path,
-    old: Option<File>,
+    old: Option<(File, &Kept)>,
     opening: Opening<'_>,
     moved: Option<Value>,
 ) -> Result<String, (ChainError, bool)> {
@@ -1758,12 +1779,9 @@ pub struct MovedAside {
 /// linked file. A continuation, never a clean slate: everything the old
 /// file held stays, and the gap is recorded.
 pub fn move_aside(path: &Path, log: &str) -> Result<MovedAside, ChainError> {
-    let lock = lock(&lock_path_of(path))?;
-    let place = place_of(&lock, path)?;
-    let file = place
-        .open()
-        .and_then(|file| file.ok_or_else(|| io::ErrorKind::NotFound.into()))
-        .map_err(|error| io_error("open the chain", error))?;
+    let (place, _lock) = lock_place(path)?;
+    let file = open_old(&place)?
+        .ok_or_else(|| io_error("open the chain", io::ErrorKind::NotFound.into()))?;
     let mut scanner = Scanner::new(BufReader::new(&file));
     let mut stopped = "end".to_owned();
     loop {
@@ -1823,17 +1841,13 @@ pub struct ResetOpened {
 /// reset record digest and seq). The verifier reports such a file as
 /// `reset_by_owner`, never silently intact.
 pub fn open_after_reset(path: &Path, log: &str, reset: Value) -> Result<ResetOpened, ChainError> {
-    let lock = lock(&lock_path_of(path))?;
-    let place = place_of(&lock, path)?;
-    let old = place
-        .open()
-        .map_err(|error| io_error("open the chain", error))?
-        .map(|file| Old {
-            file,
-            what: "quarantine-reset-",
-            action: "move the abandoned chain aside",
-            stopped: "abandoned by an owner anchor reset".to_owned(),
-        });
+    let (place, _lock) = lock_place(path)?;
+    let old = open_old(&place)?.map(|file| Old {
+        file,
+        what: "quarantine-reset-",
+        action: "move the abandoned chain aside",
+        stopped: "abandoned by an owner anchor reset".to_owned(),
+    });
     let opening = Opening {
         log,
         link: None,

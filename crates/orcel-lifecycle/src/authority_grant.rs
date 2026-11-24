@@ -561,6 +561,21 @@ pub fn opening_anchor(opened: &Value) -> Result<orcel_contracts::event::AnchorRe
     })
 }
 
+/// The reset and the file it opens: `reset` asks the service (or finds that
+/// it did reset already) only once the chain at `chain` can be replaced, as
+/// the service's reset cannot be taken back. Opening the file checks again.
+pub fn reset_chain(
+    chain: &std::path::Path,
+    reset: impl FnOnce() -> Result<Value, LifecycleError>,
+) -> Result<(Value, Value), LifecycleError> {
+    orcel_audit::check_replaceable(chain).map_err(|error| {
+        LifecycleError::state(format!("nothing was reset or asked for: {error}"))
+    })?;
+    let status = reset()?;
+    let opened = open_reset_chain(chain, &status)?;
+    Ok((status, opened))
+}
+
 /// After a confirmed anchor reset: opens the new first chain file at
 /// `chain`, naming the reset record from `status` (the service's
 /// `AnchorStatus` answer). Never keeps a file found on disk: whatever is at
@@ -770,6 +785,21 @@ mod tests {
             opened["new_file_id"].as_str().unwrap_or_default()
         );
         assert!(opening_anchor(&serde_json::json!({})).is_err());
+        // A chain that cannot be replaced is found out before the service is
+        // asked; one that can be is replaced after it.
+        let folder = dir.join("folder");
+        std::fs::create_dir(&folder).map_err(|e| e.to_string())?;
+        let asked = std::cell::Cell::new(false);
+        let ask = || {
+            asked.set(true);
+            Ok(status.clone())
+        };
+        assert!(reset_chain(&folder, ask).is_err());
+        assert!(!asked.get());
+        let fresh = dir.join("fresh-chain.jsonl");
+        let (told, opened_fresh) = reset_chain(&fresh, ask).map_err(|e| e.to_string())?;
+        assert!(asked.get() && told == status);
+        assert!(opened_fresh["new_file_id"].is_string());
         // Resumed (the service still reports the same reset): the file found
         // on disk is never kept, even the one this reset opened; it is moved
         // aside and a fresh file opens.

@@ -6,8 +6,9 @@
 //! through the handle it was opened or created with, which is opened without
 //! following a link, and a name counts only while that file has it. On
 //! Windows the link, the rename and every delete go through such a handle
-//! and cannot leave its directory, and each handle must be in the directory
-//! the lock was found in. On Unix, where no elevated command does this, names
+//! and cannot leave its directory, and each handle, the lock's included, must
+//! be in the directory, which is held open so that it can be neither renamed
+//! nor deleted meanwhile. On Unix, where no elevated command does this, names
 //! are checked just before they are used. A process that writes to the
 //! directory without taking the lock can still interfere; what it puts at
 //! one of the names is neither copied nor linked nor deleted nor taken for
@@ -19,12 +20,15 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 
-/// A file's path in a directory whose lock the caller holds.
+/// A file's path in a directory that is held.
 #[derive(Debug)]
 pub struct Place {
     path: PathBuf,
+    /// Held without sharing it for deletion.
     #[cfg(windows)]
-    directory: Vec<u16>,
+    _directory: File,
+    #[cfg(windows)]
+    id: Identity,
 }
 
 /// A new file beside the place, through the handle that created it.
@@ -44,6 +48,16 @@ pub struct Kept {
     to: PathBuf,
     /// The file, if this is a hard link of it.
     linked: Option<Identity>,
+    /// What the file was when this copy of it was made.
+    copied: Option<Stamp>,
+}
+
+/// A file's length and last write.
+type Stamp = (u64, Option<std::time::SystemTime>);
+
+fn stamp(file: &File) -> io::Result<Stamp> {
+    let found = file.metadata()?;
+    Ok((found.len(), found.modified().ok()))
 }
 
 /// Why [`Place::swap`] failed.
@@ -54,33 +68,38 @@ pub struct SwapError {
     pub landed: bool,
 }
 
-type Identity = (u64, u64);
+type Identity = (u64, u128);
 
 impl Place {
-    /// `path`, whose lock file `lock` was opened at `lock_path` and is held.
-    /// On Windows an error unless that is the very path the system opened
-    /// the lock at: a link or junction on it (or a substituted or mapped
-    /// drive) may lead elsewhere the next time.
-    pub fn held(lock: &File, lock_path: &Path, path: &Path) -> io::Result<Self> {
+    /// Holds the directory of `path`, before anything in it is opened. On
+    /// Windows an error unless the system opens the directory at that very
+    /// path: a link or junction on it (or a substituted or mapped drive) may
+    /// lead elsewhere the next time. So is a name that Windows takes for
+    /// something else than a file of that name.
+    pub fn hold(path: &Path) -> io::Result<Self> {
         #[cfg(windows)]
         {
-            let (opened, expected) = (win::final_path(lock)?, win::long_path(lock_path)?);
+            let path = win::plain(path)?;
+            let directory = path.parent().unwrap_or(&path);
+            let held = win::hold_directory(directory)?;
+            let (opened, expected) = (win::final_path(&held)?, win::long_path(directory)?);
             let lower = |path: &[u16]| String::from_utf16_lossy(path).to_lowercase();
             if lower(&opened) != lower(&expected) {
                 return Err(io::Error::other(format!(
-                    "its lock was opened at {}, which is not its path (a link, a junction or a \
-                     substituted drive): use the real path",
+                    "its folder was opened at {}, which is not its path (a link, a junction or a \
+                     substituted or mapped drive): use the real path",
                     String::from_utf16_lossy(&opened)
                 )));
             }
+            let id = identity(&held)?;
             Ok(Self {
-                path: path.to_path_buf(),
-                directory: win::directory_of(lock)?,
+                path,
+                _directory: held,
+                id,
             })
         }
         #[cfg(not(windows))]
         {
-            let _ = (lock, lock_path);
             Ok(Self {
                 path: path.to_path_buf(),
             })
@@ -96,39 +115,31 @@ impl Place {
     }
 
     fn open_with(&self, inspected: impl FnOnce()) -> io::Result<Option<File>> {
-        let refused = || {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "it is a link or not a regular file; nothing was moved or opened",
-            )
-        };
         match std::fs::symlink_metadata(&self.path) {
             Ok(found) if found.is_file() => {}
-            Ok(_) => return Err(refused()),
+            Ok(_) => return Err(not_a_regular_file()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         }
         inspected();
         let mut options = OpenOptions::new();
         options.read(true).write(cfg!(windows));
-        not_through_a_link(&mut options);
-        let file = options.open(&self.path).map_err(|error| {
+        let file = open_itself(&mut options, &self.path).map_err(|error| {
             if error.kind() != io::ErrorKind::PermissionDenied {
                 return error;
             }
-            let remedy = if cfg!(windows) {
-                "clear its read-only attribute, and check that its permissions let you write to it"
+            let read_only = std::fs::symlink_metadata(&self.path)
+                .is_ok_and(|found| cfg!(windows) && found.permissions().readonly());
+            let remedy = if read_only {
+                "clear its read-only attribute"
             } else {
-                "check that its permissions let you read it"
+                "its permissions do not let you"
             };
             io::Error::new(
                 error.kind(),
                 format!("it cannot be opened to flush it to disk: {error}; {remedy}"),
             )
         })?;
-        if !file.metadata()?.is_file() {
-            return Err(refused());
-        }
         self.contains(&file)?;
         Ok(Some(file))
     }
@@ -155,6 +166,7 @@ impl Place {
             from: self.path.clone(),
             to: to.to_path_buf(),
             linked: None,
+            copied: None,
         };
         let flushed = match link(file, &self.path, to) {
             Ok(()) => {
@@ -164,7 +176,7 @@ impl Place {
                 is_at(file, to).and_then(|()| flush(file))
             }
             Err(error) if hard_links_unsupported(&error) => {
-                self.copy(file, to, || {})?;
+                kept.copied = Some(self.copy(file, to, || {})?);
                 Ok(())
             }
             Err(error) => return Err(error),
@@ -180,25 +192,22 @@ impl Place {
 
     /// Copies all of `source` to `to`, which must not exist yet, owner-only
     /// on Unix, and flushes it. A partial copy is removed, and so is one of a
-    /// file whose length changed (`read` runs when the bytes have been read).
-    fn copy(&self, source: &File, to: &Path, read: impl FnOnce()) -> io::Result<()> {
-        // A reparse point that is no link: its own bytes are not the file's.
-        #[cfg(windows)]
-        if win::is_reparse_point(&source.metadata()?) {
-            return Err(io::Error::other("a reparse point is not copied"));
-        }
+    /// file that changed (`read` runs when the bytes have been read).
+    fn copy(&self, source: &File, to: &Path, read: impl FnOnce()) -> io::Result<Stamp> {
         let mut copy = self.stage(to)?;
         let mut source = source;
+        let before = stamp(source)?;
         let mut fill = || {
             source.rewind()?;
             io::copy(&mut source, &mut copy.file)
         };
         let filled = fill().and_then(|bytes| {
             read();
-            if bytes != source.metadata()?.len() {
+            if bytes != before.0 || stamp(source)? != before {
                 return Err(io::Error::other("the file changed while it was copied"));
             }
-            copy.file.sync_all()
+            copy.file.sync_all()?;
+            Ok(before)
         });
         if filled.is_err() {
             copy.discard();
@@ -212,7 +221,7 @@ impl Place {
     pub fn stage(&self, to: &Path) -> io::Result<Staged> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
-        not_through_a_link(&mut options);
+        itself(&mut options);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         #[cfg(windows)]
@@ -231,19 +240,20 @@ impl Place {
         }
     }
 
-    /// Puts `staged` at the place with one rename: over `old`, or where there
-    /// is nothing. Fails before the rename when `old` is not what is there
-    /// any longer, and after it when `staged` is not. On Windows the rename
+    /// Puts `staged` at the place with one rename: over the old file, which
+    /// was kept, or where there is nothing. Fails before the rename when the
+    /// old file is not what is there any longer, or changed since it was
+    /// copied, and after it when `staged` is not. On Windows the rename
     /// is written through; on Unix the caller makes it durable with
     /// [`sync_parent_dir`].
-    pub fn swap(&self, staged: &Staged, old: Option<File>) -> Result<(), SwapError> {
+    pub fn swap(&self, staged: &Staged, old: Option<(File, &Kept)>) -> Result<(), SwapError> {
         self.swap_with(staged, old, || {})
     }
 
     fn swap_with(
         &self,
         staged: &Staged,
-        old: Option<File>,
+        old: Option<(File, &Kept)>,
         renamed: impl FnOnce(),
     ) -> Result<(), SwapError> {
         self.rename(staged, old).map_err(|error| SwapError {
@@ -257,12 +267,15 @@ impl Place {
         })
     }
 
-    fn rename(&self, staged: &Staged, old: Option<File>) -> io::Result<()> {
+    fn rename(&self, staged: &Staged, old: Option<(File, &Kept)>) -> io::Result<()> {
         let replace = old.is_some();
         // Closed before it is replaced, as not every filesystem replaces an
         // open file.
-        if let Some(old) = old {
+        if let Some((old, kept)) = old {
             is_at(&old, &self.path)?;
+            if kept.copied.is_some() && kept.copied != Some(stamp(&old)?) {
+                return Err(io::Error::other("the file changed since it was copied"));
+            }
         }
         #[cfg(windows)]
         {
@@ -279,10 +292,11 @@ impl Place {
         }
     }
 
-    /// An error unless `file` was opened in the directory the lock is in.
-    fn contains(&self, file: &File) -> io::Result<()> {
+    /// An error unless `file` was opened in the directory that is held.
+    /// Checked on Windows.
+    pub fn contains(&self, file: &File) -> io::Result<()> {
         #[cfg(windows)]
-        if win::directory_of(file)? != self.directory {
+        if identity(&win::directory_of(file)?)? != self.id {
             return Err(io::Error::other("another directory took its place"));
         }
         #[cfg(not(windows))]
@@ -327,9 +341,36 @@ impl Kept {
     }
 }
 
-/// Opens what is at the path, never what a link there leads to, and never
-/// waits for a pipe's other end.
-fn not_through_a_link(options: &mut OpenOptions) {
+fn not_a_regular_file() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "it is a link or not a regular file; nothing was moved or opened",
+    )
+}
+
+/// Opens the regular file at `path` with `options`: never what a link there
+/// leads to, and never waiting for a pipe's other end. On Windows any other
+/// reparse point (a cloud placeholder, a deduplicated file) is refused too:
+/// opened like that, its bytes need not be the file's.
+pub fn open_itself(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
+    itself(options);
+    let file = options.open(path)?;
+    let found = file.metadata()?;
+    if !found.is_file() {
+        return Err(not_a_regular_file());
+    }
+    #[cfg(windows)]
+    if win::is_reparse_point(&found) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "it is a reparse point (an online-only or deduplicated file, say), not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// For opening what is at a path itself.
+fn itself(options: &mut OpenOptions) {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
     #[cfg(windows)]
@@ -357,7 +398,10 @@ fn hard_link(file: &File, from: &Path, to: &Path) -> io::Result<()> {
 /// Whether the error says that the filesystem has no hard links, as against
 /// every other reason why one was not made. `EPERM` is what Linux answers for
 /// such a filesystem (and for another user's file, or from a system call
-/// filter: what is copied then is the checked file all the same).
+/// filter: what is copied then is the checked file all the same). A network
+/// filesystem answers with whatever its server does: one that has no hard
+/// links and says so otherwise is refused, not copied, and one that says so
+/// for another reason gets a copy.
 fn hard_links_unsupported(error: &io::Error) -> bool {
     #[cfg(target_os = "linux")]
     let unsupported = [libc::EPERM, libc::ENOTSUP, libc::ENOSYS];
@@ -387,7 +431,8 @@ fn identity(file: &File) -> io::Result<Identity> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        file.metadata().map(|found| (found.dev(), found.ino()))
+        file.metadata()
+            .map(|found| (found.dev(), found.ino().into()))
     }
     #[cfg(windows)]
     {
@@ -405,11 +450,11 @@ fn identity_at(path: &Path) -> io::Result<Identity> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        std::fs::symlink_metadata(path).map(|found| (found.dev(), found.ino()))
+        std::fs::symlink_metadata(path).map(|found| (found.dev(), found.ino().into()))
     }
     #[cfg(windows)]
     {
-        win::identity(&win::open_itself(path, 0)?)
+        win::identity(&win::open_to_compare(path, 0)?)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -422,12 +467,13 @@ fn identity_at(path: &Path) -> io::Result<Identity> {
 mod win {
     use super::Identity;
     use crate::files::{verbatim, windows_error};
+    use std::ffi::OsString;
     use std::fs::{File, OpenOptions};
     use std::io;
-    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
     use std::os::windows::io::AsRawHandle as _;
-    use std::path::Path;
+    use std::path::{Component, Path, PathBuf, Prefix};
     use windows::core::PCWSTR;
     use windows::Wdk::Storage::FileSystem::{
         FileLinkInformation, FileRenameInformation, FileRenameInformationEx, NtSetInformationFile,
@@ -439,11 +485,13 @@ mod win {
         ERROR_NOT_SUPPORTED, HANDLE,
     };
     use windows::Win32::Storage::FileSystem::{
-        FileDispositionInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW,
-        GetLongPathNameW, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_FLAG_WRITE_THROUGH, FILE_GENERIC_WRITE, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-        GETFINALPATHNAMEBYHANDLE_FLAGS, VOLUME_NAME_DOS,
+        FileDispositionInfo, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        GetFinalPathNameByHandleW, GetLongPathNameW, SetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH,
+        FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GETFINALPATHNAMEBYHANDLE_FLAGS,
+        VOLUME_NAME_DOS,
     };
     use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -461,7 +509,7 @@ mod win {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_WRITE_THROUGH.0);
     }
 
-    pub(super) fn open_itself(path: &Path, access: u32) -> io::Result<File> {
+    pub(super) fn open_to_compare(path: &Path, access: u32) -> io::Result<File> {
         OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES.0 | access)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
@@ -473,15 +521,89 @@ mod win {
     }
 
     pub(super) fn identity(file: &File) -> io::Result<Identity> {
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let handle = HANDLE(file.as_raw_handle());
+        let mut info = FILE_ID_INFO::default();
         // SAFETY: the handle is open for the call, as `file` outlives it;
-        // `info` is a valid out pointer.
-        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
-            .map_err(windows_error)?;
+        // `info` is one FILE_ID_INFO to write to.
+        let found = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileIdInfo,
+                std::ptr::from_mut(&mut info).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            )
+        };
+        match found.map_err(windows_error) {
+            Ok(()) => {
+                return Ok((
+                    info.VolumeSerialNumber,
+                    u128::from_le_bytes(info.FileId.Identifier),
+                ))
+            }
+            Err(error) if unsupported(&error) => {}
+            Err(error) => return Err(error),
+        }
+        // A filesystem without 128-bit ids has no more than these.
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: as above.
+        unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(windows_error)?;
         Ok((
             u64::from(info.dwVolumeSerialNumber),
-            u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+            u128::from(info.nFileIndexHigh) << 32 | u128::from(info.nFileIndexLow),
         ))
+    }
+
+    /// Whether the filesystem does not know the request.
+    fn unsupported(error: &io::Error) -> bool {
+        [
+            ERROR_INVALID_PARAMETER,
+            ERROR_INVALID_FUNCTION,
+            ERROR_NOT_SUPPORTED,
+        ]
+        .iter()
+        .any(|code| error.raw_os_error() == Some(code.0 as i32))
+    }
+
+    /// `path`, absolute, if its name is a file's: not one of a stream or a
+    /// device, nor one that Windows shortens.
+    pub(super) fn plain(path: &Path) -> io::Result<PathBuf> {
+        let absolute = std::path::absolute(path)?;
+        let name = path.file_name().unwrap_or_default();
+        let odd = |unit: u16| unit < 0x20 || "\"*/:<>?\\|".encode_utf16().any(|it| it == unit);
+        let last = name.encode_wide().last();
+        if !matches!(absolute.components().next(), Some(Component::Prefix(prefix))
+                if !matches!(prefix.kind(), Prefix::DeviceNS(_)))
+            || name.encode_wide().any(odd)
+            || matches!(last, None | Some(0x20 | 0x2e))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "its name is not a plain file name",
+            ));
+        }
+        Ok(absolute)
+    }
+
+    /// Opens the directory itself, so that it cannot be renamed or deleted
+    /// while the handle is open. (A handle that may only read attributes
+    /// would not see to that.)
+    pub(super) fn hold_directory(path: &Path) -> io::Result<File> {
+        let mut options = OpenOptions::new();
+        options
+            .access_mode(FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0);
+        directory(&mut options, path)
+    }
+
+    fn directory(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
+        let directory = options
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)?;
+        let found = directory.metadata()?;
+        if !found.is_dir() || is_reparse_point(&found) {
+            return Err(io::Error::other("its folder is a link or not a folder"));
+        }
+        Ok(directory)
     }
 
     /// The `\\?\` path the system opened `file` at.
@@ -508,23 +630,28 @@ mod win {
         filled(long, length)
     }
 
-    fn filled(mut path: Vec<u16>, length: usize) -> io::Result<Vec<u16>> {
+    pub(super) fn filled(mut path: Vec<u16>, length: usize) -> io::Result<Vec<u16>> {
         if length == 0 {
             return Err(io::Error::last_os_error());
+        }
+        // Then it is the length that would be needed.
+        if length >= path.len() {
+            return Err(io::Error::other("a path is longer than any can be"));
         }
         path.truncate(length);
         Ok(path)
     }
 
     /// The directory the system opened `file` in.
-    pub(super) fn directory_of(file: &File) -> io::Result<Vec<u16>> {
-        let mut path = final_path(file)?;
-        let end = path
-            .iter()
-            .rposition(|unit| *unit == u16::from(b'\\'))
+    pub(super) fn directory_of(file: &File) -> io::Result<File> {
+        let path = PathBuf::from(OsString::from_wide(&final_path(file)?));
+        let parent = path
+            .parent()
             .ok_or_else(|| io::Error::other("the file's directory is not known"))?;
-        path.truncate(end);
-        Ok(path)
+        directory(
+            OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0),
+            parent,
+        )
     }
 
     /// Renames `file` to the name of `to` in its own directory.
@@ -538,17 +665,7 @@ mod win {
         let flags = replace | FILE_RENAME_POSIX_SEMANTICS;
         match set_name(file, FileRenameInformationEx, flags, to) {
             // A filesystem without them.
-            Err(error)
-                if [
-                    ERROR_INVALID_PARAMETER,
-                    ERROR_INVALID_FUNCTION,
-                    ERROR_NOT_SUPPORTED,
-                ]
-                .iter()
-                .any(|code| error.raw_os_error() == Some(code.0 as i32)) =>
-            {
-                set_name(file, FileRenameInformation, replace, to)
-            }
+            Err(error) if unsupported(&error) => set_name(file, FileRenameInformation, replace, to),
             done => done,
         }
     }
@@ -630,7 +747,7 @@ mod win {
 
     /// Deletes the name `path` if it is one of the file `wanted`.
     pub(super) fn delete_if(path: &Path, wanted: Identity) -> io::Result<()> {
-        let file = open_itself(path, DELETE.0)?;
+        let file = open_to_compare(path, DELETE.0)?;
         if identity(&file)? == wanted {
             delete(&file)?;
         }
