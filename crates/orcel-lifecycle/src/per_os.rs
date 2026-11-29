@@ -112,24 +112,39 @@ impl Os {
     }
 
     /// Why `orcel <command>` is refused on this OS before it does anything,
-    /// or `None` when this OS runs it. macOS refuses the ChatGPT tunnel and
-    /// its supervisor (`start`, `stop`, `status`, `supervise`, `tunnel`) and
-    /// the desktop app (`app`), which Orcel has on Windows only for now.
-    /// Nothing changes on Windows or Linux.
+    /// or `None` when this OS runs it. Nothing is refused on Windows or
+    /// Linux here.
+    ///
+    /// On macOS only the commands the macOS M1 activation (SG-000136)
+    /// names run ([`MACOS_COMMANDS`]): an explicit allowlist, so a command
+    /// added later stays refused there until a grain says otherwise. Every
+    /// other command (the ChatGPT tunnel and its supervisor, the desktop
+    /// app, remote sessions, protected executables, web search keys, Full
+    /// User control, the authority service, the audit anchors, the browser,
+    /// legacy state) is refused, and says macOS doesn't support it yet.
     pub fn unsupported_command(self, command: &str) -> Option<String> {
+        if self != Os::MacOs || MACOS_COMMANDS.contains(&command) {
+            return None;
+        }
         let what = match command {
             "start" | "stop" | "status" | "supervise" | "tunnel" => {
                 "the ChatGPT tunnel and its supervised client run on Windows only for now"
             }
             "app" => "the Orcel desktop app is on Windows only for now",
-            _ => return None,
+            "remote" => {
+                "remote sessions through a relay are not part of the macOS install \
+                 (SG-000136) yet"
+            }
+            "full-control" | "authority" | "browser" => {
+                "Full User desktop control and the Orcel authority service that grants its \
+                 leases are Windows only for now"
+            }
+            _ => "it is not part of the macOS install (SG-000136) yet",
         };
-        (self == Os::MacOs).then(|| {
-            format!(
-                "macOS doesn't support `orcel {command}` yet: {what}. Local MCP clients use \
-                 `orcel mcp stdio`, and `orcel doctor` checks the install"
-            )
-        })
+        Some(format!(
+            "macOS doesn't support `orcel {command}` yet: {what}. Local MCP clients use \
+             `orcel mcp stdio`, and `orcel doctor` checks the install"
+        ))
     }
 
     /// What a workspace change says last: how running sessions pick it up.
@@ -215,6 +230,28 @@ impl Os {
     }
 }
 
+/// The `orcel` commands that run on macOS: exactly the lifecycle and MCP
+/// commands the macOS M1 activation (SG-000136) names. Everything else is
+/// refused there before it reads or creates anything
+/// ([`Os::unsupported_command`]).
+pub const MACOS_COMMANDS: &[&str] = &[
+    "help",
+    "--help",
+    "-h",
+    "version",
+    "--version",
+    "install",
+    "uninstall",
+    "update",
+    "rollback",
+    "self-check",
+    "doctor",
+    "mcp",
+    "workspace",
+    "approvals",
+    "emergency-revoke",
+];
+
 /// `orceld`'s file name on this OS (`orceld.exe` on Windows).
 pub fn orceld_file_name() -> String {
     Os::CURRENT.executable_name("orceld")
@@ -259,12 +296,27 @@ mod tests {
         }
     }
 
-    /// macOS refuses the tunnel, its supervisor and the desktop app by name,
-    /// and says so; no other OS refuses anything here, and no other command
-    /// is refused on macOS.
+    /// macOS runs only the SG-000136 allowlist and refuses everything else,
+    /// and says so; no other OS refuses anything here.
     #[test]
-    fn macos_refuses_the_tunnel_commands_and_the_app_by_name() {
-        for command in ["start", "stop", "status", "supervise", "tunnel", "app"] {
+    fn macos_refuses_every_command_outside_the_activation() {
+        for command in [
+            "start",
+            "stop",
+            "status",
+            "supervise",
+            "tunnel",
+            "app",
+            "remote",
+            "exec",
+            "search",
+            "full-control",
+            "authority",
+            "audit",
+            "browser",
+            "state",
+            "a-command-added-later",
+        ] {
             let refusal = Os::MacOs.unsupported_command(command).unwrap_or_default();
             assert!(
                 refusal.starts_with(&format!("macOS doesn't support `orcel {command}` yet")),
@@ -275,18 +327,29 @@ mod tests {
                 assert_eq!(os.unsupported_command(command), None, "{os:?} {command}");
             }
         }
-        for command in [
-            "help",
-            "install",
-            "uninstall",
-            "doctor",
-            "workspace",
-            "mcp",
-            "approvals",
-            "version",
-        ] {
+        for command in MACOS_COMMANDS {
             assert_eq!(Os::MacOs.unsupported_command(command), None, "{command}");
         }
+        assert_eq!(
+            MACOS_COMMANDS,
+            [
+                "help",
+                "--help",
+                "-h",
+                "version",
+                "--version",
+                "install",
+                "uninstall",
+                "update",
+                "rollback",
+                "self-check",
+                "doctor",
+                "mcp",
+                "workspace",
+                "approvals",
+                "emergency-revoke",
+            ]
+        );
     }
 
     /// The Windows (and Linux) messages are the exact earlier strings; the

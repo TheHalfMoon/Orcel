@@ -185,6 +185,12 @@ fn serve(
 
 /// Runs the MCP app for the current process and returns its exit code.
 pub fn run() -> i32 {
+    // The tunnel is not part of the macOS install (SG-000136): its host
+    // refuses before it reads or records anything, like `orcel tunnel`.
+    if let Some(refusal) = crate::per_os::Os::CURRENT.unsupported_command("tunnel") {
+        eprintln!("orcel-mcp-host: {refusal}");
+        return crate::ErrorKind::Platform.exit_code();
+    }
     let platform = crate::host_platform();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let exe = match std::env::current_exe() {

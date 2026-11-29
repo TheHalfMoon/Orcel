@@ -147,3 +147,65 @@ fn linux_still_refuses_the_install() {
     assert!(!missing.exists());
     std::fs::remove_dir_all(&home).unwrap();
 }
+
+/// SG-000136 names only the lifecycle and MCP commands. On macOS every other
+/// command, remote sessions, protected executables and web search keys
+/// among them, refuses before it reads, locks or creates anything.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_refuses_the_commands_outside_the_activation_before_touching_state() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let cases: [&[&str]; 16] = [
+        &["remote", "enable", "--relay", "https://relay.orcel.test"],
+        &["remote", "pair"],
+        &["remote", "connect"],
+        &["remote", "allow", "--connection", "rc-x"],
+        &["remote", "revoke"],
+        &["remote", "status"],
+        &["remote", "migrate-secrets"],
+        &["exec", "add", "x", "/bin/echo"],
+        &["exec", "remove", "x"],
+        &["exec", "list"],
+        &["search", "set-key", "brave"],
+        &["search", "status"],
+        &["full-control", "status"],
+        &["authority", "status"],
+        &["audit", "verify"],
+        &["state"],
+    ];
+    for args in cases {
+        let home = std::env::temp_dir().join(format!(
+            "orcel-per-os-cli-outside-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let command = args[0];
+        let output = orcel(args, Some(&home));
+        assert_eq!(output.status.code(), Some(8), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.starts_with(&format!(
+                "orcel: macOS doesn't support `orcel {command}` yet"
+            )),
+            "{args:?}: {stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let mut with_json = args.to_vec();
+        with_json.push("--json");
+        let json = orcel(&with_json, Some(&home));
+        assert_eq!(json.status.code(), Some(8), "{args:?}");
+        let answer: serde_json::Value = serde_json::from_slice(&json.stdout).expect("JSON");
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert_eq!(answer["error"]["kind"], "platform", "{answer}");
+        // Refused before anything was read, locked or created.
+        assert_eq!(
+            std::fs::read_dir(&home).unwrap().count(),
+            0,
+            "{args:?} created something in HOME"
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+    println!("MACOS-CLI-EVIDENCE refused=remote,exec,search,full-control,authority,audit,state exit=8 home_untouched=true");
+}

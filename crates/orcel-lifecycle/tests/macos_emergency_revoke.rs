@@ -265,6 +265,27 @@ fn agent_loaded() -> bool {
         .success()
 }
 
+/// Unloads `ai.orcel.orceld` when dropped, so a test that fails half-way
+/// leaves no agent loaded for the next run (errors are ignored: on success
+/// the uninstall has unloaded it already).
+struct AgentGuard;
+
+impl Drop for AgentGuard {
+    fn drop(&mut self) {
+        if let Some(uid) = orcel_platform::session::effective_uid() {
+            let _ = std::process::Command::new("/bin/launchctl")
+                .args([
+                    "bootout",
+                    &format!("gui/{uid}/{}", orcel_lifecycle::launchd::LABEL),
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
 #[test]
 fn the_orcel_command_reaches_the_strong_path_from_the_verified_install() {
     // `orcel install` loads the agent under its real label: only where CI
@@ -281,6 +302,7 @@ fn the_orcel_command_reaches_the_strong_path_from_the_verified_install() {
         !agent_loaded(),
         "an agent is already loaded before the test"
     );
+    let _agent = AgentGuard;
     let (home, root, _config) = home_with_workspace("cli");
     let release = release("cli-release", &sibling);
     let release_cli = release.join("orcel");

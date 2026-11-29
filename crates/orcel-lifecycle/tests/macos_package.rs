@@ -193,6 +193,27 @@ fn agent_loaded() -> bool {
         .success()
 }
 
+/// Unloads `ai.orcel.orceld` when dropped, so a test that fails half-way
+/// leaves no agent loaded for the next run (errors are ignored: on success
+/// the uninstall has unloaded it already).
+struct AgentGuard;
+
+impl Drop for AgentGuard {
+    fn drop(&mut self) {
+        if let Some(uid) = orcel_platform::session::effective_uid() {
+            let _ = std::process::Command::new("/bin/launchctl")
+                .args([
+                    "bootout",
+                    &format!("gui/{uid}/{}", orcel_lifecycle::launchd::LABEL),
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
 /// The `orceld` the agent's plist starts.
 fn agent_orceld(plist: &Path) -> String {
     let text = fs::read_to_string(plist).expect("the agent's plist");
@@ -328,6 +349,7 @@ fn the_dev_tarball_installs_serves_mcp_updates_rolls_back_and_uninstalls() {
         !agent_loaded(),
         "an agent is already loaded before the test"
     );
+    let _agent = AgentGuard;
 
     // The tarball and its folder.
     let name = tarball.file_name().unwrap().to_str().unwrap().to_owned();

@@ -233,7 +233,8 @@ test("SG-000094 and SG-000095 are closed and SG-000096 and SG-000097 are the onl
   assert.match(sg136.authority_delta.full_user ?? "", /^None\. /);
   assert.match(sg136.authority_delta.distribution ?? "", /^None\. The build is unsigned and not notarized/);
   assert.ok(sg136.decisions.some((entry) => entry.status === "DECIDED (founder, 2026-11-23)" && entry.decision.includes('"Yes, after fixes merge"')));
-  assert.equal(sg136.unverified.length, 6);
+  assert.equal(sg136.unverified.length, 7);
+  assert.match(sg136.authority_delta.remote ?? "", /^None\. `orcel remote` refuses on macOS/);
   assert.match(sg136.activation_note, /founder's approval 1 of 2026-11-23/);
   // The SG-000135 activation grants nothing: a GRAIN with no tracking issue,
   // its activation delta "None." and its release delta starting "None.".

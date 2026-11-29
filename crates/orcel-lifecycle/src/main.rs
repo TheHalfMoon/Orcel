@@ -228,44 +228,15 @@ Approvals (STRONG ones use Touch ID or your password, through LocalAuthenticatio
   orcel emergency-revoke                  Invalidate all pending approvals and every
       remote session lease (Touch ID or your password).
 
-Protected executables (process_spawn never runs shells or interpreters):
-  orcel exec add <id> <path> [--subcommands a,b] [--deny-args x,y] [--max-args N]
-      Register one native executable outside every workspace (Touch ID or your
-      password). Its path, size, and SHA-256 are pinned and re-verified before every
-      launch.
-  orcel exec remove <id>                  Remove a registered executable.
-  orcel exec list                         Show registered executables.
-
-Remote sessions (outbound-only; no inbound port is opened):
-  orcel remote enable --relay <origin> [--workspace <id>]
-      Create this device's key and register it with a relay (Touch ID or your password).
-  orcel remote pair                       Pair an AI client that asks for a pairing code
-      (Touch ID or your password, then confirm the exact client and scopes on this console).
-  orcel remote connect                    Run the device uplink to the paired relay.
-  orcel remote allow --connection <rc-id> [--workspaces <id,...>] [--scopes <s,...>]
-      [--minutes <1-15>] [--read-mode session|per_request|disabled]
-      Allow one paired remote connection for at most 15 minutes (Touch ID or your
-      password). Without an active lease every remote request fails with
-      REMOTE_SESSION_INACTIVE.
-  orcel remote revoke [--connection <rc-id>]  End one or every remote session lease.
-  orcel remote status                     Show remote session leases.
-  orcel remote migrate-secrets            Move a device key written by an earlier version
-      from a plaintext file into the OS secret store, then remove the plaintext.
-
-Optional web search (off until a provider is enabled in ORCEL_SEARCH_PROVIDERS_JSON):
-  orcel search status                     Show each provider's readiness; never shows a key.
-  orcel search set-key <brave|tavily|exa|serper> [--key-file <path> [--delete-key-file]]
-      Store your own provider API key in the OS secret store (input hidden).
-      A key file stays plaintext on disk: delete it, or pass --delete-key-file.
-  orcel search delete-key <provider>      Delete a stored provider API key.
-
-Not supported on macOS yet:
+Not supported on macOS yet (these refuse before they read or create anything):
   orcel start, stop, status, supervise and tunnel refuse: the ChatGPT tunnel and its
       supervised client run on Windows only for now.
   orcel app refuses: the Orcel desktop app is on Windows only for now.
-  orcel full-control, authority, audit reset-anchor and browser: Full User desktop
-      control and the Orcel authority service that grants its leases are Windows only
-      for now.
+  orcel remote refuses: remote sessions through a relay are not part of the macOS
+      install yet.
+  orcel exec, search, audit and state refuse: they are not part of the macOS install yet.
+  orcel full-control, authority and browser refuse: Full User desktop control and the
+      Orcel authority service that grants its leases are Windows only for now.
 
 Every command accepts --json for machine-readable output.
 ";
