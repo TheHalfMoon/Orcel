@@ -187,10 +187,14 @@ fn serve(
 pub fn run() -> i32 {
     let platform = crate::host_platform();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let outcome = std::env::current_exe()
-        .map_err(|error| LifecycleError::io("locate orcel-mcp-host", error))
-        .and_then(|exe| serve(&exe, platform.as_ref(), &args));
-    let (launch, env) = match outcome {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            eprintln!("orcel-mcp-host: locate orcel-mcp-host: {error}");
+            return 2;
+        }
+    };
+    let (launch, env) = match serve(&exe, platform.as_ref(), &args) {
         Ok(prepared) => prepared,
         Err(error) => {
             eprintln!("orcel-mcp-host: {}", error.message);
@@ -202,10 +206,20 @@ pub fn run() -> i32 {
         .env_clear()
         .envs(env)
         .status();
+    exit_code(&exe, status)
+}
+
+/// The host's exit code for how Node.js ran. A Node.js that could not start
+/// is a refusal to serve too, and recorded as one.
+fn exit_code(exe: &Path, status: std::io::Result<std::process::ExitStatus>) -> i32 {
     match status {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) => {
-            eprintln!("orcel-mcp-host: start Node.js: {error}");
+            let reason = format!("start Node.js: {error}");
+            eprintln!("orcel-mcp-host: {reason}");
+            if let Ok((layout, _)) = install_of(exe) {
+                crate::lifecycle::record_host_refusal(&layout, &reason);
+            }
             2
         }
     }
@@ -334,7 +348,7 @@ mod tests {
         let pinned = args(&["--launch-pin", &pin]);
         let serves = |args: &[OsString]| {
             let outcome = serve(&exe, &platform, args);
-            let recorded = host_refusal(&layout, 0).map(|refusal| refusal.reason);
+            let recorded = host_refusal(&layout).map(|refusal| refusal.reason);
             let refused = outcome.map(|_| ()).map_err(|error| error.message).err();
             assert_eq!(recorded, refused, "recorded as refused, or forgotten");
             refused
@@ -370,6 +384,11 @@ mod tests {
             .contains("read the tunnel setup id"));
         // The runtime key is not read for any of this.
         assert!(!layout.runtime_key_file().exists());
+        // A Node.js that does not start is recorded too.
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(exit_code(&exe, Err(missing)), 2);
+        let said = host_refusal(&layout).unwrap().reason;
+        assert!(said.contains("start Node.js"), "{said}");
     }
 
     #[test]

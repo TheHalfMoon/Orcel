@@ -477,6 +477,9 @@ fn install_configure_start_status_doctor_stop_restart_and_uninstall() {
     };
     let mut supervisor = supervise(true);
     assert_eq!(fs::read(&setup_id).unwrap().len(), 64);
+    let status = json_ok(&orcel(&cli, &local, &["status", "--json"]));
+    assert!(status["runtime"]["host_refusal"].is_null(), "{status}");
+    assert!(!old_refusal.exists(), "the supervisor removed it");
     let deadline = Instant::now() + Duration::from_secs(60);
     while calls() <= calls_before && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(200));
@@ -500,7 +503,7 @@ fn install_configure_start_status_doctor_stop_restart_and_uninstall() {
     let stopped = json_ok(&orcel(&cli, &local, &["stop", "--json"]));
     assert_eq!(stopped["stop"]["outcome"], "stopped_verified", "{stopped}");
     assert!(supervisor.wait().unwrap().success());
-    assert!(!old_refusal.exists());
+    assert!(!old_refusal.exists(), "the stop removed it");
     // With no tunnel running it does not stick, and a changing setup or a
     // start removes it.
     by_hand();

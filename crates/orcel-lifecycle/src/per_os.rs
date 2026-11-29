@@ -71,6 +71,26 @@ impl Os {
         }
     }
 
+    /// How the tunnel is started again, for a command that left it stopped.
+    pub fn start_tunnel(self) -> &'static str {
+        match self {
+            Os::Windows => "Start it with `orcel start` if you use it.",
+            Os::MacOs | Os::Linux | Os::Other => {
+                "Orcel supervises the tunnel client on Windows only."
+            }
+        }
+    }
+
+    /// What `orcel help` says of a setup while the tunnel runs.
+    pub fn setup_while_running(self) -> &'static str {
+        match self {
+            Os::Windows => "Changing the tunnel id, profile or key is refused while the tunnel runs (usually `orcel stop` first).",
+            Os::MacOs | Os::Linux | Os::Other => {
+                "Orcel supervises the tunnel client on Windows only."
+            }
+        }
+    }
+
     /// What a setup that changed something says last.
     pub fn after_setup(self) -> &'static str {
         match self {
@@ -134,6 +154,8 @@ mod tests {
                 os.restart_tunnel(),
                 os.after_setup(),
                 os.after_unchanged_setup(),
+                os.start_tunnel(),
+                os.setup_while_running(),
             ] {
                 let names = text.contains("`orcel start`") || text.contains("`orcel stop`");
                 assert_eq!(names, os == Os::Windows, "{os:?}: {text}");

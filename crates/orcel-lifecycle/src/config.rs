@@ -426,10 +426,20 @@ fn setup_id_error(layout: &Layout, error: LifecycleError) -> LifecycleError {
 /// install from before setup ids). For a supervisor that has taken its stop
 /// event, so in its logon session nothing else runs that is pinned to an id.
 pub fn ensure_setup_id(layout: &Layout) -> Result<String, LifecycleError> {
-    match read_setup_id(layout) {
+    ensure_with(read_setup_id(layout), || renew_setup_id(layout))
+}
+
+/// What [`ensure_setup_id`] does with what was `read`: an id is kept, none or
+/// a malformed one is renewed, and one that could not be read is never
+/// replaced (whatever it holds, it could be put back).
+fn ensure_with(
+    read: Result<Option<String>, LifecycleError>,
+    renew: impl FnOnce() -> Result<String, LifecycleError>,
+) -> Result<String, LifecycleError> {
+    match read {
         Ok(Some(id)) => Ok(id),
-        Ok(None) => renew_setup_id(layout),
-        Err(error) if error.kind == crate::ErrorKind::State => renew_setup_id(layout),
+        Ok(None) => renew(),
+        Err(error) if error.kind == crate::ErrorKind::State => renew(),
         Err(error) => Err(error),
     }
 }
@@ -614,6 +624,40 @@ mod tests {
         assert!(path.is_dir());
         assert!(!layout.config_file().exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// SG-000135 OB-09: an id that could not be read is never replaced, for
+    /// any error of reading it; only none or a malformed one is renewed.
+    #[test]
+    fn ob09_an_unreadable_setup_id_is_never_replaced() {
+        let renewed = std::cell::Cell::new(0);
+        let renew = || {
+            renewed.set(renewed.get() + 1);
+            Ok("new".to_owned())
+        };
+        let io = |kind| {
+            let error = std::io::Error::from(kind);
+            LifecycleError::io("read the tunnel setup id", error)
+        };
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Other,
+            std::io::ErrorKind::IsADirectory,
+        ] {
+            let error = ensure_with(Err(io(kind)), renew).unwrap_err();
+            assert_eq!(error.kind, crate::ErrorKind::Io);
+        }
+        for kind in [crate::ErrorKind::Platform, crate::ErrorKind::Internal] {
+            let error = LifecycleError::new(kind, "no");
+            assert!(ensure_with(Err(error), renew).is_err());
+        }
+        assert_eq!(renewed.get(), 0);
+        assert_eq!(ensure_with(Ok(Some("old".into())), renew).unwrap(), "old");
+        assert_eq!(renewed.get(), 0);
+        assert_eq!(ensure_with(Ok(None), renew).unwrap(), "new");
+        let malformed = LifecycleError::state("malformed");
+        assert_eq!(ensure_with(Err(malformed), renew).unwrap(), "new");
+        assert_eq!(renewed.get(), 2);
     }
 
     #[test]

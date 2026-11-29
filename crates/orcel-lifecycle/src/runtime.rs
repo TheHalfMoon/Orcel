@@ -205,7 +205,7 @@ fn boot_time() -> u64 {
 
 /// How much earlier than the start of Windows a process must have been
 /// created to have gone with it, for a clock that was set meanwhile.
-const BOOT_MARGIN: u64 = 5 * 60 * 10_000_000;
+const BOOT_MARGIN: u64 = 3_000_000_000;
 
 /// A process that could not be told is gone when Windows has started since it
 /// was created: its pid is now another's, such as one of the system that this
@@ -734,7 +734,29 @@ mod tests {
         // From before Windows started: gone when it could not be told, as a
         // pid that the system has now (pid 4 is always one). What could be
         // told stays, and the clock has some room.
+        // Five minutes in FILETIME's 100 ns.
+        assert_eq!(BOOT_MARGIN, 5 * 60 * 10_000_000);
+        // The start of Windows is now less the tick count, both read around it.
+        let filetime_now = || {
+            use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+            let mut now = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            // SAFETY: out-pointer to a local.
+            unsafe { GetSystemTimeAsFileTime(&mut now) };
+            (u64::from(now.dwHighDateTime) << 32) | u64::from(now.dwLowDateTime)
+        };
+        // SAFETY: GetTickCount64 has no preconditions.
+        let ticks = || unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+        let (before_now, before_ticks) = (filetime_now(), ticks());
         let boot = boot_time();
+        let (after_now, after_ticks) = (filetime_now(), ticks());
+        // The tick count has a resolution of 10 to 16 ms.
+        let slack = 1_000_000;
+        assert!(before_ticks > 1_000, "Windows has run for a second");
+        assert!(boot + slack >= before_now - after_ticks * 10_000, "{boot}");
+        assert!(boot <= after_now - before_ticks * 10_000 + slack, "{boot}");
         assert!(boot < identity.creation_time, "the process is newer");
         let before = boot - BOOT_MARGIN - 1;
         for (observed, created, expected) in [

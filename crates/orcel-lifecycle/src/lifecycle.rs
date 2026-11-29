@@ -82,7 +82,8 @@ pub struct RuntimeStatus {
     pub detail: String,
     pub last_exit: Option<LastExit>,
     /// Why the MCP host last refused to serve, since the running supervisor
-    /// started and since it last served; nothing while no supervisor runs. A
+    /// started (it removes the record before it starts its client) and since
+    /// a host last served; nothing while no supervisor runs. A
     /// client that keeps running is no sign that it serves: it starts its host
     /// again and again.
     pub host_refusal: Option<HostRefusal>,
@@ -112,19 +113,17 @@ pub fn clear_host_refusal(layout: &Layout) {
     let _ = std::fs::remove_file(layout.host_refusal());
 }
 
-/// The last refusal since `started_at_ms`, when the running supervisor
-/// started: one from before says nothing about it (the start of an older build
-/// does not remove it). A record that cannot be read is one too: something
-/// refused and why is not known.
-pub fn host_refusal(layout: &Layout, started_at_ms: u64) -> Option<HostRefusal> {
-    crate::layout::read_json(&layout.host_refusal())
-        .unwrap_or_else(|error| {
-            Some(HostRefusal {
-                reason: error.message,
-                at_ms: u64::MAX,
-            })
+/// The last refusal. The supervisor removes the record before it starts its
+/// client, so one that is there while it runs is about that client, whatever
+/// the clock did meanwhile. A record that cannot be read is one too:
+/// something refused and why is not known.
+pub fn host_refusal(layout: &Layout) -> Option<HostRefusal> {
+    crate::layout::read_json(&layout.host_refusal()).unwrap_or_else(|error| {
+        Some(HostRefusal {
+            reason: error.message,
+            at_ms: now_ms(),
         })
-        .filter(|refusal: &HostRefusal| refusal.at_ms >= started_at_ms)
+    })
 }
 
 /// How a refusal is shown. A host that someone starts by hand refuses too, and
@@ -171,14 +170,18 @@ pub fn runnable_config(
 /// SG-000135 OB-09: [`runnable_config`] for a launch, pinned to exactly this
 /// setup. An install from before setup ids gets its id here, in the supervisor,
 /// and not in `orcel start`: the start of an update runs in the old version.
+/// A host's earlier refusal is about no client of this launch (one an older
+/// build's start left included), so it goes.
 pub fn pinned_config(
     layout: &Layout,
     active_version: &str,
 ) -> Result<orcel_tunnel::TunnelConfig, LifecycleError> {
-    pinned(
+    let tunnel = pinned(
         || config::ensure_setup_id(layout),
         || runnable_config(layout, active_version),
-    )
+    )?;
+    clear_host_refusal(layout);
+    Ok(tunnel)
 }
 
 /// The setup id is taken first, so a setup that is being saved meanwhile
@@ -503,7 +506,7 @@ mod imp {
                 last_exit,
             );
         }
-        let host_refusal = host_refusal(layout, record.started_at_ms);
+        let host_refusal = host_refusal(layout);
         let (health_url, health_status) = health_of(layout);
         let (mut state, mut detail) = match (&tunnel, health_status) {
             (None, _) => (
@@ -1492,8 +1495,11 @@ mod tests {
         };
         config.save(&layout).unwrap();
         config::store_runtime_key(&layout, "key").unwrap();
-        // An install from before setup ids: the launch makes one.
+        // An install from before setup ids: the launch makes one. A refusal
+        // from before (here one an older build's start left) goes.
+        record_host_refusal(&layout, "old");
         let pin = pinned_config(&layout, "0.1.0").unwrap().launch_pin;
+        assert_eq!(host_refusal(&layout), None);
         let id = config::read_setup_id(&layout).unwrap().unwrap();
         assert_eq!(pinned_config(&layout, "0.1.0").unwrap().launch_pin, pin);
         crate::tunnel_route::check_launch_pin(&config, Some(&id), pin.as_deref()).unwrap();
@@ -1511,16 +1517,12 @@ mod tests {
     fn ob09_the_hosts_last_refusal_is_kept_and_cleared() {
         let dir = crate::test_support::temp_dir("refusal");
         let layout = Layout::new(dir.join("Orcel"));
-        let refusal = || host_refusal(&layout, 0);
+        let refusal = || host_refusal(&layout);
         assert_eq!(refusal(), None);
         record_host_refusal(&layout, "because Bearer sk-secret-value");
         let reason = refusal().unwrap().reason;
         assert!(reason.starts_with("because"), "{reason}");
         assert!(!reason.contains("sk-secret-value"), "{reason}");
-        // Only one since the running supervisor started counts.
-        let at_ms = refusal().unwrap().at_ms;
-        assert!(host_refusal(&layout, at_ms).is_some());
-        assert_eq!(host_refusal(&layout, at_ms + 1), None);
         // It names the record to delete.
         let shown = describe_host_refusal(&layout, &refusal().unwrap());
         let file = layout.host_refusal().display().to_string();
@@ -1539,7 +1541,7 @@ mod tests {
         assert_eq!(refusal(), None);
         std::fs::create_dir_all(layout.run_dir()).unwrap();
         std::fs::write(layout.host_refusal(), b"{").unwrap();
-        assert!(host_refusal(&layout, at_ms).is_some());
+        assert!(refusal().is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -529,9 +529,6 @@ fn describe(status: &lifecycle::RuntimeStatus) -> String {
     if let Some(url) = &status.health_url {
         text.push_str(&format!("  health URL: {url}\n"));
     }
-    if let Some(refusal) = &status.host_refusal {
-        text.push_str(&format!("  MCP host refused: {}\n", refusal.reason));
-    }
     if let Some(last) = &status.last_exit {
         text.push_str(&format!(
             "  last exit: {} (exit code {:?})\n",
@@ -1254,11 +1251,15 @@ pub fn rollback(args: &mut Args) -> Result<Output, LifecycleError> {
         report.from,
         report.to,
         match (report.restarted, report.stopped) {
-            (true, _) => " and restarted",
-            (false, true) =>
-                "; the ChatGPT tunnel was running and has been stopped, start it with `orcel start`",
-            (false, false) =>
-                "; the ChatGPT tunnel is not running, start it with `orcel start` if you use it",
+            (true, _) => " and restarted".to_owned(),
+            (false, true) => format!(
+                "; the ChatGPT tunnel was running and has been stopped. {}",
+                per_os::Os::CURRENT.start_tunnel()
+            ),
+            (false, false) => format!(
+                "; the ChatGPT tunnel is not running. {}",
+                per_os::Os::CURRENT.start_tunnel()
+            ),
         }
     );
     human.push_str(&start_menu_line(&report.start_menu));
