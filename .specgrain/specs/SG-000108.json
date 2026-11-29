@@ -91,9 +91,9 @@
     },
     {
       "question": "Engine compatibility (open question): the supported version window and refusal of unsupported engines",
-      "status": "ADOPTED at closeout (#327; Chromium 156 pending #431)",
+      "status": "ADOPTED at closeout (#327); majors added since by their own qualifying PRs, through Chromium 158 (#863)",
       "record": "docs/security/SG-000108_ENGINE_ATTACHMENT_DECISION.md",
-      "decision": "The live worker runs only on engine kinds and majors listed in QUALIFIED_WORKER_ENGINES (discovery.rs): Edge 155 (evidence host, native suite with the leak control required) and Chrome 154 (CI windows-latest, the same full native suite). validate_launch refuses any other major or an unparseable version with the typed Unavailable(UnsupportedEngine) before anything is spawned; discovery's kind, path and Authenticode checks are unchanged. A new major is added only by a PR whose own native-suite run on that engine passes; until then the worker is refused on it."
+      "decision": "The live worker runs only on engine kinds and majors listed in QUALIFIED_WORKER_ENGINES (discovery.rs): Edge 155 (evidence host, native suite with the leak control required) and Chrome 154 (CI windows-latest, the same full native suite). validate_launch refuses any other major or an unparseable version with the typed Unavailable(UnsupportedEngine) before anything is spawned; discovery's kind, path and Authenticode checks are unchanged. A new major is added only by a PR whose own native-suite run on that engine passes; until then the worker is refused on it. Since closeout, each on its own native-suite run (recorded in the decision, A10): Chrome 155 (#337), Chrome 156 (#431), Edge 156 (#480), Edge 157 (#771), Chrome 157 (#819) and Chrome 158 (#863, CI run 46248560259 on runner image 20261123.321.1). Qualified today: Edge 155, 156 and 157; Chrome 154, 155, 156, 157 and 158."
     }
   ],
   "invariants": [
