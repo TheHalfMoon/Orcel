@@ -316,8 +316,12 @@ jobs:
       # install with a log that cannot be moved aside; and an agent that is
       # already loaded is loaded again, idle and with an open connection; and a
       # workspace change rewrites the agent's plist and loads it again.
-      # MAC-M1-08: `orcel emergency-revoke` with the real orceld beside orcel
-      # fails closed headless, revokes nothing and is audited. Each test uses
+      # MAC-M1-08: emergency revoke's STRONG path from the verified install
+      # (Installer::verified_orceld and the CLI's own request, with
+      # MacosPlatform) fails closed headless, revokes nothing and is
+      # audited; a tampered install runs no orceld; and `orcel
+      # emergency-revoke` still refuses before activation, with the real
+      # orceld beside orcel. Each test uses
       # its own HOME. The tests fail instead of skipping when the
       # ORCEL_REQUIRE_* variables are set.
       - name: macOS per-user install, launchd agent and emergency revoke (MAC-M1-03, -07, -08)
@@ -333,7 +337,7 @@ jobs:
           node --version
           log="$RUNNER_TEMP/mac-m1.log"
           cargo test -p orcel-lifecycle --test macos_install --test macos_emergency_revoke -- --nocapture --test-threads=1 2>&1 | tee "$log"
-          for line in "MAC-M1-03-EVIDENCE install root=" "MAC-M1-03-EVIDENCE uninstall removed=" "MAC-M1-03-EVIDENCE refused tampered=true" "MAC-M1-03-EVIDENCE refused symlink=true" "MAC-M1-03-EVIDENCE refused group_writable_file=true" "MAC-M1-03-EVIDENCE refused admin_writable_ancestor=true" "MAC-M1-07-EVIDENCE agent loaded=true" "MAC-M1-07-EVIDENCE bootout loaded=false" "MAC-M1-07-EVIDENCE unmovable_log install=ok noted=true answered=true" "MAC-M1-07-EVIDENCE reload reloads=2 answered_after=3 orceld_running_at_reload=true" "MAC-M1-07-EVIDENCE config_reload added_in_plist=true served_after_add=true removed_from_plist=true refused_after_remove=true code=WORKSPACE_DENIED served_after_remove=true loaded=true" "MAC-M1-08-EVIDENCE preactivation sibling_orceld_present=true refused=true" "MAC-M1-08-EVIDENCE installed_orceld code=APPROVAL_"; do
+          for line in "MAC-M1-03-EVIDENCE install root=" "MAC-M1-03-EVIDENCE uninstall removed=" "MAC-M1-03-EVIDENCE refused tampered=true" "MAC-M1-03-EVIDENCE refused symlink=true" "MAC-M1-03-EVIDENCE refused group_writable_file=true" "MAC-M1-03-EVIDENCE refused admin_writable_ancestor=true" "MAC-M1-07-EVIDENCE agent loaded=true" "MAC-M1-07-EVIDENCE bootout loaded=false" "MAC-M1-07-EVIDENCE unmovable_log install=ok noted=true answered=true" "MAC-M1-07-EVIDENCE reload reloads=2 answered_after=3 orceld_running_at_reload=true" "MAC-M1-07-EVIDENCE config_reload added_in_plist=true served_after_add=true removed_from_plist=true refused_after_remove=true code=WORKSPACE_DENIED served_after_remove=true loaded=true" "MAC-M1-08-EVIDENCE preactivation sibling_orceld_present=true refused=true" "MAC-M1-08-EVIDENCE installed_orceld code=APPROVAL_" "MAC-M1-08-EVIDENCE strong_path orceld=installed_verified sibling_used=false code=APPROVAL_"; do
             grep -q "$line" "$log" || { echo "::error::missing $line" >&2; exit 1; }
           done
       - name: Live clipboard roundtrip (macOS)
