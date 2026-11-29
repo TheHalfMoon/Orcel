@@ -231,6 +231,17 @@ pub fn tunnel(args: &mut Args) -> Result<Output, LifecycleError> {
             let version = active_version(&layout)?;
             let mut config = Config::load(&layout)?;
             config.check_workspaces_with_policy()?;
+            let previous = config.clone();
+            let previous_route = previous
+                .tunnel
+                .as_ref()
+                .map(|tunnel| (tunnel.tunnel_id.as_str(), tunnel.profile.as_str()));
+            // Before the key is asked for, when the route alone is a change.
+            let observe = || lifecycle::observe(&layout);
+            orcel_lifecycle::tunnel_route::setup_allowed(
+                previous_route != Some((&tunnel_id, &profile)),
+                observe,
+            )?;
             let key = match &key_file {
                 Some(path) => std::fs::read_to_string(path)
                     .map_err(|error| LifecycleError::io("read --key-file", error))?
@@ -241,14 +252,26 @@ pub fn tunnel(args: &mut Args) -> Result<Output, LifecycleError> {
                 )?,
             };
             config::validate_runtime_key(&key)?;
-            let previous = config.clone();
+            // SG-000135 OB-09: nothing a running client was launched with is
+            // changed under it. `orcel start` cannot run between this check
+            // and the save: both commands hold the lifecycle lock.
+            let current_key = config::key_to_replace(&layout);
+            // A key that cannot be read cannot be told to be the same one.
+            let changes = current_key.as_ref().map_or(true, |current| {
+                orcel_lifecycle::tunnel_route::setup_changes(
+                    previous_route,
+                    &tunnel_id,
+                    &profile,
+                    current.as_deref(),
+                    &key,
+                )
+            });
+            orcel_lifecycle::tunnel_route::setup_allowed(changes, observe)?;
+            current_key?;
             // SG-000135 OB-09: a new tunnel id or profile is a new route; the
             // old route's remote-session leases end with the change.
             let replaced = orcel_lifecycle::tunnel_route::connections_revoked_by_setup(
-                previous
-                    .tunnel
-                    .as_ref()
-                    .map(|tunnel| (tunnel.tunnel_id.as_str(), tunnel.profile.as_str())),
+                previous_route,
                 &tunnel_id,
                 &profile,
             );
@@ -261,48 +284,53 @@ pub fn tunnel(args: &mut Args) -> Result<Output, LifecycleError> {
             // is written restores both the previous key and configuration.
             // A current key that cannot be read (and so could not be put
             // back) refuses here, before anything changes.
-            let previous_key = config::replace_runtime_key(&layout, &key)?;
-            drop(key);
             let platform = host_platform();
-            // The old route is revoked before the new one is saved: a crash
-            // in between leaves the saved setup naming the old id. The runtime
-            // key above is already the new one then; a rerun fixes that.
-            let mut report = orcel_lifecycle::tunnel_route::RevokeReport::default();
-            let committed = config::tunnel_config(&layout, &config, &version).and_then(|_| {
-                let (ended, result) = orcel_lifecycle::tunnel_route::change_route(
-                    &replaced,
-                    |connection| revoke_connection(&layout, &previous, &version, connection),
-                    || {
-                        config.save(&layout)?;
-                        platform.verify_tree_acl(&layout.root)
-                    },
-                );
-                report = ended;
-                result
-            });
-            let revoked = match committed {
-                Ok(()) => report.revoked(),
-                Err(error) => {
-                    let restored_key = match previous_key {
-                        Some(bytes) => orcel_lifecycle::layout::write_bytes_atomic(
-                            &layout.runtime_key_file(),
-                            &bytes,
-                        ),
-                        None => std::fs::remove_file(layout.runtime_key_file())
-                            .or_else(|error| match error.kind() {
-                                std::io::ErrorKind::NotFound => Ok(()),
-                                _ => Err(error),
-                            })
-                            .map_err(|error| LifecycleError::io("remove new runtime key", error)),
-                    };
-                    let restored_config = previous.save(&layout);
-                    return Err(orcel_lifecycle::tunnel_route::setup_failure(
-                        error,
-                        &report,
-                        restored_key.is_ok() && restored_config.is_ok(),
-                    ));
+            let renew = || {
+                config::renew_setup_id(&layout)?;
+                // It was about the setup that is being replaced.
+                lifecycle::clear_host_refusal(&layout);
+                Ok(())
+            };
+            let apply = || {
+                let previous_key = config::replace_runtime_key(&layout, &key)?;
+                // The old route is revoked before the new one is saved: a crash
+                // in between leaves the saved setup naming the old id. The runtime
+                // key above is already the new one then; a rerun fixes that.
+                let mut report = orcel_lifecycle::tunnel_route::RevokeReport::default();
+                let committed = config::tunnel_config(&layout, &config, &version).and_then(|_| {
+                    let (ended, result) = orcel_lifecycle::tunnel_route::change_route(
+                        &replaced,
+                        |connection| revoke_connection(&layout, &previous, &version, connection),
+                        || {
+                            config.save(&layout)?;
+                            platform.verify_tree_acl(&layout.root)
+                        },
+                    );
+                    report = ended;
+                    result
+                });
+                match committed {
+                    Ok(()) => Ok(report),
+                    Err(error) => {
+                        let restored_key =
+                            config::restore_runtime_key(&layout, previous_key.as_deref());
+                        let restored_config = previous.save(&layout);
+                        Err(orcel_lifecycle::tunnel_route::with_audit_remedy(
+                            orcel_lifecycle::tunnel_route::setup_failure(
+                                error,
+                                &report,
+                                restored_key.is_ok() && restored_config.is_ok(),
+                            ),
+                            &layout
+                                .version_dir(&version)
+                                .join(per_os::orceld_file_name()),
+                        ))
+                    }
                 }
             };
+            let report = orcel_lifecycle::tunnel_route::under_new_setup_id(changes, renew, apply)?;
+            drop(key);
+            let revoked = report.revoked();
             let mut human = format!(
                 "Tunnel {tunnel_id} configured with client {}.\nThe runtime key is stored in {} (owner-only) and is passed to the tunnel client by file reference only.\n",
                 client.display(),
@@ -320,7 +348,7 @@ pub fn tunnel(args: &mut Args) -> Result<Output, LifecycleError> {
                     report.describe()
                 ));
             }
-            human.push_str("Next: `orcel start`, then `orcel status` or `orcel doctor`.\n");
+            human.push_str(orcel_lifecycle::tunnel_route::setup_closing(changes));
             Ok(Output {
                 exit_code: 0,
                 human,
@@ -389,7 +417,14 @@ pub fn tunnel(args: &mut Args) -> Result<Output, LifecycleError> {
                 &orcel_lifecycle::tunnel_route::all_connections(&tunnel_id),
                 |connection| revoke_connection(&layout, &config, &version, connection),
             );
-            report.check()?;
+            report.check().map_err(|error| {
+                orcel_lifecycle::tunnel_route::with_audit_remedy(
+                    error,
+                    &layout
+                        .version_dir(&version)
+                        .join(per_os::orceld_file_name()),
+                )
+            })?;
             Ok(Output {
                 exit_code: 0,
                 human: format!(
@@ -1215,10 +1250,16 @@ pub fn rollback(args: &mut Args) -> Result<Output, LifecycleError> {
         "Rolled back from {} to {}{}.\n",
         report.from,
         report.to,
-        if report.restarted {
-            " and restarted"
-        } else {
-            "; the ChatGPT tunnel is not running, start it with `orcel start` if you use it"
+        match (report.restarted, report.stopped) {
+            (true, _) => " and restarted".to_owned(),
+            (false, true) => format!(
+                "; the ChatGPT tunnel was running and has been stopped. {}",
+                per_os::Os::CURRENT.start_tunnel()
+            ),
+            (false, false) => format!(
+                "; the ChatGPT tunnel is not running. {}",
+                per_os::Os::CURRENT.start_tunnel()
+            ),
         }
     );
     human.push_str(&start_menu_line(&report.start_menu));
