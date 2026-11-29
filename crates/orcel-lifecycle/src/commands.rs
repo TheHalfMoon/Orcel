@@ -1855,6 +1855,9 @@ pub fn self_check(args: &mut Args) -> Result<Output, LifecycleError> {
     args.finish()?;
     let layout = Layout::for_current_user()?;
     let platform = host_platform();
+    // macOS: say the install is not activated, before its verification fails.
+    #[cfg(target_os = "macos")]
+    platform.check_lifecycle_supported()?;
     let state = Installer::new(layout, platform.as_ref()).verify()?;
     let cli = env!("CARGO_PKG_VERSION");
     Ok(Output {

@@ -15,6 +15,13 @@ if [ -z "${ORCEL_WORKSPACE_ROOT:-}" ] && [ -z "${ORCEL_WORKSPACES_JSON:-}" ]; th
 fi
 bin=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 home=$(dirname -- "$bin")
+# The Linux tarball keeps orceld beside this launcher, in bin/. The macOS
+# tarball is an installable release folder, with orceld at its top.
+if [ -f "$bin/orceld" ]; then
+  daemon=$bin/orceld
+else
+  daemon=$home/orceld
+fi
 
 set --
 for name in PATH HOME USER LOGNAME TMPDIR LANG LC_ALL \
@@ -26,4 +33,4 @@ for name in PATH HOME USER LOGNAME TMPDIR LANG LC_ALL \
     set -- "$@" "$name=$value"
   fi
 done
-exec env -i "$@" "ORCEL_DAEMON=$bin/orceld" node "$home/app/orcel-mcp/dist/index.js"
+exec env -i "$@" "ORCEL_DAEMON=$daemon" node "$home/app/orcel-mcp/dist/index.js"

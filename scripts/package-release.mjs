@@ -23,23 +23,13 @@
 // the same rules the installer enforces.
 
 import { stageMcpPayload } from "./mcp-payload.mjs";
-import { createHash } from "node:crypto";
+import { sha256, workspaceVersion, writeManifest } from "./release-manifest.mjs";
 import { execFileSync } from "node:child_process";
-import {
-  copyFileSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  writeFileSync
-} from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const MANIFEST_SCHEMA = "orcel-release-manifest-v1";
-const CONFIG_SCHEMA = { min: 1, max: 1 };
 const BINARIES = ["orcel.exe", "orcel-mcp-host.exe", "orceld.exe"];
 
 function fail(message) {
@@ -55,54 +45,12 @@ function arg(name, fallback) {
   return value;
 }
 
-function workspaceVersion() {
-  const cargo = readFileSync(join(repo, "Cargo.toml"), "utf8");
-  const match = cargo.match(/\[workspace\.package\][^[]*?\nversion\s*=\s*"([^"]+)"/);
-  if (!match) fail("workspace version not found in Cargo.toml");
-  const app = JSON.parse(readFileSync(join(repo, "apps/orcel-mcp/package.json"), "utf8"));
-  if (app.version !== match[1]) {
-    fail(`Cargo workspace version ${match[1]} does not match @orcel/mcp ${app.version}`);
-  }
-  return match[1];
-}
-
-// Mirrors orcel_lifecycle::manifest::validate_relative_path.
-function validateRelativePath(path) {
-  if (path.length === 0 || path.length > 200) return "length out of range";
-  if (path.startsWith("/")) return "absolute path";
-  for (const segment of path.split("/")) {
-    if (segment === "" || segment === "." || segment === "..") return "empty or relative segment";
-    if (segment.endsWith(".") || segment.endsWith(" ")) return "trailing dot or space";
-    if (!/^[\x20-\x7e]+$/.test(segment) || /[<>:"\\|?*]/.test(segment)) return "forbidden character";
-    const stem = segment.split(".")[0].toUpperCase();
-    if (["CON", "PRN", "AUX", "NUL"].includes(stem) || /^(COM|LPT)[0-9]$/.test(stem)) {
-      return "reserved device name";
-    }
-  }
-  return null;
-}
-
-function walk(dir, out) {
-  for (const name of readdirSync(dir).sort()) {
-    const path = join(dir, name);
-    const stat = lstatSync(path);
-    if (stat.isSymbolicLink()) fail(`release payload must not contain links: ${path}`);
-    if (stat.isDirectory()) walk(path, out);
-    else if (stat.isFile()) out.push(path);
-    else fail(`unsupported payload entry: ${path}`);
-  }
-}
-
-function sha256(path) {
-  return createHash("sha256").update(readFileSync(path)).digest("hex");
-}
-
 const out = resolve(arg("--out", ""));
 if (!process.argv.includes("--out")) fail("--out <dir> is required");
 const targetDir = resolve(repo, arg("--target-dir", "target/release"));
 const containTargetDir = resolve(repo, arg("--contain-target-dir", "apps/orcel-contain/target/release"));
 const docParserTargetDir = resolve(repo, arg("--doc-parser-target-dir", "apps/orcel-doc-parser/target/release"));
-const version = workspaceVersion();
+const version = workspaceVersion(repo, fail);
 
 if (existsSync(out) && readdirSync(out).length > 0) fail(`${out} must be empty or absent`);
 mkdirSync(out, { recursive: true });
@@ -159,19 +107,6 @@ execFileSync(
   { cwd: repo, stdio: "inherit" }
 );
 
-const files = [];
-walk(out, files);
-const entries = files
-  .map((path) => relative(out, path).split(sep).join("/"))
-  .filter((path) => path !== "manifest.json")
-  .sort()
-  .map((path) => {
-    const problem = validateRelativePath(path);
-    if (problem) fail(`payload path ${JSON.stringify(path)} is not installable: ${problem}`);
-    const full = join(out, ...path.split("/"));
-    return { path, size: lstatSync(full).size, sha256: sha256(full) };
-  });
-
-const manifest = { schema: MANIFEST_SCHEMA, version, config_schema: CONFIG_SCHEMA, files: entries };
-writeFileSync(join(out, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
-console.log(`package-release: Orcel ${version} with ${entries.length} files in ${out}`);
+// The same manifest format as the macOS package (scripts/release-manifest.mjs).
+const count = writeManifest(out, version, fail);
+console.log(`package-release: Orcel ${version} with ${count} files in ${out}`);

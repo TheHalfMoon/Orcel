@@ -2153,10 +2153,20 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  # The macOS dev tarball is an installable release folder (the manifest the
+  # Windows release has). Besides the checks of the folder run without an
+  # install, macos_package.rs drives the per-user install from that tarball
+  # with MacosPlatform: install, verify, the stdio MCP launch answering,
+  # doctor, an update and a rollback (both refused before activation),
+  # uninstall and purge. host_platform() stays off on macOS.
   macos-dev-package:
-    name: macOS dev package / macos-latest
-    runs-on: macos-latest
-    timeout-minutes: 40
+    name: macOS dev package / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     env:
       DIST: ${{ github.workspace }}/macos-dist
     steps:
@@ -2174,40 +2184,46 @@ jobs:
           set -euo pipefail
           echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
           os=$(sw_vers -productVersion)
-          echo "MACOS-EVIDENCE job=macos-dev-package runner=macos-latest os=$os build=$(sw_vers -buildVersion) arch=$(uname -m) deployment_target=15.0"
+          echo "MACOS-EVIDENCE job=macos-dev-package runner=${{ matrix.os }} os=$os build=$(sw_vers -buildVersion) arch=$(uname -m) deployment_target=15.0"
+          if [ "${{ matrix.os }}" = macos-15 ] && [ "${os%%.*}" != 15 ]; then
+            echo "::error::the macos-15 leg runs macOS $os" >&2
+            exit 1
+          fi
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24.19.0"
-      - name: Build orceld (release, locked)
-        run: cargo build --release --locked -p orceld
-      # MAC-M1-01: fails unless release orceld was built for macOS with minos 15.0.
-      - name: macOS deployment target is applied (release orceld LC_BUILD_VERSION)
+      - name: Build orceld, orcel and orcel-mcp-host (release, locked)
+        run: cargo build --release --locked -p orceld -p orcel-lifecycle
+      # MAC-M1-01: fails unless each release binary was built for macOS with minos 15.0.
+      - name: macOS deployment target is applied (release LC_BUILD_VERSION)
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
-          bin=target/release/orceld
-          test -f "$bin"
-          show=$(xcrun vtool -show-build "$bin")
-          echo "$show"
-          platform=$(awk '$1 == "platform" { print $2; exit }' <<<"$show")
-          minos=$(awk '$1 == "minos" { print $2; exit }' <<<"$show")
-          echo "MACOS-EVIDENCE job=macos-dev-package runner=macos-latest binary=$bin platform=$platform minos=$minos"
-          if [ "$platform" != MACOS ] || [ "$minos" != 15.0 ]; then
-            echo "::error::$bin has platform=$platform minos=$minos; MACOSX_DEPLOYMENT_TARGET=15.0 was not applied" >&2
-            exit 1
-          fi
+          for bin in target/release/orceld target/release/orcel target/release/orcel-mcp-host; do
+            test -f "$bin"
+            show=$(xcrun vtool -show-build "$bin")
+            echo "$show"
+            platform=$(awk '$1 == "platform" { print $2; exit }' <<<"$show")
+            minos=$(awk '$1 == "minos" { print $2; exit }' <<<"$show")
+            echo "MACOS-EVIDENCE job=macos-dev-package runner=${{ matrix.os }} binary=$bin platform=$platform minos=$minos"
+            if [ "$platform" != MACOS ] || [ "$minos" != 15.0 ]; then
+              echo "::error::$bin has platform=$platform minos=$minos; MACOSX_DEPLOYMENT_TARGET=15.0 was not applied" >&2
+              exit 1
+            fi
+          done
       - name: Build the orcel-contain helper (release, locked, its own workspace)
         run: cargo build --release --locked --manifest-path apps/orcel-contain/Cargo.toml --bin orcel-contain
       - name: Build the MCP edge
         run: |
           npm ci --ignore-scripts
           npm run build --workspace apps/orcel-mcp
-      - name: Build the tarball
+      - name: The release manifest both release scripts write
+        run: node --test scripts/release-manifest.test.mjs
+      - name: Build the tarball (an installable release folder)
         shell: bash
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          bash distribution/macos/package-dev.sh "$version" target/release/orceld apps/orcel-contain/target/release/orcel-contain "$DIST"
+          bash distribution/macos/package-dev.sh target/release apps/orcel-contain/target/release "$DIST"
           ls -l "$DIST"
       - name: Contents, modes, pin, and that orceld answers
         shell: bash
@@ -2220,30 +2236,62 @@ jobs:
           tar -xzf "$tarball" --strip-components=1 -C "$home"
           actual=$(cd "$home" && find . -type f -not -path './app/*' | sort)
           expected=$(sort <<'LIST'
-          ./bin/orcel-contain
-          ./bin/orcel-contain.sha256
+          ./LICENSE
+          ./README.md
+          ./THIRD_PARTY_NOTICES.txt
           ./bin/orcel-mcp
-          ./bin/orceld
-          ./doc/LICENSE
-          ./doc/README.md
-          ./doc/THIRD_PARTY_NOTICES.txt
+          ./manifest.json
+          ./orcel
+          ./orcel-contain
+          ./orcel-contain.sha256
+          ./orcel-mcp-host
+          ./orceld
           LIST
           )
           expected=$(echo "$expected" | sed 's/^ *//' | sort)
           diff <(echo "$expected") <(echo "$actual")
-          test -x "$home/bin/orceld"
-          test -x "$home/bin/orcel-contain"
-          test "$(cat "$home/bin/orcel-contain.sha256")" = "$(shasum -a 256 "$home/bin/orcel-contain" | cut -d ' ' -f 1)"
+          for bin in orcel orcel-mcp-host orceld orcel-contain bin/orcel-mcp; do test -x "$home/$bin"; done
+          test "$(cat "$home/orcel-contain.sha256")" = "$(shasum -a 256 "$home/orcel-contain" | cut -d ' ' -f 1)"
           # No setuid, setgid or sticky bit.
           if find "$home" -perm -1000 -o -perm -2000 -o -perm -4000 | grep .; then exit 1; fi
           mkdir -p "$RUNNER_TEMP/ws"
-          ORCEL_WORKSPACES_JSON="[{\"id\":\"ci\",\"root\":\"$RUNNER_TEMP/ws\"}]" python3 scripts/linux-orceld-probe.py exec "$home/bin/orceld" ci
+          ORCEL_WORKSPACES_JSON="[{\"id\":\"ci\",\"root\":\"$RUNNER_TEMP/ws\"}]" python3 scripts/linux-orceld-probe.py exec "$home/orceld" ci
       - name: A local client through the tarball's MCP server (a test client; no approval is given)
         shell: bash
         run: |
           test -f "$RUNNER_TEMP/orcel-dev/app/orcel-mcp/dist/index.js"
           if find "$RUNNER_TEMP/orcel-dev/app" -name '*.test.js' | grep .; then exit 1; fi
           python3 scripts/dev-build-mcp-check.py "$RUNNER_TEMP/orcel-dev"
+      # Activation checklist item 4, as far as it goes before the switch
+      # (crates/orcel-lifecycle/tests/macos_package.rs). Each line below is
+      # printed only after its assertions; a skipped test prints none.
+      - name: The per-user install from the tarball (MacosPlatform; macOS stays off)
+        shell: bash
+        env:
+          ORCEL_REQUIRE_MACOS_PACKAGE: "1"
+        run: |
+          set -euo pipefail
+          tarball=$(ls "$DIST"/*.tar.gz)
+          export ORCEL_MACOS_PACKAGE_TARBALL="$tarball"
+          node --version
+          log="$RUNNER_TEMP/mac-pkg.log"
+          cargo test --locked -p orcel-lifecycle --test macos_package -- --nocapture --test-threads=1 2>&1 | tee "$log"
+          for line in \
+            "MAC-PKG-EVIDENCE host_platform activated=false" \
+            "MAC-PKG-EVIDENCE tarball name=orcel-" \
+            "contain_pin=match no_exe=true" \
+            "root_mode=700 cli_ran=true cli_mcp_stdio=not_activated cli_self_check=not_activated" \
+            "MAC-PKG-EVIDENCE mcp_stdio launch=resolved initialize=ok tools=" \
+            "system_status_os=macos exit=0" \
+            "MAC-PKG-EVIDENCE doctor platform=pass elevation=pass install_integrity=pass version_consistency=pass node_runtime=pass workspaces=pass ipc=pass mcp_stdio_entrypoint=pass update_state=pass" \
+            "outcome=failed_closed reason=self_check_failed" \
+            "marker=failed staged_left=false" \
+            "MAC-PKG-EVIDENCE rollback outcome=refused reason=no_previous" \
+            "residual=0 payload_left=false config_kept=true" \
+            "MAC-PKG-EVIDENCE purge purged=" \
+            "residual=0 left_under_root=0"; do
+            grep -qF "$line" "$log" || { echo "::error::missing $line" >&2; exit 1; }
+          done
       - name: A tampered download fails its checksum
         shell: bash
         run: |
@@ -2258,7 +2306,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: github.event_name == 'workflow_dispatch'
         with:
-          name: orcel-macos-unsigned-dev-${{ github.event.pull_request.head.sha || github.sha }}
+          name: orcel-macos-unsigned-dev-${{ matrix.os }}-${{ github.event.pull_request.head.sha || github.sha }}
           path: ${{ env.DIST }}/
           retention-days: 3
 
@@ -2375,6 +2423,9 @@ jobs:
           node scripts/check-lopdf-advisories.mjs
       - name: Provenance requires the .NET SDK version
         run: node --test scripts/provenance.test.mjs
+      # The manifest code the Windows and macOS release scripts share.
+      - name: The release manifest both release scripts write
+        run: node --test scripts/release-manifest.test.mjs
       # Text and logic only: the linux-packages job runs the real programs.
       - name: The Linux package builds keep their runner and their glibc floor check
         run: node --test scripts/check-linux-glibc-floor.test.mjs
