@@ -684,12 +684,40 @@ fn an_agent_that_is_already_loaded_is_loaded_again() {
     };
     let installer = Installer::new(Layout::new(&root), &platform);
     let source = release("reload");
+    let program = root.join("versions").join(VERSION).join("orceld");
+    // The whole command line is exactly the program: orceld after the start
+    // script's `exec "$0"`, never the shell that names it as an argument.
+    let exact: String = program
+        .to_str()
+        .unwrap()
+        .chars()
+        .flat_map(|character| {
+            let special = r".[]()*+?{}|^$\".contains(character);
+            special.then_some('\\').into_iter().chain([character])
+        })
+        .collect();
+    let orceld_running = || {
+        std::process::Command::new("/usr/bin/pgrep")
+            .args(["-f", "-x", &exact])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
     let mut reloads = 0;
+    let mut running_at_reload = false;
+    let mut answered = 0;
     for round in ["first", "idle", "open connection"] {
         // Held open across the reload; what becomes of it is launchd's.
         let open = (round == "open connection").then(|| {
             let stream = std::os::unix::net::UnixStream::connect(&socket).expect("connect");
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            // Its orceld runs before the reload starts.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !orceld_running() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            assert!(orceld_running(), "no orceld runs for the open connection");
+            running_at_reload = true;
             stream
         });
         let before = agent_loaded(&label);
@@ -701,6 +729,7 @@ fn an_agent_that_is_already_loaded_is_loaded_again() {
         assert!(agent_loaded(&label), "{round}");
         let response = system_status(&socket);
         assert_eq!(response["ok"], true, "{round}: {response}");
+        answered += 1;
         installer.verify().expect("verify");
         reloads += u32::from(before);
         drop(open);
@@ -711,6 +740,6 @@ fn an_agent_that_is_already_loaded_is_loaded_again() {
     assert!(report.residual.is_empty(), "{:?}", report.residual);
     assert!(!agent_loaded(&label));
     println!(
-        "MAC-M1-07-EVIDENCE reload reloads={reloads} answered_after=true open_connection=true"
+        "MAC-M1-07-EVIDENCE reload reloads={reloads} answered_after={answered} orceld_running_at_reload={running_at_reload}"
     );
 }

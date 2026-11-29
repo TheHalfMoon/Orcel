@@ -92,6 +92,9 @@ const WALKS: u32 = 16;
 struct Walk<'a> {
     /// An entry was gone, or was another one, when it was looked at.
     changed: bool,
+    /// The last walk: what an earlier one takes for a passing state (a file
+    /// with a second name for a moment) is refused here.
+    last: bool,
     /// Called between the first look at an entry and its check; tests change
     /// the tree there.
     between: &'a mut dyn FnMut(&Path),
@@ -104,9 +107,10 @@ fn walk_until_still(
     walk: &mut dyn FnMut(&mut Walk) -> Result<(), LifecycleError>,
     between: &mut dyn FnMut(&Path),
 ) -> Result<(), LifecycleError> {
-    for _ in 0..WALKS {
+    for walk_number in 1..=WALKS {
         let mut one = Walk {
             changed: false,
+            last: walk_number == WALKS,
             between: &mut *between,
         };
         walk(&mut one)?;
@@ -138,6 +142,12 @@ fn same_entry(before: &fs::Metadata, after: &fs::Metadata) -> bool {
     before.dev() == after.dev()
         && before.ino() == after.ino()
         && before.file_type() == after.file_type()
+}
+
+/// Whether the only fault of a file can be a second name: this user's, not
+/// writable by others, and with more than one link.
+fn briefly_linked(after: &fs::Metadata, uid: u32) -> bool {
+    after.is_file() && after.nlink() > 1 && after.uid() == uid && after.mode() & 0o022 == 0
 }
 
 /// Sets the mode of the entry itself: a link is never followed.
@@ -199,9 +209,19 @@ impl Walk<'_> {
 
     /// Whether `path` is still the entry `before` described; noted when not.
     fn unchanged(&mut self, path: &Path, before: &fs::Metadata) -> Result<bool, LifecycleError> {
-        let same = look(path)?.is_some_and(|after| same_entry(before, &after));
-        self.changed |= !same;
-        Ok(same)
+        self.still(path, before).map(|after| after.is_some())
+    }
+
+    /// The entry under `path` now when it is still the one `before`
+    /// described; `None`, and noted, when not.
+    fn still(
+        &mut self,
+        path: &Path,
+        before: &fs::Metadata,
+    ) -> Result<Option<fs::Metadata>, LifecycleError> {
+        let after = look(path)?.filter(|after| same_entry(before, after));
+        self.changed |= after.is_none();
+        Ok(after)
     }
 
     fn protect(&mut self, root: &Path, uid: u32) -> Result<(), LifecycleError> {
@@ -259,16 +279,16 @@ impl Walk<'_> {
         }
     }
 
-    fn verify(&mut self, root: &Path) -> Result<(), LifecycleError> {
+    fn verify(&mut self, root: &Path, uid: u32) -> Result<(), LifecycleError> {
         let names = Self::names(root)
             .map_err(|error| LifecycleError::io(format!("read {}", root.display()), error))?;
         for path in names {
-            self.verify_entry(&path)?;
+            self.verify_entry(&path, uid)?;
         }
         Ok(())
     }
 
-    fn verify_entry(&mut self, path: &Path) -> Result<(), LifecycleError> {
+    fn verify_entry(&mut self, path: &Path, uid: u32) -> Result<(), LifecycleError> {
         let Some(before) = look(path)? else {
             self.changed = true;
             return Ok(());
@@ -277,14 +297,21 @@ impl Walk<'_> {
         let checked = orcel_platform::paths::check_migration_entry(path);
         // The check is of the entry there now; another one than before, or
         // none, says nothing about this one.
-        if !self.unchanged(path, &before)? {
+        let Some(after) = self.still(path, &before)? else {
+            return Ok(());
+        };
+        if checked.is_err() && !self.last && briefly_linked(&after, uid) {
+            // orceld writes a new file as a temp file linked to its name, and
+            // the approval ledger quarantines one by a link: the file has two
+            // names for a moment. Looked at again on the next walk.
+            self.changed = true;
             return Ok(());
         }
         checked
             .map_err(|reason| LifecycleError::state(format!("the Orcel install tree: {reason}")))?;
         if before.is_dir() {
             for child in self.enter(path, &before)?.unwrap_or_default() {
-                self.verify_entry(&child)?;
+                self.verify_entry(&child, uid)?;
             }
             Ok(())
         } else if before.is_file() {
@@ -300,7 +327,8 @@ impl Walk<'_> {
 pub fn verify_tree(root: &Path) -> Result<(), LifecycleError> {
     orcel_platform::paths::verify_existing_private_dir(root)
         .map_err(|error| LifecycleError::state(format!("the Orcel install root: {error}")))?;
-    walk_until_still(root, &mut |walk| walk.verify(root), &mut |_| {})
+    let uid = effective_uid()?;
+    walk_until_still(root, &mut |walk| walk.verify(root, uid), &mut |_| {})
 }
 
 /// Moves an oversized agent log aside (MAC-M1-07), best effort: the start
@@ -448,24 +476,34 @@ mod macos {
             .success())
     }
 
-    /// How long an agent may take to unload.
-    const UNLOAD: std::time::Duration = std::time::Duration::from_secs(10);
-
     /// Unloads the agent and waits until it is: `launchctl bootout` can
     /// answer before launchd is done, and a new agent of the same label
-    /// cannot be loaded until then.
+    /// cannot be loaded until then. The wait outlasts the plist's
+    /// `ExitTimeOut` ([`launchd::UNLOAD_WAIT`]).
     fn bootout(label: &str) -> Result<(), LifecycleError> {
         if !loaded(label)? {
             return Ok(());
         }
         let output = launchctl(&["bootout", &format!("{}/{label}", domain()?)])?;
-        let deadline = std::time::Instant::now() + UNLOAD;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let failure = || {
+            LifecycleError::platform(launchd::unload_failure(
+                label,
+                output.status.success(),
+                &stderr,
+                &output.status.to_string(),
+            ))
+        };
+        // A bootout that failed outright is not waited for.
+        let wait = launchd::unload_may_still_finish(
+            output.status.success(),
+            output.status.code(),
+            &stderr,
+        );
+        let deadline = std::time::Instant::now() + launchd::UNLOAD_WAIT;
         while loaded(label)? {
-            if std::time::Instant::now() > deadline {
-                return Err(LifecycleError::platform(format!(
-                    "launchctl could not unload {label}: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                )));
+            if !wait || std::time::Instant::now() > deadline {
+                return Err(failure());
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
@@ -697,7 +735,33 @@ mod tests {
         protect_tree(&root).unwrap();
         let alias = temp_dir("unix-hardlink-alias").join("alias");
         fs::hard_link(root.join("versions/0.2.0/orceld"), alias).unwrap();
-        assert!(verify_tree(&root).is_err());
+        let error = verify_tree(&root).unwrap_err();
+        assert!(error.message.contains("hard link"), "{}", error.message);
+    }
+
+    /// orceld's `write_private_new` and the approval ledger's quarantine give
+    /// a file a second name for a moment: a walk that sees it walks again.
+    #[test]
+    fn a_file_with_a_second_name_for_a_moment_passes() {
+        let (root, log) = with_log("unix-brief-link");
+        let alias = parent("unix-brief-link-alias").join("alias");
+        let mut visits = 0;
+        walk_both(&root, false, &mut |path| {
+            if path == log {
+                visits += 1;
+                if visits == 1 {
+                    fs::hard_link(&log, &alias).unwrap();
+                } else {
+                    let _ = fs::remove_file(&alias);
+                }
+            }
+        })
+        .unwrap();
+        assert!(visits >= 2, "walked again");
+        // One that keeps its second name is refused by the last walk.
+        fs::hard_link(&log, &alias).unwrap();
+        let error = walk_both(&root, false, &mut |_| {}).unwrap_err();
+        assert!(error.message.contains("hard link"), "{}", error.message);
     }
 
     #[test]
@@ -723,7 +787,7 @@ mod tests {
                 if protect {
                     walk.protect(root, uid)
                 } else {
-                    walk.verify(root)
+                    walk.verify(root, uid)
                 }
             },
             between,
@@ -884,10 +948,14 @@ mod tests {
                 while !stop.load(Ordering::Acquire) {
                     let record = root.join(format!("logs/record-{round}"));
                     orcel_platform::files::write_private_atomic(&record, b"x").unwrap();
+                    // As orceld's resume key: a temp file linked to its name.
+                    let created = root.join(format!("logs/created-{round}"));
+                    orcel_platform::files::write_private_new(&created, b"x").unwrap();
                     fs::rename(&log, root.join("logs/agent.log.1")).unwrap();
                     orcel_platform::files::write_private_atomic(&log, b"x").unwrap();
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     fs::remove_file(&record).unwrap();
+                    fs::remove_file(&created).unwrap();
                     round += 1;
                 }
                 round

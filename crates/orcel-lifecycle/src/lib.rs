@@ -33,6 +33,9 @@ pub mod tunnel_route;
 pub mod unix_install;
 #[cfg(unix)]
 pub mod unix_lock;
+// Compiled on every OS so its decisions are tested on Windows too.
+#[cfg_attr(not(unix), allow(dead_code))]
+mod unix_lock_rules;
 pub mod update;
 pub mod version;
 
