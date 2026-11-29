@@ -112,6 +112,12 @@ pub trait Platform {
     fn remove_service(&self) -> Result<Vec<std::path::PathBuf>, LifecycleError> {
         Ok(Vec::new())
     }
+    /// Whether [`Platform::refresh_service`] writes a service that carries
+    /// the configuration, so a configuration change must rewrite it. The
+    /// default is none (Windows); macOS's launchd agent does.
+    fn has_service(&self) -> bool {
+        false
+    }
 }
 
 /// Parses `node --version` output such as `v24.19.0`.

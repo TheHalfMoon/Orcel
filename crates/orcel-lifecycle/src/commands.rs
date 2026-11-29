@@ -3,7 +3,7 @@
 use crate::{Args, Output};
 use orcel_lifecycle::config::{self, Config};
 use orcel_lifecycle::doctor::{self, CheckStatus};
-use orcel_lifecycle::install::Installer;
+use orcel_lifecycle::install::{Installer, ServiceRefresh};
 use orcel_lifecycle::layout::Layout;
 use orcel_lifecycle::lifecycle::{self, RunState, StopOutcome};
 use orcel_lifecycle::{host_platform, ipc, per_os, LifecycleError};
@@ -26,6 +26,49 @@ const CONFIRM_EXECUTABLE_REGISTER: &str =
 
 const RESTART_HINT: &str =
     "Restart Orcel (`orcel stop` then `orcel start`) for running sessions to pick up the change.\n";
+
+/// After a saved configuration change, rewrites and reloads the on-demand
+/// `orceld` service where it carries the configuration: the launchd agent on
+/// macOS, whose plist keeps the old workspaces otherwise (MAC-M1-07). Windows
+/// has no such service. The caller holds the lifecycle lock; `saved` says
+/// what was already saved, for a failure.
+fn refresh_service_after(layout: &Layout, saved: &str) -> Result<ServiceRefresh, LifecycleError> {
+    let platform = host_platform();
+    Installer::new(layout.clone(), platform.as_ref())
+        .refresh_service_for_config()
+        .map_err(|error| {
+            LifecycleError::new(
+                error.kind,
+                format!(
+                    "{saved}, but the launchd agent was not rewritten, so an orceld it starts \
+                     still has the earlier configuration: {}. Rewrite it with `orcel install \
+                     --source <release-dir>` using the extracted release of the installed version",
+                    error.message
+                ),
+            )
+        })
+}
+
+/// What a configuration change says of the service: nothing where there is
+/// none (Windows) or nothing is installed yet.
+fn service_line(refresh: ServiceRefresh) -> &'static str {
+    match refresh {
+        ServiceRefresh::Reloaded => {
+            "The launchd agent was rewritten and loaded again: an orceld it starts from now on \
+             has this configuration.\n"
+        }
+        ServiceRefresh::NoService | ServiceRefresh::NotInstalled => "",
+    }
+}
+
+/// `json` with the service's refresh, where there is a service, so the
+/// Windows output stays as it was.
+fn with_service(mut json: Value, refresh: ServiceRefresh) -> Value {
+    if refresh != ServiceRefresh::NoService {
+        json["service"] = json!(refresh);
+    }
+    json
+}
 
 fn active_version(layout: &Layout) -> Result<String, LifecycleError> {
     let platform = host_platform();
@@ -77,15 +120,18 @@ pub fn workspace(args: &mut Args) -> Result<Output, LifecycleError> {
             let mut config = Config::load(&layout)?;
             let entry = config.add_workspace(&id, &dir)?;
             config.save(&layout)?;
+            let service =
+                refresh_service_after(&layout, &format!("Workspace {} was added", entry.id))?;
             Ok(Output {
                 exit_code: 0,
                 human: format!(
-                    "Workspace {} added: {}\nIt is not trusted for STRONG-gated operations until `orcel workspace trust {}`.\n{RESTART_HINT}",
+                    "Workspace {} added: {}\nIt is not trusted for STRONG-gated operations until `orcel workspace trust {}`.\n{RESTART_HINT}{}",
                     entry.id,
                     entry.root.display(),
-                    entry.id
+                    entry.id,
+                    service_line(service)
                 ),
-                json: json!({"ok": true, "workspace": entry}),
+                json: with_service(json!({"ok": true, "workspace": entry}), service),
             })
         }
         "remove" => {
@@ -94,14 +140,19 @@ pub fn workspace(args: &mut Args) -> Result<Output, LifecycleError> {
             let mut config = Config::load(&layout)?;
             let entry = config.remove_workspace(&id)?;
             config.save(&layout)?;
+            let service = refresh_service_after(
+                &layout,
+                &format!("Workspace {} was removed from configuration", entry.id),
+            )?;
             Ok(Output {
                 exit_code: 0,
                 human: format!(
-                    "Workspace {} removed from configuration. Files in {} were not touched.\n{RESTART_HINT}",
+                    "Workspace {} removed from configuration. Files in {} were not touched.\n{RESTART_HINT}{}",
                     entry.id,
-                    entry.root.display()
+                    entry.root.display(),
+                    service_line(service)
                 ),
-                json: json!({"ok": true, "removed": entry}),
+                json: with_service(json!({"ok": true, "removed": entry}), service),
             })
         }
         "list" => {
@@ -873,6 +924,7 @@ pub fn doctor(args: &mut Args) -> Result<Output, LifecycleError> {
 fn approval_previews(layout: &Layout, choice: Option<&str>) -> Result<Output, LifecycleError> {
     let mut config = Config::load(layout)?;
     let mut changed = false;
+    let mut service = ServiceRefresh::NoService;
     if let Some(choice) = choice {
         let parsed = config::ApprovalPreviews::parse(choice)
             .ok_or_else(|| LifecycleError::usage("approval previews are `content` or `sizes`"))?;
@@ -883,6 +935,8 @@ fn approval_previews(layout: &Layout, choice: Option<&str>) -> Result<Output, Li
             config.approval_previews = saved;
             config.save(layout)?;
             changed = true;
+            // The launchd agent's plist carries ORCEL_APPROVAL_PREVIEWS (macOS).
+            service = refresh_service_after(layout, "The approval previews were saved")?;
         }
     }
     let current = config
@@ -901,6 +955,7 @@ fn approval_previews(layout: &Layout, choice: Option<&str>) -> Result<Output, Li
              run `orcel stop` then `orcel start` for the tunnel, and reconnect `orcel remote connect`.\n",
         );
     }
+    human.push_str(service_line(service));
     if cfg!(unix) {
         human.push_str(
             "On Linux and macOS, an orceld started by systemd or the dev tarball reads only its \
@@ -911,7 +966,10 @@ fn approval_previews(layout: &Layout, choice: Option<&str>) -> Result<Output, Li
     Ok(Output {
         exit_code: 0,
         human,
-        json: json!({"ok": true, "approval_previews": current.as_str(), "changed": changed}),
+        json: with_service(
+            json!({"ok": true, "approval_previews": current.as_str(), "changed": changed}),
+            service,
+        ),
     })
 }
 

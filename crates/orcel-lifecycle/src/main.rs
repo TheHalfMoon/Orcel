@@ -326,7 +326,25 @@ fn action_of(rest: &[String]) -> Option<&str> {
 ///   revoke is refused (`full_control_store::grant_local_at_epoch`);
 /// - listing workspaces, which only reads (see below).
 fn holds_lifecycle_lock(command: &str, rest: &[String]) -> bool {
+    holds_lifecycle_lock_on(orcel_lifecycle::per_os::Os::CURRENT, command, rest)
+}
+
+/// [`holds_lifecycle_lock`] on `os`. On macOS, saving the approval previews
+/// also rewrites and reloads the launchd agent (its plist carries them), so
+/// `approvals previews` holds the lock there, as a workspace change does;
+/// elsewhere it does not, as before.
+fn holds_lifecycle_lock_on(
+    os: orcel_lifecycle::per_os::Os,
+    command: &str,
+    rest: &[String],
+) -> bool {
     let action = action_of(rest);
+    if os == orcel_lifecycle::per_os::Os::MacOs
+        && command == "approvals"
+        && action == Some("previews")
+    {
+        return true;
+    }
     // SG-000132 slice 2: with the authority service installed, a grant
     // waits on the person (unlock, confirmation, Hello) in the service, not
     // on this install's state, so it does not hold the lock either.
@@ -716,6 +734,23 @@ mod tests {
         }
         assert!(holds_lifecycle_lock("tunnel", &rest(&["setup"])));
         assert!(holds_lifecycle_lock("tunnel", &rest(&["allow"])));
+        // Saving the previews rewrites the launchd agent on macOS, under the lock; nowhere
+        // else does it take the lock.
+        use orcel_lifecycle::per_os::Os;
+        for os in [Os::Windows, Os::MacOs, Os::Linux] {
+            let previews = rest(&["previews", "sizes"]);
+            assert_eq!(
+                super::holds_lifecycle_lock_on(os, "approvals", &previews),
+                os == Os::MacOs,
+                "{os:?}"
+            );
+            assert!(!super::holds_lifecycle_lock_on(os, "approvals", &rest(&[])));
+            assert!(super::holds_lifecycle_lock_on(
+                os,
+                "workspace",
+                &rest(&["add", "a", "b"])
+            ));
+        }
     }
     use std::fs;
 

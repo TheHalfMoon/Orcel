@@ -592,6 +592,11 @@ mod macos {
             Ok(())
         }
 
+        /// The agent's plist carries the configured workspaces and previews.
+        fn has_service(&self) -> bool {
+            !matches!(self.agent, AgentTarget::None)
+        }
+
         /// Unloads the agent, then removes its plist and socket.
         fn remove_service(&self) -> Result<Vec<PathBuf>, LifecycleError> {
             let Some((plist_dir, label, socket, _)) = self.agent()? else {

@@ -34,6 +34,18 @@ pub enum StartMenuChange {
     Problem(String),
 }
 
+/// What [`Installer::refresh_service_for_config`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceRefresh {
+    /// This platform has no on-demand `orceld` service (Windows).
+    NoService,
+    /// Orcel is not installed, so there is no service yet.
+    NotInstalled,
+    /// The service was written for the active version and loaded again.
+    Reloaded,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct InstallReport {
     pub version: String,
@@ -314,6 +326,41 @@ impl<'a> Installer<'a> {
             &self.layout,
             &version_dir.join(crate::per_os::orceld_file_name()),
         )
+    }
+
+    /// Rewrites the on-demand `orceld` service for the active version after
+    /// a saved configuration change (`orcel workspace add/remove`, `orcel
+    /// approvals previews`), so an `orceld` it starts from now on has the new
+    /// configuration. launchd has no environment file like Linux's
+    /// `orceld.env`: the agent's plist carries the configured workspaces and
+    /// previews, and it keeps the old ones until it is written again.
+    ///
+    /// The install is verified first, as every path that writes the agent
+    /// does, and the agent is written and loaded through the same
+    /// [`Platform::refresh_service`] (unloaded with `launchctl bootout`, then
+    /// loaded with `bootstrap`). The caller holds the lifecycle lock.
+    /// Windows has no such service and nothing happens there; with nothing
+    /// installed there is no agent yet, and `orcel install` writes it.
+    pub fn refresh_service_for_config(&self) -> Result<ServiceRefresh, LifecycleError> {
+        if !self.platform.has_service() {
+            return Ok(ServiceRefresh::NoService);
+        }
+        let state = match self.verify() {
+            Ok(state) => state,
+            Err(error) if error.kind == crate::ErrorKind::NotInstalled => {
+                return Ok(ServiceRefresh::NotInstalled)
+            }
+            Err(error) => return Err(error),
+        };
+        self.refresh_service(&self.layout.version_dir(&state.active.version))?;
+        crate::logs::transcript(
+            &self.layout,
+            &format!(
+                "service rewritten for a configuration change ({})",
+                state.active.version
+            ),
+        );
+        Ok(ServiceRefresh::Reloaded)
     }
 
     /// Replaces `bin\orcel.exe` (`bin/orcel` off Windows), renaming a possibly
@@ -695,6 +742,65 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect::<Vec<_>>();
         assert_eq!(leftovers, vec!["0.2.0".to_string()]);
+    }
+
+    /// A configuration change rewrites the service only where there is one
+    /// (the macOS launchd agent), for the active verified version; Windows
+    /// has none and nothing is touched there.
+    #[test]
+    fn a_configuration_change_rewrites_the_service_only_where_there_is_one() {
+        let source = release_dir("0.2.0");
+        let windows = FakePlatform::default();
+        let root = temp_dir("config-refresh-windows").join("Orcel");
+        let installer = Installer::new(Layout::new(&root), &windows);
+        assert_eq!(
+            installer.refresh_service_for_config().unwrap(),
+            ServiceRefresh::NoService
+        );
+        installer.install(&source, &options()).unwrap();
+        windows.refreshed.borrow_mut().clear();
+        assert_eq!(
+            installer.refresh_service_for_config().unwrap(),
+            ServiceRefresh::NoService
+        );
+        assert!(windows.refreshed.borrow().is_empty());
+
+        let mac = FakePlatform {
+            service: true,
+            ..FakePlatform::default()
+        };
+        let root = temp_dir("config-refresh-service").join("Orcel");
+        let installer = Installer::new(Layout::new(&root), &mac);
+        // Nothing installed: no agent yet, and nothing is written.
+        assert_eq!(
+            installer.refresh_service_for_config().unwrap(),
+            ServiceRefresh::NotInstalled
+        );
+        assert!(mac.refreshed.borrow().is_empty());
+        installer.install(&source, &options()).unwrap();
+        mac.refreshed.borrow_mut().clear();
+        assert_eq!(
+            installer.refresh_service_for_config().unwrap(),
+            ServiceRefresh::Reloaded
+        );
+        assert_eq!(
+            *mac.refreshed.borrow(),
+            vec![root
+                .join("versions")
+                .join("0.2.0")
+                .join(crate::per_os::orceld_file_name())]
+        );
+        // An install that fails verification is not written for.
+        fs::write(
+            root.join("versions")
+                .join("0.2.0")
+                .join(crate::per_os::orceld_file_name()),
+            b"tampered",
+        )
+        .unwrap();
+        mac.refreshed.borrow_mut().clear();
+        assert!(installer.refresh_service_for_config().is_err());
+        assert!(mac.refreshed.borrow().is_empty());
     }
 
     #[test]
