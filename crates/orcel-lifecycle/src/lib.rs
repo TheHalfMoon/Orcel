@@ -292,6 +292,9 @@ pub(crate) mod test_support {
         /// (the macOS launchd agent), and the `orceld` paths it was pointed at.
         pub service: bool,
         pub refreshed: RefCell<Vec<PathBuf>>,
+        /// What `begin_runtime_session` returns instead of the real (Windows)
+        /// session: `None` keeps the trait's default.
+        pub runtime_session: Option<Option<crate::full_control::RuntimeSessionRecord>>,
     }
 
     impl Default for FakePlatform {
@@ -309,6 +312,7 @@ pub(crate) mod test_support {
                 macos_version: "15.8.2".into(),
                 service: false,
                 refreshed: RefCell::new(Vec::new()),
+                runtime_session: None,
             }
         }
     }
@@ -386,6 +390,15 @@ pub(crate) mod test_support {
         }
         fn has_service(&self) -> bool {
             self.service
+        }
+        fn begin_runtime_session(
+            &self,
+            layout: &crate::layout::Layout,
+        ) -> Result<Option<crate::full_control::RuntimeSessionRecord>, LifecycleError> {
+            match &self.runtime_session {
+                Some(session) => Ok(session.clone()),
+                None => crate::full_control::begin_runtime_session(layout).map(Some),
+            }
         }
         fn refresh_service(
             &self,

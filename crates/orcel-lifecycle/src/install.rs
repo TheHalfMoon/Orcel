@@ -393,6 +393,18 @@ impl<'a> Installer<'a> {
         Ok(())
     }
 
+    /// The `orceld` of the active version, after [`Installer::verify`]
+    /// accepted the install: the only `orceld` a one-shot local request
+    /// (emergency revoke) runs on Windows and macOS, never a binary found
+    /// beside `orcel`.
+    pub fn verified_orceld(&self) -> Result<PathBuf, LifecycleError> {
+        let state = self.verify()?;
+        Ok(self
+            .layout
+            .version_dir(&state.active.version)
+            .join(crate::per_os::orceld_file_name()))
+    }
+
     /// Verifies the pointer, the active payload, the CLI copy, and the ACLs.
     pub fn verify(&self) -> Result<InstallState, LifecycleError> {
         let active: CurrentRecord = crate::layout::read_current(&self.layout)?
@@ -801,6 +813,24 @@ mod tests {
         mac.refreshed.borrow_mut().clear();
         assert!(installer.refresh_service_for_config().is_err());
         assert!(mac.refreshed.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_verified_orceld_is_the_active_version_s_and_a_tampered_one_is_refused() {
+        let platform = FakePlatform::default();
+        let root = temp_dir("verified-orceld").join("Orcel");
+        let installer = Installer::new(Layout::new(&root), &platform);
+        assert!(installer.verified_orceld().is_err(), "nothing installed");
+        installer
+            .install(&release_dir("0.2.0"), &options())
+            .unwrap();
+        let orceld = root
+            .join("versions")
+            .join("0.2.0")
+            .join(crate::per_os::orceld_file_name());
+        assert_eq!(installer.verified_orceld().unwrap(), orceld);
+        fs::write(&orceld, b"tampered").unwrap();
+        assert!(installer.verified_orceld().is_err());
     }
 
     #[test]

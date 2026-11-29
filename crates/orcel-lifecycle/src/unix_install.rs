@@ -701,6 +701,15 @@ mod macos {
         fn check_lifecycle_supported(&self) -> Result<(), LifecycleError> {
             Ok(())
         }
+        /// No Full User runtime session exists on macOS (the macOS Full
+        /// User lease, MAC-M2-01, is not built), so an MCP session starts
+        /// without one: nothing is written and no session id is passed on.
+        fn begin_runtime_session(
+            &self,
+            _layout: &Layout,
+        ) -> Result<Option<crate::full_control::RuntimeSessionRecord>, LifecycleError> {
+            Ok(None)
+        }
     }
 }
 

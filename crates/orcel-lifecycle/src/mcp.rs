@@ -17,14 +17,23 @@
 //! supervisor to it, with standard I/O and the environment inherited
 //! (SG-000127 slice 6: `orcel mcp stdio` from `bin` failed every session
 //! since SG-000095).
+//!
+//! The runtime session comes from the platform
+//! ([`crate::platform::Platform::begin_runtime_session`]). macOS has no Full
+//! User session until its Full User lease exists (MAC-M2-01), so there the
+//! MCP session starts without one and passes no session id on: the Full
+//! User tools refuse with the error they give without a lease, and nothing
+//! pretends a session exists.
 
 use crate::config::Config;
+use crate::full_control::RuntimeSessionRecord;
 use crate::install::Installer;
 use crate::layout::Layout;
 use crate::mcp_host::HostLaunch;
 use crate::platform::MIN_NODE_MAJOR;
 use crate::LifecycleError;
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Resolves the stdio launch for the active verified install.
@@ -57,10 +66,46 @@ pub fn resolve_stdio_launch(
     ))
 }
 
+/// Opens the runtime session one MCP session binds, where `platform` has
+/// one, and returns the environment of its Node.js child: the sanitized
+/// environment, `ORCEL_DAEMON` naming `orceld`, and the runtime session id
+/// only when a session was opened. A platform without a Full User session
+/// (macOS) gets no session id, so nothing downstream can mistake the
+/// session for a Full User one. The caller ends the session it gets back
+/// with [`end_session`].
+pub fn session_environment(
+    layout: &Layout,
+    platform: &dyn crate::platform::Platform,
+    orceld: &Path,
+    config: &Config,
+) -> Result<(BTreeMap<String, String>, Option<RuntimeSessionRecord>), LifecycleError> {
+    let session = platform.begin_runtime_session(layout)?;
+    let mut env = crate::ipc::child_environment(config);
+    env.insert("ORCEL_DAEMON".into(), orceld.to_string_lossy().into_owned());
+    if let Some(session) = &session {
+        env.insert(
+            crate::full_control::RUNTIME_SESSION_ENV.into(),
+            session.session_id.clone(),
+        );
+    }
+    Ok((env, session))
+}
+
+/// Ends the runtime session [`session_environment`] opened, if any.
+pub fn end_session(layout: &Layout, session: Option<&RuntimeSessionRecord>) {
+    if let Some(session) = session {
+        crate::full_control::end_runtime_session(layout, &session.session_id);
+    }
+}
+
 /// Runs one stdio MCP session over inherited standard I/O and returns the
 /// child exit code. This function does not return normally with output;
 /// callers must exit the process with the returned code.
-pub fn run_stdio_session(launch: &HostLaunch, config: &Config) -> i32 {
+pub fn run_stdio_session(
+    launch: &HostLaunch,
+    config: &Config,
+    platform: &dyn crate::platform::Platform,
+) -> i32 {
     let layout = match Layout::for_current_user() {
         Ok(layout) => layout,
         Err(error) => {
@@ -68,28 +113,19 @@ pub fn run_stdio_session(launch: &HostLaunch, config: &Config) -> i32 {
             return 2;
         }
     };
-    let session = match crate::full_control::begin_runtime_session(&layout) {
-        Ok(session) => session,
+    let (env, session) = match session_environment(&layout, platform, &launch.orceld, config) {
+        Ok(started) => started,
         Err(error) => {
             eprintln!("orcel mcp stdio: {}", error.message);
             return 2;
         }
     };
-    let mut env = crate::ipc::child_environment(config);
-    env.insert(
-        "ORCEL_DAEMON".into(),
-        launch.orceld.to_string_lossy().into_owned(),
-    );
-    env.insert(
-        crate::full_control::RUNTIME_SESSION_ENV.into(),
-        session.session_id.clone(),
-    );
     let status = Command::new(&launch.node)
         .arg(&launch.script)
         .env_clear()
         .envs(env)
         .status();
-    crate::full_control::end_runtime_session(&layout, &session.session_id);
+    end_session(&layout, session.as_ref());
     match status {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) => {
@@ -123,7 +159,7 @@ pub fn run_action(action: &str, port: Option<u16>) -> Result<i32, LifecycleError
             if let Some(code) = delegate_to_active(&layout, &launch.orceld, &["mcp", "stdio"])? {
                 return Ok(code);
             }
-            Ok(run_stdio_session(&launch, &config))
+            Ok(run_stdio_session(&launch, &config, platform.as_ref()))
         }
         "serve" => {
             let layout = Layout::for_current_user()?;
@@ -147,7 +183,7 @@ pub fn run_action(action: &str, port: Option<u16>) -> Result<i32, LifecycleError
             if let Some(code) = delegate_to_active(&layout, &launch.orceld, &forwarded)? {
                 return Ok(code);
             }
-            Ok(run_serve_session(&launch, &config))
+            Ok(run_serve_session(&launch, &config, platform.as_ref()))
         }
         _ => Err(LifecycleError::usage(
             "unknown mcp action; run `orcel help`",
@@ -290,7 +326,11 @@ pub fn resolve_serve_launch(
 
 /// Runs the loopback listener with inherited standard I/O and returns the
 /// child exit code. The bound URL is reported on standard error only.
-pub fn run_serve_session(launch: &ServeLaunch, config: &Config) -> i32 {
+pub fn run_serve_session(
+    launch: &ServeLaunch,
+    config: &Config,
+    platform: &dyn crate::platform::Platform,
+) -> i32 {
     let layout = match Layout::for_current_user() {
         Ok(layout) => layout,
         Err(error) => {
@@ -298,22 +338,13 @@ pub fn run_serve_session(launch: &ServeLaunch, config: &Config) -> i32 {
             return 2;
         }
     };
-    let session = match crate::full_control::begin_runtime_session(&layout) {
-        Ok(session) => session,
+    let (mut env, session) = match session_environment(&layout, platform, &launch.orceld, config) {
+        Ok(started) => started,
         Err(error) => {
             eprintln!("orcel mcp serve: {}", error.message);
             return 2;
         }
     };
-    let mut env = crate::ipc::child_environment(config);
-    env.insert(
-        "ORCEL_DAEMON".into(),
-        launch.orceld.to_string_lossy().into_owned(),
-    );
-    env.insert(
-        crate::full_control::RUNTIME_SESSION_ENV.into(),
-        session.session_id.clone(),
-    );
     env.insert("ORCEL_LOOPBACK_TOKEN".into(), launch.token.clone());
     if let Some(port) = launch.port {
         env.insert("ORCEL_LOOPBACK_PORT".into(), port.to_string());
@@ -323,7 +354,7 @@ pub fn run_serve_session(launch: &ServeLaunch, config: &Config) -> i32 {
         .env_clear()
         .envs(env)
         .status();
-    crate::full_control::end_runtime_session(&layout, &session.session_id);
+    end_session(&layout, session.as_ref());
     match status {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) => {
@@ -420,6 +451,79 @@ mod tests {
             ..FakePlatform::default()
         };
         assert!(resolve_stdio_launch(&layout, &old_node).is_err());
+    }
+
+    fn session_record(layout: &Layout) -> PathBuf {
+        crate::full_control::session_record_path(layout)
+    }
+
+    #[test]
+    fn the_default_runtime_session_is_the_windows_one_and_fails_closed_here() {
+        // The trait's default (Windows and every platform without an
+        // override) is the real SG-000095 session, which only the active
+        // installed orcel executable may hold; this test binary is not it.
+        let platform = FakePlatform::default();
+        let layout = install("0.2.0", &platform);
+        let (launch, config) = resolve_stdio_launch(&layout, &platform).unwrap();
+        let error = session_environment(&layout, &platform, &launch.orceld, &config).unwrap_err();
+        let expected = if cfg!(windows) {
+            "full-control runtime sessions require the active installed orcel executable"
+        } else {
+            "Full User runtime sessions are available only on Windows"
+        };
+        assert_eq!(error.message, expected);
+        assert!(!session_record(&layout).exists());
+    }
+
+    #[test]
+    fn a_full_user_session_id_is_passed_on_where_one_is_opened() {
+        let record = crate::full_control::RuntimeSessionRecord {
+            schema: crate::full_control::RUNTIME_SESSION_SCHEMA.into(),
+            session_id: "orcel-session-test".into(),
+            owner_pid: 1,
+            owner_creation_time: 1,
+            owner_image: "orcel".into(),
+            started_at_ms: 1,
+        };
+        let platform = FakePlatform {
+            runtime_session: Some(Some(record.clone())),
+            ..FakePlatform::default()
+        };
+        let layout = install("0.2.0", &platform);
+        let (launch, config) = resolve_stdio_launch(&layout, &platform).unwrap();
+        let (env, session) =
+            session_environment(&layout, &platform, &launch.orceld, &config).unwrap();
+        assert_eq!(session, Some(record));
+        assert_eq!(
+            env.get(crate::full_control::RUNTIME_SESSION_ENV)
+                .map(String::as_str),
+            Some("orcel-session-test")
+        );
+        assert_eq!(
+            env.get("ORCEL_DAEMON").map(String::as_str),
+            Some(launch.orceld.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn a_platform_without_a_full_user_session_starts_without_one() {
+        // macOS until MAC-M2-01: no session is opened, recorded or named.
+        let platform = FakePlatform {
+            runtime_session: Some(None),
+            ..FakePlatform::default()
+        };
+        let layout = install("0.2.0", &platform);
+        let (launch, config) = resolve_stdio_launch(&layout, &platform).unwrap();
+        let (env, session) =
+            session_environment(&layout, &platform, &launch.orceld, &config).unwrap();
+        assert_eq!(session, None);
+        assert!(!env.contains_key(crate::full_control::RUNTIME_SESSION_ENV));
+        assert_eq!(
+            env.get("ORCEL_DAEMON").map(String::as_str),
+            Some(launch.orceld.to_string_lossy().as_ref())
+        );
+        assert!(!session_record(&layout).exists());
+        end_session(&layout, session.as_ref());
     }
 
     #[test]

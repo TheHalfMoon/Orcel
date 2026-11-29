@@ -89,10 +89,8 @@ fn local_orceld(layout: &Layout) -> Result<PathBuf, LifecycleError> {
         // macOS: say the install is not activated, before "not installed".
         #[cfg(target_os = "macos")]
         host_platform().check_lifecycle_supported()?;
-        let version = active_version(layout)?;
-        Ok(layout
-            .version_dir(&version)
-            .join(per_os::orceld_file_name()))
+        let platform = host_platform();
+        Installer::new(layout.clone(), platform.as_ref()).verified_orceld()
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -1115,14 +1113,11 @@ pub fn emergency_revoke(args: &mut Args) -> Result<Output, LifecycleError> {
     // macOS; on Linux the pinned binary next to `orcel` or from the package.
     // orceld asks for STRONG presence either way.
     let orceld = local_orceld(&layout)?;
-    let workspace = config.default_workspace().unwrap_or("default").to_string();
     eprintln!(
         "{}",
         per_os::confirm_when_prompted(CONFIRM_EMERGENCY_REVOKE)
     );
-    let request = ipc::request(&workspace, "trust.revoke_emergency", "revoke", json!({}));
-    let response = ipc::call(&orceld, &config, &request, Duration::from_secs(180))?;
-    let result = ipc::expect_ok(&response)?.clone();
+    let result = ipc::emergency_revoke(&orceld, &config, &[])?;
     Ok(Output {
         exit_code: 0,
         human: format!(

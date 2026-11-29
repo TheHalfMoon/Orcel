@@ -241,6 +241,26 @@ pub fn call_with_env(
 }
 
 /// Returns the `result` of a successful response or the typed error.
+/// `orcel emergency-revoke`'s request: `trust.revoke_emergency` to a fresh
+/// `orceld` for the default workspace, which asks for STRONG presence (the
+/// OS's own prompt: Windows Hello, or Touch ID or the password through
+/// LocalAuthentication on macOS) and only then advances the approval epoch,
+/// revokes the Full User authority store's lease where one exists, and
+/// revokes every remote-session lease. It needs no authority service on any
+/// OS. `extra` is as for [`call_with_env`] (the CLI passes none). Returns
+/// orceld's result; a refused or unanswered prompt is orceld's typed
+/// failure, and nothing is revoked.
+pub fn emergency_revoke(
+    orceld: &Path,
+    config: &Config,
+    extra: &[(&str, String)],
+) -> Result<Value, LifecycleError> {
+    let workspace = config.default_workspace().unwrap_or("default").to_string();
+    let request = request(&workspace, "trust.revoke_emergency", "revoke", json!({}));
+    let response = call_with_env(orceld, config, extra, &request, Duration::from_secs(180))?;
+    expect_ok(&response).cloned()
+}
+
 pub fn expect_ok(response: &Value) -> Result<&Value, LifecycleError> {
     if response.get("ok").and_then(Value::as_bool) == Some(true) {
         return response
