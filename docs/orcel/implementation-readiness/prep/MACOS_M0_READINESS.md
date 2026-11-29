@@ -343,10 +343,17 @@ All are non-invasive to Windows: each edits only `cfg(target_os = "macos")` or `
      anything is created. For a missing one, the nearest folder above it decides (`unix_lock_rules.rs`): run as root it
      must be root's, so `sudo orcel`, or root in a container, with a person's `HOME` leaves nothing owned by root there
      and is told to run as that user; for anyone else it must be their own, or root's and either not writable by others
-     or sticky, as XP-01 accepts `/tmp` (`distribution/linux/README.md`), so `HOME=/tmp` or `XDG_STATE_HOME=/tmp/x` works.
-     A link above that leads nowhere is refused. The missing folders, the root among them, are made one level at a time
-     without following a link, and each must then be a folder of this user's, whoever made it: another user who makes
-     one first (`/tmp/x`) or puts a link there gets the command refused, with nothing made below it. The lock does not
+     or sticky, as XP-01 accepts `/tmp` (`distribution/linux/README.md`), so `HOME=/tmp` or `XDG_STATE_HOME=/tmp/x` works;
+     and for everyone, a folder its group or others can write must be sticky (a person's own 0777 folder, or for root a
+     root-owned one, is refused with a `chmod go-w` hint), because there another user could put a link in place of a
+     folder just made. A link above that leads nowhere is refused. What is followed: links on the way to an existing
+     root, or to that judged folder, are followed by the kernel as in any path; the root's own name is not. The judged
+     folder is opened once, must be the folder that was judged (device and inode) and is judged again on the open
+     folder. From there nothing goes by path: each missing level, the root among them, is made with `mkdirat` and opened
+     with `openat` (no link followed) by its name in the folder opened before it, and the lock file is opened by its
+     name in the open root, so a level swapped for a link, or a folder above renamed, after it was judged or made is
+     never followed. Each level must then be a folder of this user's, whoever made it: another user who makes one first
+     (`/tmp/x`) or puts a link there gets the command refused, with nothing made below it. The lock does not
      read macOS extended ACLs; `Layout::ensure_private_root`'s XP-01 check refuses an ACL grant on the root or an
      ancestor before state is written. A root owned by root, left by an earlier `sudo`, is refused with a `chown` hint
      (the path quoted for the shell, or no hint for a path with control characters). A folder the user cannot
@@ -370,7 +377,7 @@ All are non-invasive to Windows: each edits only `cfg(target_os = "macos")` or `
    - Remaining for activation: a workspace change must rewrite the plist, because launchd has no environment file like Linux's `orceld.env` (until then `orcel install` again does it). The socket must also survive a reboot (the per-user temporary folder is cleaned by the system), which needs real Mac hardware: UNVERIFIED.
    **Activation checklist** (status after #841, which prepares the activation without switching `host_platform()`):
    1. Done (#841): on macOS every CLI path that launches `orceld` (`local_orceld`: emergency revoke, remote migrate-secrets) uses the active version from `Installer::verify`, as Windows does, never a binary beside `orcel`. Before activation it refuses first with the not-activated message. Linux keeps its pinned next-to-`orcel` or package binary.
-   2. Done (#841): `Layout::ensure_private_root` makes the state folder XP-01's private directory (0700, owner, no ACL grant, safe ancestors) before `Config::save`, the runtime key and the lifecycle transcript write on macOS. orceld requires that folder private and never repairs it. Windows and Linux are unchanged; the Linux tarball flow configures orceld through `orceld.env`. Since the lifecycle lock (Linux and macOS), a command that takes it creates a missing state folder first, 0700, also when the command is then refused; that folder passes this check only if the folders above it do. The lock judges only the nearest existing folder above it (its owner, and whether others can write it unless it is root's and sticky), not the whole path.
+   2. Done (#841): `Layout::ensure_private_root` makes the state folder XP-01's private directory (0700, owner, no ACL grant, safe ancestors) before `Config::save`, the runtime key and the lifecycle transcript write on macOS. orceld requires that folder private and never repairs it. Windows and Linux are unchanged; the Linux tarball flow configures orceld through `orceld.env`. Since the lifecycle lock (Linux and macOS), a command that takes it creates a missing state folder first, 0700, also when the command is then refused; that folder passes this check only if the folders above it do. The lock judges only the nearest existing folder above it (its owner, and whether its group or others can write it unless it is sticky), not the whole path; below that folder it follows no link.
    3. Done (#841): `uninstall --purge-data` removes everything Orcel keeps under `~/Library/Application Support/Orcel` (audit log, approvals, trust, configuration), as under `%USERPROFILE%\.orcel` on Windows, except that the folder itself and `lifecycle.lock` in it stay (Linux and macOS; Orcel writes nothing to that file): the uninstall holds the lock on it. The output names it, and a person can delete the folder when no Orcel command runs. On macOS the refusal without `--yes` names that folder. The activation PR must state this again.
    4. Open: an end-to-end run on the runner from a real dev-tarball install: install, verify, `orcel mcp stdio`/`doctor`, the emergency-revoke refusal headless, uninstall. The dev tarball does not yet carry `orcel`, `orcel-mcp-host` or `manifest.json`, and `verify` passes only after the switch.
    5. Done (#841): on macOS the refusal says the per-user install is not activated in this unsigned development build. Nothing claims notarization, and no TCC, SIP or Gatekeeper setting is touched.
