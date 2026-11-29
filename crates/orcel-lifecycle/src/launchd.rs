@@ -62,9 +62,9 @@
 //!
 //! The plist is generated here, from pure inputs, so its content is tested on
 //! every OS. Writing, loading and unloading it is macOS only
-//! ([`crate::unix_install`]), and nothing calls that on a person's Mac until
-//! the macOS M1 grain is activated: `host_platform()` still refuses the
-//! lifecycle commands there.
+//! ([`crate::unix_install`]), through `host_platform()` since the macOS M1
+//! activation (SG-000136): `orcel install`, `update`, `rollback`, `uninstall`
+//! and a workspace or previews change.
 
 use crate::config::{ApprovalPreviews, Config};
 use crate::LifecycleError;

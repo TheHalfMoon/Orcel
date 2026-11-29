@@ -15,9 +15,11 @@
 //! the `orceld` it starts for `system.status`, and unloads it through
 //! uninstall.
 //!
-//! `host_platform()` still refuses these commands on macOS until the macOS
-//! M1 grain is activated; these tests are the hosted-runner evidence the
-//! plan asks for before then. Real Mac hardware: UNVERIFIED.
+//! Since the macOS M1 activation (SG-000136) `host_platform()` returns
+//! `MacosPlatform` on macOS, and the `orcel` commands themselves are driven
+//! from the dev tarball in `tests/macos_package.rs`; these tests keep the
+//! library-level evidence, refusals included, with test agents that never
+//! touch the runner user's real agent. Real Mac hardware: UNVERIFIED.
 #![cfg(target_os = "macos")]
 
 use orcel_lifecycle::install::{InstallOptions, Installer, UninstallOptions};
@@ -604,7 +606,7 @@ fn a_workspace_change_rewrites_the_agent_and_loads_it_again() {
     assert!(!agent_loaded(&label));
 }
 
-/// MAC-M1-08: the path emergency revoke takes on macOS once activated: the
+/// MAC-M1-08: the path emergency revoke takes on macOS since activation: the
 /// `orceld` of the verified install (from `Installer::verify`, never a
 /// sibling of `orcel`), with the configured workspaces. With nobody at the
 /// runner, and the donor's two bypass variables set, its STRONG check fails

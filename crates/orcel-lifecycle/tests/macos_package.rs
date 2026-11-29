@@ -1,46 +1,46 @@
 //! The macOS development tarball as an installable release, on the hosted
-//! macOS runner (MACOS_M0_READINESS.md, activation checklist item 4, as far
-//! as it goes before the switch). CI builds the tarball with
+//! macOS runner (MACOS_M0_READINESS.md, activation checklist item 4, and the
+//! macOS M1 activation, SG-000136). CI builds the tarball with
 //! `distribution/macos/package-dev.sh` and names it in
 //! `ORCEL_MACOS_PACKAGE_TARBALL`; this test unpacks it and drives the
-//! per-user install from that folder through the real `Installer`,
-//! `Updater` and host operations (`MacosPlatform`), as
-//! `tests/macos_install.rs` does with a synthetic release:
+//! per-user install from that folder through the real `orcel` binaries of
+//! the tarball and of the install, each run with only `HOME` and `PATH`:
 //!
+//! - `host_platform()` is the macOS per-user install;
 //! - the folder verifies as a release (the manifest the Windows release
-//!   has, with this OS's names) and installs; the install verifies;
-//! - the installed `orcel` runs, and refuses `orcel mcp stdio` and
-//!   `orcel self-check` as not activated, since `host_platform()` is still
-//!   the unsupported platform on macOS;
-//! - the launch `orcel mcp stdio` resolves (`mcp::resolve_stdio_launch`,
-//!   with `MacosPlatform`) runs, with the environment `orcel mcp stdio`
-//!   gives it (`mcp::session_environment`): no Full User runtime session,
-//!   since macOS has none until MAC-M2-01. It answers `initialize`,
-//!   `tools/list` and a `system_status` call from the installed `orceld`,
-//!   and a Full User tool (`fc_fs_write`) refuses with its typed error
-//!   (`AUTHORITY_UNAVAILABLE`) and writes nothing;
-//! - `orcel doctor`'s checks pass for the install;
-//! - an update to a second build stops at the new version's self-check
-//!   (the installed CLI, refused before activation) and restores the first;
-//!   a rollback then has no earlier version to go back to;
-//! - uninstall removes the payload and keeps the data, and uninstall with
-//!   purge removes the data too.
+//!   has, with this OS's names); `orcel install` installs it, writes and
+//!   loads the launchd agent for its `orceld`, and the installed `orcel
+//!   self-check` verifies it;
+//! - `orcel mcp stdio` through the installed `bin/orcel` answers
+//!   `initialize`, `tools/list` and a `system_status` call from the installed
+//!   `orceld`, with no Full User runtime session, since macOS has none until
+//!   MAC-M2-01; a Full User tool (`fc_fs_write`) refuses with its typed error
+//!   (`AUTHORITY_UNAVAILABLE`), audited, and writes nothing;
+//! - `orcel doctor`'s install checks pass;
+//! - `orcel update` refuses a build whose `orceld` does not match its
+//!   manifest, then updates to a second build (its self-check runs the new
+//!   `orcel` with the caller's `HOME`) and rewrites the agent for it;
+//!   `orcel rollback` goes back to the first;
+//! - `orcel uninstall` unloads and removes the agent and the payload and
+//!   keeps the data; `--purge-data` is refused without `--yes`, and with it
+//!   removes the data; the root folder and `lifecycle.lock` stay.
 //!
-//! What waits for the activation PR is in distribution/macos/README.md and
-//! MACOS_M0_READINESS.md. Each step prints a `MAC-PKG-EVIDENCE` line after
-//! its assertions, and CI requires each line. With
-//! `ORCEL_REQUIRE_MACOS_PACKAGE=1` (CI), a missing tarball or Node.js
+//! The agent is loaded under its real label (`ai.orcel.orceld`) in the
+//! runner user's `gui/<uid>` domain, so this test runs only where CI asks
+//! for it (the tarball variable) and alone. Each step prints a
+//! `MAC-PKG-EVIDENCE` line after its assertions, and CI requires each line.
+//! With `ORCEL_REQUIRE_MACOS_PACKAGE=1` (CI), a missing tarball or Node.js
 //! fails instead of skipping. Real Mac hardware: UNVERIFIED.
 #![cfg(target_os = "macos")]
 
 use orcel_lifecycle::config::{Config, WorkspaceEntry};
-use orcel_lifecycle::doctor::{self, CheckStatus};
-use orcel_lifecycle::install::{InstallOptions, Installer, UninstallOptions};
+use orcel_lifecycle::install::Installer;
+use orcel_lifecycle::launchd;
 use orcel_lifecycle::layout::Layout;
 use orcel_lifecycle::manifest::{self, sha256_bytes, Manifest, MANIFEST_FILE, REQUIRED_FILES};
 use orcel_lifecycle::platform::find_node_on_path;
 use orcel_lifecycle::unix_install::MacosPlatform;
-use orcel_lifecycle::update::{self, UpdateOptions, UpdateState, Updater};
+use orcel_lifecycle::update::{self, UpdateState};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;
@@ -70,7 +70,6 @@ const EXECUTABLES: &[&str] = &[
 /// Longer than macOS's own 120 s approval prompt, as in
 /// scripts/dev-build-mcp-check.py; no call here asks for one.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(180);
-const NOT_ACTIVATED: &str = "not activated on macOS";
 
 fn required() -> bool {
     std::env::var_os("ORCEL_REQUIRE_MACOS_PACKAGE").is_some()
@@ -146,9 +145,14 @@ fn next_patch(version: &str) -> String {
     format!("{}.{}.{}", parts[0], parts[1], parts[2] + 1)
 }
 
-/// Runs the installed `orcel` with only `HOME` and `PATH`, and returns its
-/// exit status and its standard output and error together.
-fn installed_cli(cli: &Path, home: &Path, args: &[&str]) -> (bool, String) {
+/// The JSON an `orcel ... --json` command printed.
+fn json_of(text: &str) -> Value {
+    serde_json::from_str(text.trim()).unwrap_or_else(|error| panic!("{error}: {text}"))
+}
+
+/// Runs an `orcel` with only `HOME` and `PATH`, and returns
+/// whether it succeeded, its standard output and its standard error.
+fn orcel(cli: &Path, home: &Path, args: &[&str]) -> (bool, String, String) {
     let output = Command::new(cli)
         .args(args)
         .env_clear()
@@ -156,13 +160,49 @@ fn installed_cli(cli: &Path, home: &Path, args: &[&str]) -> (bool, String) {
         .env("PATH", "/usr/bin:/bin")
         .stdin(Stdio::null())
         .output()
-        .expect("run the installed orcel");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    (output.status.success(), text)
+        .expect("run orcel");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// The installed version `orcel self-check --json` verifies, through the
+/// installed `bin/orcel`.
+fn self_check(cli: &Path, home: &Path) -> String {
+    let (ok, stdout, stderr) = orcel(cli, home, &["self-check", "--json"]);
+    assert!(ok, "{stdout}{stderr}");
+    let answer = json_of(&stdout);
+    assert_eq!(answer["ok"], json!(true), "{answer}");
+    answer["active"]
+        .as_str()
+        .expect("the active version")
+        .to_owned()
+}
+
+fn agent_loaded() -> bool {
+    let uid = orcel_platform::session::effective_uid().unwrap();
+    Command::new("/bin/launchctl")
+        .args(["print", &format!("gui/{uid}/{}", launchd::LABEL)])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// The `orceld` the agent's plist starts.
+fn agent_orceld(plist: &Path) -> String {
+    let text = fs::read_to_string(plist).expect("the agent's plist");
+    let marker = "/versions/";
+    let start = text
+        .find(marker)
+        .expect("the plist names a version's orceld");
+    let rest = &text[start + marker.len()..];
+    let end = rest.find("/orceld").expect("the version's orceld");
+    rest[..end].to_owned()
 }
 
 /// One stdio MCP session, line by line, as a local client speaks it.
@@ -174,6 +214,37 @@ struct Session {
 }
 
 impl Session {
+    /// `orcel mcp stdio`, through the installed `bin/orcel`, with only
+    /// `HOME` and `PATH`.
+    fn start(cli: &Path, home: &Path) -> Self {
+        let mut child = Command::new(cli)
+            .args(["mcp", "stdio"])
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("start orcel mcp stdio");
+        let stdout = child.stdout.take().unwrap();
+        let stdin = child.stdin.take();
+        let (sender, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            lines,
+            next_id: 0,
+        }
+    }
+
     fn send(&mut self, message: Value) {
         let mut line = message.to_string();
         line.push('\n');
@@ -220,16 +291,17 @@ impl Session {
     }
 }
 
-fn check_status(report: &doctor::DoctorReport, name: &str) -> Option<CheckStatus> {
-    report
-        .checks
+fn check_status(doctor: &Value, name: &str) -> Option<String> {
+    doctor["checks"]
+        .as_array()?
         .iter()
-        .find(|check| check.name == name)
-        .map(|check| check.status)
+        .find(|check| check["name"] == json!(name))
+        .and_then(|check| check["status"].as_str())
+        .map(str::to_owned)
 }
 
 #[test]
-fn the_dev_tarball_installs_serves_mcp_and_uninstalls() {
+fn the_dev_tarball_installs_serves_mcp_updates_rolls_back_and_uninstalls() {
     let Some(tarball) = std::env::var_os("ORCEL_MACOS_PACKAGE_TARBALL").map(PathBuf::from) else {
         assert!(
             !required(),
@@ -243,17 +315,19 @@ fn the_dev_tarball_installs_serves_mcp_and_uninstalls() {
         eprintln!("MAC-PKG skipped: no Node.js on PATH");
         return;
     };
-    // macOS stays off: this test shows the install from the tarball without
-    // the switch, and the activation PR changes what it expects.
-    let activation = orcel_lifecycle::host_platform()
-        .check_lifecycle_supported()
-        .expect_err("host_platform() is still the unsupported platform on macOS");
+    // The macOS M1 activation (SG-000136): host_platform() is the macOS
+    // per-user install.
+    let host = orcel_lifecycle::host_platform();
+    host.check_lifecycle_supported()
+        .expect("the per-user install is activated on macOS");
+    assert_eq!(host.os(), orcel_lifecycle::per_os::Os::MacOs);
+    println!("MAC-PKG-EVIDENCE host_platform activated=true os=macos");
+    // This test loads the agent under its real label in this user's
+    // gui/<uid> domain; an earlier run left none behind.
     assert!(
-        activation.message.contains(NOT_ACTIVATED),
-        "{}",
-        activation.message
+        !agent_loaded(),
+        "an agent is already loaded before the test"
     );
-    println!("MAC-PKG-EVIDENCE host_platform activated=false");
 
     // The tarball and its folder.
     let name = tarball.file_name().unwrap().to_str().unwrap().to_owned();
@@ -298,11 +372,9 @@ fn the_dev_tarball_installs_serves_mcp_and_uninstalls() {
         REQUIRED_FILES.len()
     );
 
-    // A fresh HOME, and the Orcel root inside it, where XP-01 puts it. HOME
-    // is this process's too, before any thread starts, so the update's
-    // self-check (which inherits this environment) reads this install.
+    // A fresh HOME, and the Orcel root inside it, where XP-01 puts it. Every
+    // `orcel` below runs with only this HOME and PATH.
     let home = unique("home");
-    std::env::set_var("HOME", &home);
     let root = home
         .join("Library")
         .join("Application Support")
@@ -327,102 +399,62 @@ fn the_dev_tarball_installs_serves_mcp_and_uninstalls() {
     }
     .save(&layout)
     .unwrap();
+    let plist = launchd::launch_agents_dir(&home).join(format!("{}.plist", launchd::LABEL));
 
-    // Install from the unpacked folder, and verify.
-    let platform = MacosPlatform::without_agent();
-    let installer = Installer::new(layout.clone(), &platform);
-    let report = installer
-        .install(
-            &release,
-            &InstallOptions {
-                node: Some(node.clone()),
-                add_to_path: false,
-            },
-        )
-        .expect("install from the tarball");
-    assert_eq!(report.version, version);
-    assert!(!report.path_entry_added, "macOS PATH is never edited");
-    let state = installer.verify().expect("verify");
-    assert_eq!(state.active.version, version);
-    assert_eq!(state.manifest, verified.manifest);
+    // `orcel install` from the unpacked folder, run from that folder.
+    let release_cli = release.join("orcel");
+    let (installed, stdout, stderr) = orcel(
+        &release_cli,
+        &home,
+        &[
+            "install",
+            "--source",
+            release.to_str().unwrap(),
+            "--node",
+            node.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(installed, "{stdout}{stderr}");
+    let report = json_of(&stdout);
+    assert_eq!(report["install"]["version"], json!(version), "{report}");
+    assert_eq!(
+        report["install"]["path_entry_added"],
+        json!(false),
+        "macOS PATH is never edited"
+    );
     let version_dir = root.join("versions").join(&version);
     assert_eq!(mode(&root), 0o700);
     assert_eq!(mode(&version_dir.join("orceld")), 0o700);
     assert_eq!(mode(&version_dir.join("orcel-contain")), 0o700);
     let cli = root.join("bin").join("orcel");
     assert_eq!(mode(&cli), 0o700);
-    let (ran, text) = installed_cli(&cli, &home, &["version"]);
-    assert!(ran, "{text}");
-    assert!(text.contains(&format!("installed: {version}")), "{text}");
-    // The commands that need a verified install refuse before activation,
-    // and say why.
-    let (served, mcp_text) = installed_cli(&cli, &home, &["mcp", "stdio"]);
-    assert!(!served, "{mcp_text}");
-    assert!(mcp_text.contains(NOT_ACTIVATED), "{mcp_text}");
-    let (checked, self_check_text) = installed_cli(&cli, &home, &["self-check", "--json"]);
-    assert!(!checked, "{self_check_text}");
-    assert!(self_check_text.contains(NOT_ACTIVATED), "{self_check_text}");
+    // verify: the installed CLI verifies its own install, and the library
+    // agrees.
+    assert_eq!(self_check(&cli, &home), version);
+    let platform = MacosPlatform::without_agent();
+    let installer = Installer::new(layout.clone(), &platform);
+    let state = installer.verify().expect("verify");
+    assert_eq!(state.active.version, version);
+    assert_eq!(state.manifest, verified.manifest);
+    let (ran, text, _) = orcel(&cli, &home, &["version"]);
+    assert!(
+        ran && text.contains(&format!("installed: {version}")),
+        "{text}"
+    );
+    // The agent is written and loaded, for this version's orceld.
+    assert!(agent_loaded(), "the agent is loaded after install");
+    assert_eq!(mode(&plist), 0o600);
+    assert_eq!(agent_orceld(&plist), version);
     println!(
-        "MAC-PKG-EVIDENCE install version={version} verified=true files={} root_mode=700 cli_ran=true cli_mcp_stdio=not_activated cli_self_check=not_activated",
+        "MAC-PKG-EVIDENCE install cli=orcel version={version} self_check=ok verified=true files={} root_mode=700 agent_loaded=true agent_version={version}",
         state.manifest.files.len()
     );
 
-    // The launch `orcel mcp stdio` resolves, run as it runs it, with the
-    // environment it gives the session. macOS has no Full User runtime
-    // session (MAC-M2-01), so none is opened, recorded or named.
-    let (launch, config) = orcel_lifecycle::mcp::resolve_stdio_launch(&layout, &platform)
-        .expect("resolve the stdio launch");
-    assert_eq!(launch.orceld, version_dir.join("orceld"));
-    assert_eq!(
-        launch.script,
-        version_dir
-            .join("app")
-            .join("orcel-mcp")
-            .join("dist")
-            .join("index.js")
-    );
-    let (mut environment, runtime_session) =
-        orcel_lifecycle::mcp::session_environment(&layout, &platform, &launch.orceld, &config)
-            .expect("an MCP session starts on macOS without a Full User session");
-    assert_eq!(runtime_session, None, "no Full User session on macOS");
-    assert!(
-        !environment.contains_key(orcel_lifecycle::full_control::RUNTIME_SESSION_ENV),
-        "no runtime session id is passed on"
-    );
-    assert!(
-        !orcel_lifecycle::full_control::session_record_path(&layout).exists(),
-        "no runtime session is recorded"
-    );
-    assert_eq!(
-        environment.get("ORCEL_DAEMON").map(String::as_str),
-        launch.orceld.to_str()
-    );
-    environment.insert("HOME".into(), home.to_str().unwrap().to_owned());
-    let mut child = Command::new(&launch.node)
-        .arg(&launch.script)
-        .env_clear()
-        .envs(&environment)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("start the installed MCP app");
-    let stdout = child.stdout.take().unwrap();
-    let stdin = child.stdin.take();
-    let (sender, lines) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            if sender.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    let mut session = Session {
-        child,
-        stdin,
-        lines,
-        next_id: 0,
-    };
+    // `orcel mcp stdio` through the installed `bin/orcel`. macOS has no Full
+    // User runtime session (MAC-M2-01), so none is opened or recorded, and a
+    // Full User tool refuses.
+    let mut session = Session::start(&cli, &home);
     let initialized = session.request(
         "initialize",
         json!({
@@ -433,6 +465,8 @@ fn the_dev_tarball_installs_serves_mcp_and_uninstalls() {
     );
     assert!(initialized["serverInfo"].is_object(), "{initialized}");
     session.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let session_recorded = orcel_lifecycle::full_control::session_record_path(&layout).exists();
+    assert!(!session_recorded, "no runtime session is recorded");
     let tools: Vec<String> = session.request("tools/list", json!({}))["tools"]
         .as_array()
         .expect("a tool list")
@@ -479,7 +513,10 @@ fn the_dev_tarball_installs_serves_mcp_and_uninstalls() {
     assert_eq!(fc_code, "AUTHORITY_UNAVAILABLE", "{refusal}");
     let exit = session.close();
     assert_eq!(exit, Some(0), "the session ends with its input");
-    orcel_lifecycle::mcp::end_session(&layout, runtime_session.as_ref());
+    assert!(
+        !orcel_lifecycle::full_control::session_record_path(&layout).exists(),
+        "no runtime session is left"
+    );
     // orceld itself refused it (the code is orceld's), and audited it.
     let audit = fs::read_to_string(root.join("audit.jsonl")).expect("orceld's audit log");
     let fc_lines: Vec<&str> = audit
@@ -492,21 +529,23 @@ fn the_dev_tarball_installs_serves_mcp_and_uninstalls() {
         "{audit}"
     );
     println!(
-        "MAC-PKG-EVIDENCE mcp_stdio launch=resolved initialize=ok tools={} system_status_os=macos exit=0",
+        "MAC-PKG-EVIDENCE mcp_stdio cli=installed_orcel initialize=ok tools={} system_status_os=macos exit=0",
         tools.len()
     );
     println!(
-        "MAC-PKG-EVIDENCE mcp_stdio full_user_session=none session_id_passed=false fc_fs_write={fc_code} audited={} succeeded=false",
+        "MAC-PKG-EVIDENCE mcp_stdio full_user_session=none session_recorded=false fc_fs_write={fc_code} audited={} succeeded=false",
         fc_lines.len()
     );
 
-    // orcel doctor's checks for this install.
-    let report =
-        doctor::run_with_approval_history(&layout, &platform, &root.join("approval-history.jsonl"));
-    let summary: Vec<String> = report
-        .checks
+    // `orcel doctor` through the installed `bin/orcel`.
+    let (_, stdout, stderr) = orcel(&cli, &home, &["doctor", "--json"]);
+    let report = json_of(&stdout);
+    let doctor = &report["doctor"];
+    let summary: Vec<String> = doctor["checks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("doctor checks: {report}{stderr}"))
         .iter()
-        .map(|check| format!("{}={:?}", check.name, check.status))
+        .map(|check| format!("{}={}", check["name"], check["status"]))
         .collect();
     for name in [
         "platform",
@@ -520,137 +559,142 @@ fn the_dev_tarball_installs_serves_mcp_and_uninstalls() {
         "update_state",
     ] {
         assert_eq!(
-            check_status(&report, name),
-            Some(CheckStatus::Pass),
+            check_status(doctor, name).as_deref(),
+            Some("pass"),
             "{name}: {summary:?}"
         );
     }
     println!(
-        "MAC-PKG-EVIDENCE doctor platform=pass elevation=pass install_integrity=pass version_consistency=pass node_runtime=pass workspaces=pass ipc=pass mcp_stdio_entrypoint=pass update_state=pass all={}",
+        "MAC-PKG-EVIDENCE doctor cli=installed_orcel platform=pass elevation=pass install_integrity=pass version_consistency=pass node_runtime=pass workspaces=pass ipc=pass mcp_stdio_entrypoint=pass update_state=pass healthy={} all={}",
+        doctor["healthy"],
         summary.join(",")
     );
 
-    // An update to a second build. Its last step runs the new version's
-    // `orcel self-check` (the same binary as the installed one, which refused
-    // above as not activated); the update discards the child's output, so
-    // this shows the self-check failed, and that the update failed closed and
-    // restored the first version.
+    // A build whose orceld does not match its manifest: `orcel update`
+    // refuses it before anything changes.
     let next = next_patch(&version);
-    let second = second_build(&release, &next);
-    manifest::verify_release(&second).expect("the second build is a release");
-    let updater = Updater::new(layout.clone(), &platform);
-    let error = updater
-        .update(&second, &UpdateOptions::default())
-        .expect_err("the update stops at the self-check before activation");
-    assert!(error.message.contains("self-check"), "{}", error.message);
-    assert!(
-        error.message.contains(&format!(
-            "the update to {next} failed and Orcel {version} was restored"
-        )),
-        "{}",
-        error.message
+    let tampered = second_build(&release, &next);
+    let mut bytes = fs::read(tampered.join("orceld")).unwrap();
+    bytes.push(0);
+    fs::write(tampered.join("orceld"), &bytes).unwrap();
+    let (updated, stdout, stderr) = orcel(
+        &cli,
+        &home,
+        &["update", "--source", tampered.to_str().unwrap(), "--json"],
     );
-    let marker = update::read_marker(&layout)
-        .expect("read the update marker")
-        .expect("a failed update leaves its marker");
-    assert_eq!(marker.state, UpdateState::Failed);
-    assert_eq!(marker.to, next);
+    assert!(!updated, "a tampered build is refused: {stdout}{stderr}");
     assert!(
         !root.join("versions").join(&next).exists(),
-        "the staged version is gone"
+        "nothing of the tampered build is staged"
     );
-    let state = installer.verify().expect("the first version verifies");
-    assert_eq!(state.active.version, version);
-    assert_eq!(state.record.previous, None);
-    let (ran, text) = installed_cli(&cli, &home, &["version"]);
+    assert_eq!(self_check(&cli, &home), version);
+    assert_eq!(agent_orceld(&plist), version);
+    println!("MAC-PKG-EVIDENCE update_refused tampered=true active={version} staged_left=false");
+
+    // `orcel update` to a second build. Its last step runs the new
+    // version's `orcel self-check` with the caller's HOME, which now
+    // verifies; the agent is rewritten for the new orceld.
+    let second = second_build(&release, &next);
+    manifest::verify_release(&second).expect("the second build is a release");
+    let (updated, stdout, stderr) = orcel(
+        &cli,
+        &home,
+        &["update", "--source", second.to_str().unwrap(), "--json"],
+    );
+    assert!(updated, "{stdout}{stderr}");
+    let report = json_of(&stdout);
+    assert_eq!(report["update"]["outcome"], json!("updated"), "{report}");
+    assert_eq!(report["update"]["from"], json!(version), "{report}");
+    assert_eq!(report["update"]["to"], json!(next), "{report}");
+    assert_eq!(self_check(&cli, &home), next);
+    let state = installer.verify().expect("the new version verifies");
+    assert_eq!(state.active.version, next);
+    assert_eq!(state.record.previous.as_deref(), Some(version.as_str()));
+    let marker = update::read_marker(&layout).expect("read the update marker");
     assert!(
-        ran && text.contains(&format!("installed: {version}")),
-        "{text}"
+        !matches!(&marker, Some(marker) if marker.state == UpdateState::Pending),
+        "no update is left pending"
     );
+    assert!(agent_loaded(), "the agent is loaded after the update");
+    assert_eq!(agent_orceld(&plist), next);
     println!(
-        "MAC-PKG-EVIDENCE update to={next} outcome=failed_closed reason=self_check_failed restored={version} marker=failed staged_left=false"
+        "MAC-PKG-EVIDENCE update cli=installed_orcel outcome=updated from={version} to={next} self_check=ok previous={version} agent_loaded=true agent_version={next}"
     );
 
-    // With no update done, there is nothing to roll back to.
-    let error = updater.rollback().expect_err("no earlier version is kept");
-    assert!(
-        error.message.contains("no previous version is retained"),
-        "{}",
-        error.message
-    );
+    // `orcel rollback` goes back to the first version.
+    let (rolled, stdout, stderr) = orcel(&cli, &home, &["rollback", "--json"]);
+    assert!(rolled, "{stdout}{stderr}");
+    let report = json_of(&stdout);
+    assert_eq!(report["rollback"]["from"], json!(next), "{report}");
+    assert_eq!(report["rollback"]["to"], json!(version), "{report}");
+    assert_eq!(self_check(&cli, &home), version);
     assert_eq!(installer.verify().expect("verify").active.version, version);
-    println!("MAC-PKG-EVIDENCE rollback outcome=refused reason=no_previous active={version}");
+    assert!(agent_loaded(), "the agent is loaded after the rollback");
+    assert_eq!(agent_orceld(&plist), version);
+    println!(
+        "MAC-PKG-EVIDENCE rollback cli=installed_orcel outcome=rolled_back from={next} to={version} self_check=ok agent_loaded=true agent_version={version}"
+    );
 
-    // Uninstall removes the payload and keeps the data.
-    let report = installer
-        .uninstall(&UninstallOptions::default())
-        .expect("uninstall");
-    assert!(report.residual.is_empty(), "{:?}", report.residual);
+    // `orcel uninstall` through the installed `bin/orcel` removes the agent
+    // and the payload and keeps the data.
+    let (removed, stdout, stderr) = orcel(&cli, &home, &["uninstall", "--json"]);
+    assert!(removed, "{stdout}{stderr}");
+    let report = json_of(&stdout)["uninstall"].clone();
+    let residual = report["residual"].as_array().cloned().unwrap_or_default();
+    assert!(residual.is_empty(), "{report}");
     for gone in ["versions", "bin", "current.json", "install.json"] {
         assert!(!root.join(gone).exists(), "{gone} remains after uninstall");
     }
-    // Uninstall reports the top-level stores it keeps (the configuration is
-    // in `state`), not each file.
+    assert!(!agent_loaded(), "the agent is unloaded");
+    assert!(!plist.exists(), "the plist is removed");
     let config_file = layout.config_file();
     assert!(config_file.exists(), "the configuration is kept");
-    assert!(
-        report
-            .retained
-            .iter()
-            .any(|kept| config_file.starts_with(kept)),
-        "{config_file:?} in {:?}",
-        report.retained
-    );
+    let (_, stdout, _) = orcel(&release_cli, &home, &["self-check", "--json"]);
     assert_eq!(
-        installer.verify().unwrap_err().kind,
-        orcel_lifecycle::ErrorKind::NotInstalled
+        json_of(&stdout)["error"]["kind"],
+        json!("not_installed"),
+        "{stdout}"
     );
     println!(
-        "MAC-PKG-EVIDENCE uninstall removed={} retained={} residual=0 payload_left=false config_kept=true",
-        report.removed.len(),
-        report.retained.len()
+        "MAC-PKG-EVIDENCE uninstall cli=installed_orcel removed={} retained={} residual=0 payload_left=false agent_loaded=false plist_left=false config_kept=true",
+        report["removed"].as_array().map_or(0, Vec::len),
+        report["retained"].as_array().map_or(0, Vec::len)
     );
 
-    // And with purge, the data goes too.
-    let report = installer
-        .uninstall(&UninstallOptions { purge_data: true })
-        .expect("uninstall with purge");
-    assert!(report.residual.is_empty(), "{:?}", report.residual);
+    // Without --yes a purge is refused, and names the folder.
+    let (purged, stdout, stderr) = orcel(&release_cli, &home, &["uninstall", "--purge-data"]);
+    assert!(!purged, "{stdout}{stderr}");
     assert!(
-        report
-            .purged
-            .iter()
-            .any(|purged| config_file.starts_with(purged)),
-        "{config_file:?} in {:?}",
-        report.purged
+        stderr.contains("Library/Application Support/Orcel"),
+        "{stderr}"
     );
+    assert!(config_file.exists(), "nothing was purged without --yes");
+    // With it, the data goes too; the folder and lifecycle.lock stay
+    // (the command holds the lock on that file).
+    let (purged, stdout, stderr) = orcel(
+        &release_cli,
+        &home,
+        &["uninstall", "--purge-data", "--yes", "--json"],
+    );
+    assert!(purged, "{stdout}{stderr}");
+    let report = json_of(&stdout)["uninstall"].clone();
+    let residual = report["residual"].as_array().cloned().unwrap_or_default();
+    assert!(residual.is_empty(), "{report}");
     assert!(!config_file.exists(), "the configuration is gone");
-    // Nothing is left under the root. The lifecycle lock is the one file a
-    // purge keeps, and only when it exists (the `orcel` command holds it;
-    // this test calls the installer directly and takes no lock).
     let lock = layout.lifecycle_lock();
     let left: Vec<PathBuf> = fs::read_dir(&root)
         .map(|entries| entries.map(|entry| entry.unwrap().path()).collect())
         .unwrap_or_default();
     let unexpected: Vec<&PathBuf> = left.iter().filter(|path| **path != lock).collect();
     assert!(unexpected.is_empty(), "left under the root: {left:?}");
-    let lock_kept = left.contains(&lock);
-    assert!(
-        !lock_kept || report.retained.contains(&lock),
-        "a kept lock is reported: {:?}",
-        report.retained
-    );
-    assert_eq!(
-        root.exists(),
-        lock_kept,
-        "the root goes with everything in it"
-    );
+    assert!(left.contains(&lock), "lifecycle.lock stays: {left:?}");
+    assert!(root.is_dir(), "the root folder stays");
     println!(
-        "MAC-PKG-EVIDENCE purge purged={} residual=0 left_under_root=0 lock_kept={lock_kept} root_left={}",
-        report.purged.len(),
-        root.exists()
+        "MAC-PKG-EVIDENCE purge cli=orcel purged={} residual=0 left_under_root=0 lock_kept=true root_left=true refused_without_yes=true",
+        report["purged"].as_array().map_or(0, Vec::len)
     );
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(release.parent().unwrap());
     let _ = fs::remove_dir_all(second.parent().unwrap());
+    let _ = fs::remove_dir_all(tampered.parent().unwrap());
 }

@@ -18,11 +18,10 @@ pub const INSTALL_SCHEMA: &str = "orcel-install-v1";
 /// root. On Linux only the state paths apply there (`state_dir`,
 /// `config_file`, `logs_dir`, the ledgers). On macOS the payload paths
 /// (`bin_dir`, `versions_dir`, `current.json`, `install.json`) are the same
-/// per-user install as on Windows (MAC-M1-03, [`crate::unix_install`]), but
-/// `host_platform()` still refuses `install`, `update`, `rollback` and
-/// `uninstall` there until the macOS M1 grain is activated. Until then, and on
-/// Linux, `orceld` comes from the package or tarball location instead
-/// (`commands::local_orceld`, XP-17).
+/// per-user install as on Windows (MAC-M1-03, [`crate::unix_install`]),
+/// activated by SG-000136, and `orceld` comes from its verified active
+/// version. On Linux `orceld` comes from the package or tarball location
+/// instead (`commands::local_orceld`, XP-17).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     pub root: PathBuf,

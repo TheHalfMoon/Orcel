@@ -319,11 +319,16 @@ jobs:
       # MAC-M1-08: emergency revoke's STRONG path from the verified install
       # (Installer::verified_orceld and the CLI's own request, with
       # MacosPlatform) fails closed headless, revokes nothing and is
-      # audited; a tampered install runs no orceld; and `orcel
-      # emergency-revoke` still refuses before activation, with the real
-      # orceld beside orcel. Each test uses
-      # its own HOME. The tests fail instead of skipping when the
-      # ORCEL_REQUIRE_* variables are set.
+      # audited; a tampered install runs no orceld. Since the macOS M1
+      # activation (SG-000136), `orcel install` and then the installed
+      # `orcel emergency-revoke` reach that path through host_platform():
+      # the LocalAuthentication prompt line, an APPROVAL_ refusal, nothing
+      # revoked, the refusal audited, a tampered install refused before any
+      # prompt, and `orcel uninstall` unloading the agent (loaded under its
+      # real label, so only here, one test at a time). Without an install
+      # the command refuses before any prompt, with the real orceld beside
+      # orcel. Each test uses its own HOME. The tests fail instead of
+      # skipping when the ORCEL_REQUIRE_* variables are set.
       - name: macOS per-user install, launchd agent and emergency revoke (MAC-M1-03, -07, -08)
         if: runner.os == 'macOS'
         shell: bash
@@ -337,7 +342,7 @@ jobs:
           node --version
           log="$RUNNER_TEMP/mac-m1.log"
           cargo test -p orcel-lifecycle --test macos_install --test macos_emergency_revoke -- --nocapture --test-threads=1 2>&1 | tee "$log"
-          for line in "MAC-M1-03-EVIDENCE install root=" "MAC-M1-03-EVIDENCE uninstall removed=" "MAC-M1-03-EVIDENCE refused tampered=true" "MAC-M1-03-EVIDENCE refused symlink=true" "MAC-M1-03-EVIDENCE refused group_writable_file=true" "MAC-M1-03-EVIDENCE refused admin_writable_ancestor=true" "MAC-M1-07-EVIDENCE agent loaded=true" "MAC-M1-07-EVIDENCE bootout loaded=false" "MAC-M1-07-EVIDENCE unmovable_log install=ok noted=true answered=true" "MAC-M1-07-EVIDENCE reload reloads=2 answered_after=3 orceld_running_at_reload=true" "MAC-M1-07-EVIDENCE config_reload added_in_plist=true served_after_add=true removed_from_plist=true refused_after_remove=true code=WORKSPACE_DENIED served_after_remove=true loaded=true" "MAC-M1-08-EVIDENCE preactivation sibling_orceld_present=true refused=true" "MAC-M1-08-EVIDENCE installed_orceld code=APPROVAL_" "MAC-M1-08-EVIDENCE strong_path orceld=installed_verified sibling_used=false code=APPROVAL_"; do
+          for line in "MAC-M1-03-EVIDENCE install root=" "MAC-M1-03-EVIDENCE uninstall removed=" "MAC-M1-03-EVIDENCE refused tampered=true" "MAC-M1-03-EVIDENCE refused symlink=true" "MAC-M1-03-EVIDENCE refused group_writable_file=true" "MAC-M1-03-EVIDENCE refused admin_writable_ancestor=true" "MAC-M1-07-EVIDENCE agent loaded=true" "MAC-M1-07-EVIDENCE bootout loaded=false" "MAC-M1-07-EVIDENCE unmovable_log install=ok noted=true answered=true" "MAC-M1-07-EVIDENCE reload reloads=2 answered_after=3 orceld_running_at_reload=true" "MAC-M1-07-EVIDENCE config_reload added_in_plist=true served_after_add=true removed_from_plist=true refused_after_remove=true code=WORKSPACE_DENIED served_after_remove=true loaded=true" "MAC-M1-08-EVIDENCE no_install sibling_orceld_present=true refused=true reason=not_installed orceld_launched=false" "MAC-M1-08-EVIDENCE cli_strong_path orcel=installed_bin orceld=installed_verified prompt_line=true code=APPROVAL_" "revoked=false audited=" "bypass_env_ignored=true tampered_refused=true agent_unloaded=true" "MAC-M1-08-EVIDENCE installed_orceld code=APPROVAL_" "MAC-M1-08-EVIDENCE strong_path orceld=installed_verified sibling_used=false code=APPROVAL_"; do
             grep -q "$line" "$log" || { echo "::error::missing $line" >&2; exit 1; }
           done
       - name: Live clipboard roundtrip (macOS)
@@ -2160,9 +2165,9 @@ jobs:
   # The macOS dev tarball is an installable release folder (the manifest the
   # Windows release has). Besides the checks of the folder run without an
   # install, macos_package.rs drives the per-user install from that tarball
-  # with MacosPlatform: install, verify, the stdio MCP launch answering,
-  # doctor, an update and a rollback (both refused before activation),
-  # uninstall and purge. host_platform() stays off on macOS.
+  # through the real `orcel` binaries (the macOS M1 activation, SG-000136):
+  # install, verify, `orcel mcp stdio` answering, doctor, a refused tampered
+  # update, a successful update and rollback, uninstall and purge.
   macos-dev-package:
     name: macOS dev package / ${{ matrix.os }}
     strategy:
@@ -2266,10 +2271,10 @@ jobs:
           test -f "$RUNNER_TEMP/orcel-dev/app/orcel-mcp/dist/index.js"
           if find "$RUNNER_TEMP/orcel-dev/app" -name '*.test.js' | grep .; then exit 1; fi
           python3 scripts/dev-build-mcp-check.py "$RUNNER_TEMP/orcel-dev"
-      # Activation checklist item 4, as far as it goes before the switch
+      # Activation checklist item 4 with the switch (SG-000136)
       # (crates/orcel-lifecycle/tests/macos_package.rs). Each line below is
       # printed only after its assertions; a skipped test prints none.
-      - name: The per-user install from the tarball (MacosPlatform; macOS stays off)
+      - name: The per-user install from the tarball through the orcel commands (SG-000136)
         shell: bash
         env:
           ORCEL_REQUIRE_MACOS_PACKAGE: "1"
@@ -2281,21 +2286,25 @@ jobs:
           log="$RUNNER_TEMP/mac-pkg.log"
           cargo test --locked -p orcel-lifecycle --test macos_package -- --nocapture --test-threads=1 2>&1 | tee "$log"
           for line in \
-            "MAC-PKG-EVIDENCE host_platform activated=false" \
+            "MAC-PKG-EVIDENCE host_platform activated=true os=macos" \
             "MAC-PKG-EVIDENCE tarball name=orcel-" \
             "contain_pin=match no_exe=true" \
-            "root_mode=700 cli_ran=true cli_mcp_stdio=not_activated cli_self_check=not_activated" \
-            "MAC-PKG-EVIDENCE mcp_stdio launch=resolved initialize=ok tools=" \
+            "MAC-PKG-EVIDENCE install cli=orcel version=" \
+            "self_check=ok verified=true files=" \
+            "root_mode=700 agent_loaded=true agent_version=" \
+            "MAC-PKG-EVIDENCE mcp_stdio cli=installed_orcel initialize=ok tools=" \
             "system_status_os=macos exit=0" \
-            "MAC-PKG-EVIDENCE mcp_stdio full_user_session=none session_id_passed=false fc_fs_write=AUTHORITY_UNAVAILABLE" \
+            "MAC-PKG-EVIDENCE mcp_stdio full_user_session=none session_recorded=false fc_fs_write=AUTHORITY_UNAVAILABLE" \
             "succeeded=false" \
-            "MAC-PKG-EVIDENCE doctor platform=pass elevation=pass install_integrity=pass version_consistency=pass node_runtime=pass workspaces=pass ipc=pass mcp_stdio_entrypoint=pass update_state=pass" \
-            "outcome=failed_closed reason=self_check_failed" \
-            "marker=failed staged_left=false" \
-            "MAC-PKG-EVIDENCE rollback outcome=refused reason=no_previous" \
-            "residual=0 payload_left=false config_kept=true" \
-            "MAC-PKG-EVIDENCE purge purged=" \
-            "residual=0 left_under_root=0"; do
+            "MAC-PKG-EVIDENCE doctor cli=installed_orcel platform=pass elevation=pass install_integrity=pass version_consistency=pass node_runtime=pass workspaces=pass ipc=pass mcp_stdio_entrypoint=pass update_state=pass" \
+            "MAC-PKG-EVIDENCE update_refused tampered=true active=" \
+            "MAC-PKG-EVIDENCE update cli=installed_orcel outcome=updated from=" \
+            "self_check=ok previous=" \
+            "MAC-PKG-EVIDENCE rollback cli=installed_orcel outcome=rolled_back from=" \
+            "MAC-PKG-EVIDENCE uninstall cli=installed_orcel removed=" \
+            "residual=0 payload_left=false agent_loaded=false plist_left=false config_kept=true" \
+            "MAC-PKG-EVIDENCE purge cli=orcel purged=" \
+            "residual=0 left_under_root=0 lock_kept=true root_left=true refused_without_yes=true"; do
             grep -qF "$line" "$log" || { echo "::error::missing $line" >&2; exit 1; }
           done
       - name: A tampered download fails its checksum

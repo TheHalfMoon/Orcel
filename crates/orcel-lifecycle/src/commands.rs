@@ -79,16 +79,13 @@ fn active_version(layout: &Layout) -> Result<String, LifecycleError> {
 
 /// The `orceld` a one-shot local request runs in: the active version of the
 /// verified per-user install on Windows and macOS (macOS M1 activation
-/// checklist: never a binary found beside `orcel`, and nothing at all while
-/// `host_platform()` refuses the install there); on Linux, which has no such
-/// payload, the pinned binary next to `orcel` or from the package (#382 item
-/// 6, [`orcel_lifecycle::orceld_path`]).
+/// checklist: never a binary found beside `orcel`, so nothing runs without
+/// a verified install); on Linux, which has no such payload, the pinned
+/// binary next to `orcel` or from the package (#382 item 6,
+/// [`orcel_lifecycle::orceld_path`]).
 fn local_orceld(layout: &Layout) -> Result<PathBuf, LifecycleError> {
     #[cfg(any(windows, target_os = "macos"))]
     {
-        // macOS: say the install is not activated, before "not installed".
-        #[cfg(target_os = "macos")]
-        host_platform().check_lifecycle_supported()?;
         let platform = host_platform();
         Installer::new(layout.clone(), platform.as_ref()).verified_orceld()
     }
@@ -1850,9 +1847,6 @@ pub fn self_check(args: &mut Args) -> Result<Output, LifecycleError> {
     args.finish()?;
     let layout = Layout::for_current_user()?;
     let platform = host_platform();
-    // macOS: say the install is not activated, before its verification fails.
-    #[cfg(target_os = "macos")]
-    platform.check_lifecycle_supported()?;
     let state = Installer::new(layout, platform.as_ref()).verify()?;
     let cli = env!("CARGO_PKG_VERSION");
     Ok(Output {

@@ -139,32 +139,36 @@ pub fn nonce() -> String {
     )
 }
 
-/// Why the per-user install is refused on this OS.
-#[cfg(not(windows))]
-const UNSUPPORTED: &str = if cfg!(target_os = "macos") {
-    "the Orcel per-user install is not activated on macOS in this build (it waits for the founder's activation of the macOS M1 grain); this unsigned development build refuses install, verify and the commands that need a verified install"
-} else {
-    "Orcel installation is supported on Windows only"
-};
+/// Why the per-user install is refused on this OS (neither Windows nor
+/// macOS).
+#[cfg(all(not(windows), not(target_os = "macos")))]
+const UNSUPPORTED: &str = "Orcel installation is supported on Windows and macOS only";
 
-/// The host platform for the running build. Installation is supported on
-/// Windows only; elsewhere every host query fails closed. On macOS the
-/// per-user install exists (`unix_install::MacosPlatform`) but is not
-/// returned here until the founder activates the macOS M1 grain.
+/// The host platform for the running build. On Windows, the Windows
+/// per-user install. On macOS, the per-user install under
+/// `~/Library/Application Support/Orcel` with its launchd agent
+/// (`unix_install::MacosPlatform`), activated by the founder's approval of
+/// the macOS M1 grain (SG-000136): an unsigned, not notarized development
+/// build. Elsewhere every host query fails closed.
 #[cfg(windows)]
 pub fn host_platform() -> Box<dyn platform::Platform> {
     Box::new(platform::WindowsPlatform::default())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn host_platform() -> Box<dyn platform::Platform> {
+    Box::new(unix_install::MacosPlatform::default())
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn host_platform() -> Box<dyn platform::Platform> {
     Box::new(UnsupportedPlatform)
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 struct UnsupportedPlatform;
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 impl platform::Platform for UnsupportedPlatform {
     fn windows_build(&self) -> Result<u32, LifecycleError> {
         Err(LifecycleError::prerequisite(UNSUPPORTED))

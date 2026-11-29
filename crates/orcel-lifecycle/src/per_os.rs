@@ -8,8 +8,8 @@
 //!
 //! This module only names things. It grants nothing and makes no command
 //! reachable on another OS: a command that needs the verified per-user
-//! install still fails closed off Windows, where `host_platform()` is
-//! unsupported. The payload names here are the names the install manifest
+//! install fails closed where there is none, and on Linux, where
+//! `host_platform()` is unsupported. The payload names here are the names the install manifest
 //! requires on each OS (MAC-M1-03, [`crate::manifest::REQUIRED_FILES`]), so
 //! every launched binary is a hash-checked payload file.
 

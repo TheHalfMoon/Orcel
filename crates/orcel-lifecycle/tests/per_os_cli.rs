@@ -5,6 +5,11 @@
 //! desktop app) refuse with a message that says so, before they read or
 //! create anything: each run gets its own empty `HOME`, which stays empty.
 //! Those commands are not run on Windows or Linux, where they would act.
+//!
+//! Since the macOS M1 activation (SG-000136) the per-user install is on in
+//! macOS: the help carries no "not activated" note, and a command that needs
+//! an install says there is none instead of refusing. Linux still refuses
+//! the install.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -33,6 +38,7 @@ fn help_is_this_oss_help() {
         assert!(!help.contains("Windows Hello"), "{help}");
         assert!(!help.contains("orcel.exe"), "{help}");
         assert!(!help.contains("Start Menu"), "{help}");
+        assert!(!help.contains("not activated"), "{help}");
     } else {
         assert!(help.contains("Windows Hello"), "{help}");
         assert!(help.contains("orcel.exe"), "{help}");
@@ -101,4 +107,43 @@ fn macos_refuses_the_tunnel_commands_and_the_app_before_touching_state() {
         std::fs::remove_dir_all(&home).unwrap();
     }
     println!("MACOS-CLI-EVIDENCE refused=start,stop,status,supervise,tunnel,app exit=8 home_untouched=true");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_install_commands_run_since_the_activation() {
+    let home =
+        std::env::temp_dir().join(format!("orcel-per-os-cli-activated-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let output = orcel(&["self-check", "--json"], Some(&home));
+    assert_eq!(output.status.code(), Some(5), "not installed");
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(answer["error"]["kind"], "not_installed", "{answer}");
+    let message = answer["error"]["message"].as_str().unwrap_or("");
+    assert!(!message.contains("not activated"), "{answer}");
+    std::fs::remove_dir_all(&home).unwrap();
+    println!("MACOS-CLI-EVIDENCE activated self_check=not_installed not_activated=false");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_still_refuses_the_install() {
+    let home = std::env::temp_dir().join(format!("orcel-per-os-cli-linux-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let missing = home.join("no-release");
+    let output = orcel(
+        &["install", "--source", missing.to_str().unwrap(), "--json"],
+        Some(&home),
+    );
+    assert_eq!(output.status.code(), Some(3), "a prerequisite refusal");
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(answer["error"]["kind"], "prerequisite", "{answer}");
+    assert!(
+        answer["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("supported on Windows and macOS only")),
+        "{answer}"
+    );
+    assert!(!missing.exists());
+    std::fs::remove_dir_all(&home).unwrap();
 }

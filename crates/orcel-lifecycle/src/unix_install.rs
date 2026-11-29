@@ -40,10 +40,9 @@
 //! [`MacosPlatform`] exists on macOS only. It also writes, loads, unloads
 //! and removes the per-user launchd agent that starts `orceld` on demand
 //! (MAC-M1-07, [`crate::launchd`]) whenever the active version changes and
-//! on uninstall. `host_platform()` does not return it yet: the `orcel`
-//! lifecycle commands on macOS wait for the founder's activation of the macOS
-//! M1 grain (approval 1 in `MACOS_M0_READINESS.md`). Until then it is reached
-//! from tests on the hosted macOS runner only.
+//! on uninstall. `host_platform()` returns it on macOS since the founder's
+//! activation of the macOS M1 grain (approval 1 in `MACOS_M0_READINESS.md`,
+//! SG-000136): an unsigned, not notarized development build.
 
 use crate::LifecycleError;
 use std::fs;
