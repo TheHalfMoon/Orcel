@@ -574,18 +574,46 @@ mod macos {
                 LifecycleError::io(format!("create {}", plist_dir.display()), error)
             })?;
             let plist_path = plist_dir.join(spec.plist_file_name());
-            bootout(&label)?;
-            remove_socket(&socket)?;
-            orcel_platform::files::write_private_atomic(&plist_path, text.as_bytes()).map_err(
-                |error| LifecycleError::io(format!("write {}", plist_path.display()), error),
-            )?;
-            let plist_text = plist_path.to_str().ok_or_else(|| {
-                LifecycleError::state("the launchd agent's folder is not valid UTF-8")
+            // Until the unload, a failure leaves the earlier agent loaded as it was.
+            bootout(&label).map_err(|error| {
+                LifecycleError::new(
+                    error.kind,
+                    format!(
+                        "unloading the agent failed, so it may still be loaded with its earlier \
+                         plist: {}",
+                        error.message
+                    ),
+                )
             })?;
-            let output = launchctl(&["bootstrap", &domain()?, plist_text])?;
+            // From here on the agent is unloaded: every failure says so, and which step it was.
+            let unloaded = |step: &str, error: LifecycleError| {
+                LifecycleError::new(
+                    error.kind,
+                    format!(
+                        "the agent was unloaded and is not loaded again ({step} failed): {}",
+                        error.message
+                    ),
+                )
+            };
+            remove_socket(&socket).map_err(|error| unloaded("removing the old socket", error))?;
+            orcel_platform::files::write_private_atomic(&plist_path, text.as_bytes())
+                .map_err(|error| {
+                    LifecycleError::io(format!("write {}", plist_path.display()), error)
+                })
+                .map_err(|error| unloaded("writing the new plist", error))?;
+            let plist_text = plist_path
+                .to_str()
+                .ok_or_else(|| {
+                    LifecycleError::state("the launchd agent's folder is not valid UTF-8")
+                })
+                .map_err(|error| unloaded("naming the new plist", error))?;
+            let domain = domain().map_err(|error| unloaded("loading the new plist", error))?;
+            let output = launchctl(&["bootstrap", &domain, plist_text])
+                .map_err(|error| unloaded("loading the new plist", error))?;
             if !output.status.success() {
                 return Err(LifecycleError::platform(format!(
-                    "launchctl could not load {label}: {}",
+                    "the agent was unloaded and its new plist is written, but launchctl could not \
+                     load {label}: {}",
                     String::from_utf8_lossy(&output.stderr).trim()
                 )));
             }

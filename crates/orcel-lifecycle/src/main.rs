@@ -189,8 +189,8 @@ Install and maintenance:
 Configuration:
   orcel workspace add <id> <directory>    Add a workspace the agent may use.
   orcel workspace remove <id>             Remove a workspace from configuration.
-      Adding or removing one rewrites the launchd agent, so an orceld it starts has
-      the new list.
+      Adding or removing one rewrites the launchd agent and restarts it, so an orceld
+      it starts has the new list; the restart ends any connection it was serving.
   orcel workspace list                    List workspaces and their trust state.
   orcel workspace trust <id>              Grant workspace trust (Touch ID or your password).
   orcel workspace untrust <id>            Revoke workspace trust (Touch ID or your password).
@@ -221,8 +221,9 @@ Approvals (STRONG ones use Touch ID or your password, through LocalAuthenticatio
   orcel approvals previews [content|sizes]
       Show or save what approval prompts show of the content they approve:
       a short preview hidden when it looks like a credential (content, the
-      default), or sizes only. Applies to sessions started afterwards, and
-      rewrites the launchd agent.
+      default), or sizes only. Applies to sessions started afterwards. A change
+      rewrites the launchd agent and restarts it, which ends any connection it
+      was serving.
   orcel approvals recover                 Quarantine an approval ledger that fails
                                           verification and start a new one.
   orcel emergency-revoke                  Invalidate all pending approvals and every
@@ -475,9 +476,12 @@ fn holds_lifecycle_lock_on(
     rest: &[String],
 ) -> bool {
     let action = action_of(rest);
+    // `commands::approvals` takes `previews` wherever it stands (`Args::flag`), so the lock
+    // does too: `orcel approvals sizes previews` saves the previews as surely as
+    // `orcel approvals previews sizes`.
     if os == orcel_lifecycle::per_os::Os::MacOs
         && command == "approvals"
-        && action == Some("previews")
+        && rest.iter().any(|arg| arg == "previews")
     {
         return true;
     }
@@ -875,13 +879,26 @@ mod tests {
         // else does it take the lock.
         use orcel_lifecycle::per_os::Os;
         for os in [Os::Windows, Os::MacOs, Os::Linux] {
-            let previews = rest(&["previews", "sizes"]);
-            assert_eq!(
-                super::holds_lifecycle_lock_on(os, "approvals", &previews),
-                os == Os::MacOs,
-                "{os:?}"
-            );
+            // Both spellings the parser accepts, as `commands::approvals` reads `previews`
+            // anywhere in the arguments.
+            for spelling in [
+                &["previews", "sizes"][..],
+                &["sizes", "previews"],
+                &["--json", "content", "previews"],
+            ] {
+                let previews = rest(spelling);
+                assert_eq!(
+                    super::holds_lifecycle_lock_on(os, "approvals", &previews),
+                    os == Os::MacOs,
+                    "{os:?} {spelling:?}"
+                );
+            }
             assert!(!super::holds_lifecycle_lock_on(os, "approvals", &rest(&[])));
+            assert!(!super::holds_lifecycle_lock_on(
+                os,
+                "approvals",
+                &rest(&["--limit", "5"])
+            ));
             assert!(super::holds_lifecycle_lock_on(
                 os,
                 "workspace",

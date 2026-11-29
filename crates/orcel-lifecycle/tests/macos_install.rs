@@ -541,7 +541,11 @@ fn a_workspace_change_rewrites_the_agent_and_loads_it_again() {
     let plist = plist_dir.join(format!("{label}.plist"));
     assert!(agent_loaded(&label));
     let refused_before = request(&socket, "two", "workspace.get");
-    assert_ne!(refused_before["ok"], true, "{refused_before}");
+    assert_eq!(refused_before["ok"], false, "{refused_before}");
+    assert_eq!(
+        refused_before["error"]["code"], "WORKSPACE_DENIED",
+        "{refused_before}"
+    );
 
     let mut config = Config::load(&layout).unwrap();
     let entry = config.add_workspace("two", &second).expect("add");
@@ -580,9 +584,17 @@ fn a_workspace_change_rewrites_the_agent_and_loads_it_again() {
     assert!(!fs::read_to_string(&plist).unwrap().contains(&added));
     assert!(agent_loaded(&label));
     let refused_after = request(&socket, "two", "workspace.get");
-    assert_ne!(refused_after["ok"], true, "{refused_after}");
+    assert_eq!(refused_after["ok"], false, "{refused_after}");
+    assert_eq!(
+        refused_after["error"]["code"], "WORKSPACE_DENIED",
+        "{refused_after}"
+    );
+    // The agent still serves after the removal: only that workspace is refused.
+    let status_after = system_status(&socket);
+    assert_eq!(status_after["ok"], true, "{status_after}");
+    assert_eq!(status_after["result"]["name"], "orceld", "{status_after}");
     println!(
-        "MAC-M1-07-EVIDENCE config_reload added_in_plist=true served_after_add=true removed_from_plist=true refused_after_remove=true loaded=true"
+        "MAC-M1-07-EVIDENCE config_reload added_in_plist=true served_after_add=true removed_from_plist=true refused_after_remove=true code=WORKSPACE_DENIED served_after_remove=true loaded=true"
     );
 
     let report = installer

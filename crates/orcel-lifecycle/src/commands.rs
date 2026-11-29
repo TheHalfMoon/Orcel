@@ -37,9 +37,10 @@ fn refresh_service_after(layout: &Layout, saved: &str) -> Result<ServiceRefresh,
             LifecycleError::new(
                 error.kind,
                 format!(
-                    "{saved}, but the launchd agent was not rewritten, so an orceld it starts \
-                     still has the earlier configuration: {}. Rewrite it with `orcel install \
-                     --source <release-dir>` using the extracted release of the installed version",
+                    "{saved}, but rewriting the launchd agent failed: {}. The agent may now be \
+                     unloaded, or still have the earlier configuration; run `orcel install \
+                     --source <release-dir>` using the extracted release of the installed version \
+                     to write and load it again",
                     error.message
                 ),
             )
@@ -51,8 +52,9 @@ fn refresh_service_after(layout: &Layout, saved: &str) -> Result<ServiceRefresh,
 fn service_line(refresh: ServiceRefresh) -> &'static str {
     match refresh {
         ServiceRefresh::Reloaded => {
-            "The launchd agent was rewritten and loaded again: an orceld it starts from now on \
-             has this configuration.\n"
+            "The launchd agent was rewritten and restarted: an orceld it starts from now on has \
+             this configuration. Restarting it ended any connection it was serving; a client \
+             connected through it must connect again.\n"
         }
         ServiceRefresh::NoService | ServiceRefresh::NotInstalled => "",
     }
@@ -1865,6 +1867,26 @@ pub fn self_check(args: &mut Args) -> Result<Output, LifecycleError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reload of the launchd agent says it restarted the agent and ended its connections;
+    /// where there is no service (Windows) or nothing installed, nothing is added, and the JSON
+    /// gains no field without a service.
+    #[test]
+    fn a_service_reload_says_it_restarted_the_agent() {
+        let reloaded = service_line(ServiceRefresh::Reloaded);
+        assert!(reloaded.contains("restarted"), "{reloaded}");
+        assert!(reloaded.contains("ended any connection"), "{reloaded}");
+        assert_eq!(service_line(ServiceRefresh::NoService), "");
+        assert_eq!(service_line(ServiceRefresh::NotInstalled), "");
+        assert_eq!(
+            with_service(json!({"ok": true}), ServiceRefresh::NoService),
+            json!({"ok": true})
+        );
+        assert_eq!(
+            with_service(json!({"ok": true}), ServiceRefresh::Reloaded),
+            json!({"ok": true, "service": "reloaded"})
+        );
+    }
 
     /// MAC-M1-02: on Windows every STRONG prompt is the exact line the CLI
     /// printed before the per-OS wording existed.
