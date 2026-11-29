@@ -103,6 +103,14 @@ pub const EXIT_TIMEOUT_SECS: u64 = 20;
 /// `orceld` that ignores SIGTERM is killed by launchd before the wait ends.
 pub const UNLOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(EXIT_TIMEOUT_SECS + 5);
 
+/// Whether an unload is worth waiting for after `launchctl bootout` answered
+/// with `code` and `stderr`: when it succeeded, or failed only because the
+/// unload is still going on (error 36, "Operation now in progress"). Any other
+/// failure is reported at once.
+pub fn unload_may_still_finish(succeeded: bool, code: Option<i32>, stderr: &str) -> bool {
+    succeeded || code == Some(36) || stderr.contains("Operation now in progress")
+}
+
 /// What an unload that did not finish within [`UNLOAD_WAIT`] is reported as:
 /// with `launchctl bootout`'s own words when it failed, and never with an
 /// empty reason.
@@ -436,6 +444,29 @@ mod tests {
         for message in [slow, failed, silent] {
             assert!(!message.trim_end().ends_with(':'), "{message}");
         }
+    }
+
+    /// A bootout that failed outright is reported at once; one that is still
+    /// going on is waited for.
+    #[test]
+    fn only_an_unload_that_may_still_finish_is_waited_for() {
+        assert!(unload_may_still_finish(true, Some(0), ""));
+        assert!(unload_may_still_finish(
+            false,
+            Some(36),
+            "Boot-out failed: 36: Operation now in progress"
+        ));
+        assert!(unload_may_still_finish(
+            false,
+            Some(1),
+            "Boot-out failed: 36: Operation now in progress"
+        ));
+        assert!(!unload_may_still_finish(
+            false,
+            Some(5),
+            "Boot-out failed: 5: Input/output error"
+        ));
+        assert!(!unload_may_still_finish(false, None, ""));
     }
 
     #[test]

@@ -332,7 +332,7 @@ All are non-invasive to Windows: each edits only `cfg(target_os = "macos")` or `
      considered and not done: a rollback has no marker, so a stop in between would leave a verified install whose agent
      still starts the other version, and the agent of the version before is loaded anyway.
    - Reload: an agent that is already loaded is unloaded and loaded again with the real `launchctl`, idle and with a
-     connection open whose `orceld` is shown running (`pgrep`) when the reload starts, and answers afterwards
+     connection open whose `orceld` is shown running (`pgrep -f -x` on its exact path, after the start script became it) when the reload starts, and answers afterwards
      (`MAC-M1-07-EVIDENCE reload`, with counted values, required by the macOS step in CI).
    - `StandardErrorPath` instead of the shell was tried once on the hosted runner (#840, macOS 15.8.2 and 26.7.2), with no shell and the plist `Umask` 63. The socket stayed clean, the readiness line reached the file and the JSON answer came first. But the file was created 0644: `Umask` did not apply there either. There is also no point at which to bound the log when launchd starts `orceld`. The shell stays for the owner-only umask and the start-time bound. The experiment was removed after that run.
    - `MacosPlatform` writes the plist and loads it with `/bin/launchctl bootstrap gui/<uid>` whenever the active version changes. On install that is after the final verify. On update, rollback, restore and recovery it is right after the version switch, before that path's final verify, on a version folder whose payload was verified earlier on the same path. Uninstall unloads it with `bootout` and removes the plist and socket before the payload goes. The `Platform` hooks default to doing nothing, so Windows is unchanged.
@@ -344,8 +344,12 @@ All are non-invasive to Windows: each edits only `cfg(target_os = "macos")` or `
      must be root's, so `sudo orcel`, or root in a container, with a person's `HOME` leaves nothing owned by root there
      and is told to run as that user; for anyone else it must be their own, or root's and either not writable by others
      or sticky, as XP-01 accepts `/tmp` (`distribution/linux/README.md`), so `HOME=/tmp` or `XDG_STATE_HOME=/tmp/x` works.
-     A link above that leads nowhere is refused. The root is looked at again after it is made, in case another user made
-     it first. A root owned by root, left by an earlier `sudo`, is refused with a `chown` hint. A folder the user cannot
+     A link above that leads nowhere is refused. The missing folders, the root among them, are made one level at a time
+     without following a link, and each must then be a folder of this user's, whoever made it: another user who makes
+     one first (`/tmp/x`) or puts a link there gets the command refused, with nothing made below it. The lock does not
+     read macOS extended ACLs; `Layout::ensure_private_root`'s XP-01 check refuses an ACL grant on the root or an
+     ancestor before state is written. A root owned by root, left by an earlier `sudo`, is refused with a `chown` hint
+     (the path quoted for the shell, or no hint for a path with control characters). A folder the user cannot
      write (0500) with no lock file yet fails and is not repaired, also by an install. The lock is close-on-exec, and the
      kernel releases it when its holder dies. The file is never removed (checklist item 3). It is advisory: a person who
      deletes the file while a command runs lets a second one start. A wait tries at least twice before it is refused.
@@ -353,7 +357,8 @@ All are non-invasive to Windows: each edits only `cfg(target_os = "macos")` or `
      that the command waited.
    - Unload: the plist sets `ExitTimeOut` to 20 s (launchd's default, written out), so launchd sends SIGKILL 20 s after
      SIGTERM, and an update or uninstall waits 25 s for the unload. One that is still loaded then is reported as not
-     finished unloading in time, or with `launchctl bootout`'s error when that failed; never with an empty reason.
+     finished unloading in time, or with `launchctl bootout`'s error when that failed; never with an empty reason. A
+     bootout that failed outright (any error but 36, "Operation now in progress") is reported at once, without the wait.
    - A file with a second name for a moment (orceld's `write_private_new` links a temp file to its name; the approval
      ledger quarantines a file by a link) makes verify walk the tree again instead of failing an update or restore. Only
      the last of the 16 walks refuses a file that still has another hard link.

@@ -13,8 +13,18 @@
 //!   - for anyone else, it must be the user's own, or root's and not writable
 //!     by others unless it is sticky (as XP-01 accepts `/tmp`), so a first run
 //!     with `HOME=/tmp` or `XDG_STATE_HOME=/tmp/x` works. The 0700 root keeps
-//!     other users out; another user can still make the path first, which the
-//!     lock then refuses as another user's folder.
+//!     other users out.
+//! - **The folders the lock makes** below that folder, the root among them,
+//!   are made one level at a time without following a link. Each must then
+//!   be a folder of the user's own, whoever made it: another user who makes
+//!   one first (`/tmp/x`), or puts a link there, gets the lock refused, with
+//!   nothing made below it. That user can still keep Orcel from starting
+//!   there.
+//! - **Not judged here:** extended ACLs (macOS) and any folder above the
+//!   nearest existing one. Before a command writes state, XP-01's check
+//!   ([`crate::layout::Layout::ensure_private_root`] on macOS, orceld's own
+//!   on every Unix) refuses a root or an ancestor that another user can
+//!   change, an ACL grant included.
 
 use std::path::Path;
 
@@ -36,13 +46,27 @@ pub(crate) fn judge_root(root: &Path, owner: u32, uid: u32) -> Result<(), String
     Err(if uid == 0 {
         format!("{what}; run it as that user, not as root (for example without sudo)")
     } else if owner == 0 {
-        format!(
-            "{what}; an earlier run as root (for example with sudo) may have made it: while no Orcel command runs, give it back with `sudo chown -R {uid} '{}'`",
-            root.display()
-        )
+        let hint = match shell_quoted(root) {
+            Some(quoted) => format!(
+                ": while no Orcel command runs, give it back with `sudo chown -R {uid} {quoted}`"
+            ),
+            None => String::new(),
+        };
+        format!("{what}; an earlier run as root (for example with sudo) may have made it{hint}")
     } else {
         what
     })
+}
+
+/// `path` as one POSIX shell word in single quotes, each `'` written as
+/// `'\''`; `None` for a path that is not UTF-8 or holds a control character,
+/// which a hint would not show faithfully.
+fn shell_quoted(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    if text.chars().any(char::is_control) {
+        return None;
+    }
+    Some(format!("'{}'", text.replace('\'', r"'\''")))
 }
 
 /// Whether a command that runs as `uid` may create the missing state root
@@ -117,6 +141,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The chown hint is one shell word whatever the path holds, and is left
+    /// out for a path it cannot show faithfully.
+    #[test]
+    fn the_chown_hint_quotes_the_path_for_the_shell() {
+        let message = judge_root(Path::new("/home/an'a/My State"), 0, 501).unwrap_err();
+        assert!(
+            message.ends_with(r"`sudo chown -R 501 '/home/an'\''a/My State'`"),
+            "{message}"
+        );
+        assert_eq!(
+            shell_quoted(Path::new("/x/'$(id)'")).unwrap(),
+            r"'/x/'\''$(id)'\'''"
+        );
+        let message = judge_root(Path::new("/home/ana\n/state"), 0, 501).unwrap_err();
+        assert!(!message.contains("chown"), "{message}");
+        assert!(message.contains("an earlier run as root"), "{message}");
     }
 
     /// Root, also in a container: only under a folder of root's.

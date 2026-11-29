@@ -685,9 +685,20 @@ fn an_agent_that_is_already_loaded_is_loaded_again() {
     let installer = Installer::new(Layout::new(&root), &platform);
     let source = release("reload");
     let program = root.join("versions").join(VERSION).join("orceld");
+    // The whole command line is exactly the program: orceld after the start
+    // script's `exec "$0"`, never the shell that names it as an argument.
+    let exact: String = program
+        .to_str()
+        .unwrap()
+        .chars()
+        .flat_map(|character| {
+            let special = r".[]()*+?{}|^$\".contains(character);
+            special.then_some('\\').into_iter().chain([character])
+        })
+        .collect();
     let orceld_running = || {
         std::process::Command::new("/usr/bin/pgrep")
-            .args(["-f", program.to_str().unwrap()])
+            .args(["-f", "-x", &exact])
             .output()
             .unwrap()
             .status

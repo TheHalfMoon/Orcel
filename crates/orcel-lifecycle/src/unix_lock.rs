@@ -26,8 +26,9 @@
 //!   root there; for anyone else it must be their own, or root's and not
 //!   writable by others unless sticky, so `HOME=/tmp` or
 //!   `XDG_STATE_HOME=/tmp/x` works as XP-01 allows it. A link above that leads
-//!   nowhere is refused. After the root is made it is looked at again, since
-//!   another user may have made it first. The rest of the root's permissions
+//!   nowhere is refused. The missing folders are made one level at a time
+//!   without following a link, and each, whoever made it, must be a folder
+//!   of this user's. The rest of the root's permissions
 //!   are the commands' own checks, because an install repairs a root that is
 //!   too open.
 //!   A root this user cannot write (0500) and that has no lock file yet is not
@@ -65,6 +66,8 @@ const MIN_TRIES: u32 = 2;
 /// Where a try is; tests change the files there.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
+    /// The folder above a missing root was judged; nothing is made yet.
+    BeforeCreate,
     /// The root is there, the file is not opened yet.
     BeforeOpen,
     /// The file is locked, its name is not looked up again yet.
@@ -156,7 +159,7 @@ fn try_acquire(
     uid: u32,
     between: &mut dyn FnMut(Step),
 ) -> Result<Try, LifecycleError> {
-    ensure_root(root, uid)?;
+    ensure_root(root, uid, between)?;
     between(Step::BeforeOpen);
     let opened = OpenOptions::new()
         .read(true)
@@ -207,28 +210,90 @@ fn try_acquire(
 
 /// The state root, made owner-only when it is missing. A link is not followed,
 /// and nothing is created where [`crate::unix_lock_rules`] says no.
-fn ensure_root(root: &Path, uid: u32) -> Result<(), LifecycleError> {
+fn ensure_root(root: &Path, uid: u32, between: &mut dyn FnMut(Step)) -> Result<(), LifecycleError> {
     match fs::symlink_metadata(root) {
         Ok(metadata) => check_root(root, &metadata, uid),
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            check_above(root, uid)?;
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(root)
-                .map_err(|error| LifecycleError::io(format!("create {}", root.display()), error))?;
-            // Another program may have made it in between, which the create
-            // accepts as it is.
-            let made = fs::symlink_metadata(root).map_err(|error| {
-                LifecycleError::io(format!("inspect {}", root.display()), error)
-            })?;
-            check_root(root, &made, uid)
+            let judged = check_above(root, uid)?;
+            between(Step::BeforeCreate);
+            create_below(root, &judged, uid)
         }
         Err(error) => Err(LifecycleError::io(
             format!("inspect {}", root.display()),
             error,
         )),
     }
+}
+
+/// The nearest existing folder above a missing root, as it was judged.
+struct Judged {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+/// Makes the missing folders from below `judged` down to `root`, one level at
+/// a time and 0700. Each one, made now or found made by another program in
+/// between, must be a folder of this user's and not a link (`mkdir` never
+/// follows a link in the last place, and every place above was checked), and
+/// the judged folder must still be the same folder and still pass. Another
+/// user's folder or a link there is refused, and nothing is made below it.
+fn create_below(root: &Path, judged: &Judged, uid: u32) -> Result<(), LifecycleError> {
+    let missing: Vec<&Path> = root
+        .ancestors()
+        .take_while(|ancestor| *ancestor != judged.path.as_path())
+        .collect();
+    for folder in missing.into_iter().rev() {
+        match fs::DirBuilder::new().mode(0o700).create(folder) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(LifecycleError::io(
+                    format!("create {}", folder.display()),
+                    error,
+                ))
+            }
+        }
+        let made = fs::symlink_metadata(folder)
+            .map_err(|error| LifecycleError::io(format!("inspect {}", folder.display()), error))?;
+        if folder == root {
+            check_root(root, &made, uid)?;
+        } else if !made.is_dir() {
+            return Err(refused_below(
+                root,
+                folder,
+                "is a link or not a folder".into(),
+            ));
+        } else if made.uid() != uid {
+            return Err(refused_below(
+                root,
+                folder,
+                format!(
+                    "belongs to another user (uid {}, and this command runs as uid {uid})",
+                    made.uid()
+                ),
+            ));
+        }
+    }
+    let now = fs::metadata(&judged.path)
+        .map_err(|error| LifecycleError::io(format!("inspect {}", judged.path.display()), error))?;
+    if now.dev() != judged.dev || now.ino() != judged.ino {
+        return Err(refused_below(
+            root,
+            &judged.path,
+            "was replaced while the folders below it were made".into(),
+        ));
+    }
+    crate::unix_lock_rules::judge_above(root, &judged.path, now.uid(), now.mode() & 0o7777, uid)
+        .map_err(LifecycleError::state)
+}
+
+fn refused_below(root: &Path, folder: &Path, why: String) -> LifecycleError {
+    LifecycleError::state(format!(
+        "the Orcel state folder {} was not made: {} above it {why}, so nothing more was created",
+        root.display(),
+        folder.display()
+    ))
 }
 
 /// An existing state root must be a folder of this user's, not a link.
@@ -245,7 +310,7 @@ fn check_root(root: &Path, metadata: &Metadata, uid: u32) -> Result<(), Lifecycl
 /// The nearest folder above a missing root that is there must allow the root
 /// to be made in it ([`crate::unix_lock_rules::judge_above`]). A link there is
 /// followed, as creating the root would; one that leads nowhere is refused.
-fn check_above(root: &Path, uid: u32) -> Result<(), LifecycleError> {
+fn check_above(root: &Path, uid: u32) -> Result<Judged, LifecycleError> {
     let refused = |ancestor: &Path, why: &str| {
         LifecycleError::state(format!(
             "the Orcel state folder {} is missing and {} above it {why}, so nothing was created",
@@ -256,14 +321,19 @@ fn check_above(root: &Path, uid: u32) -> Result<(), LifecycleError> {
     for ancestor in root.ancestors().skip(1) {
         match fs::metadata(ancestor) {
             Ok(metadata) if metadata.is_dir() => {
-                return crate::unix_lock_rules::judge_above(
+                crate::unix_lock_rules::judge_above(
                     root,
                     ancestor,
                     metadata.uid(),
                     metadata.mode() & 0o7777,
                     uid,
                 )
-                .map_err(LifecycleError::state)
+                .map_err(LifecycleError::state)?;
+                return Ok(Judged {
+                    path: ancestor.to_path_buf(),
+                    dev: metadata.dev(),
+                    ino: metadata.ino(),
+                });
             }
             Ok(_) => return Err(refused(ancestor, "is not a folder")),
             Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -660,29 +730,48 @@ mod tests {
         );
     }
 
+    /// `/tmp` when it is root's and sticky and this test runs as a person;
+    /// `None` otherwise. On CI (`CI` set) a missing precondition fails the
+    /// test instead of letting it pass without running.
+    fn sticky_tmp(test: &str) -> Option<&'static Path> {
+        let tmp = Path::new("/tmp");
+        let ready = fs::metadata(tmp).is_ok_and(|metadata| {
+            metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o1000 != 0
+        }) && uid() != 0;
+        assert!(
+            ready || std::env::var_os("CI").is_none(),
+            "{test}: on CI this needs a non-root user and a root-owned sticky /tmp"
+        );
+        if ready {
+            eprintln!(
+                "{test}: ran under a root-owned sticky /tmp as uid {}",
+                uid()
+            );
+            Some(tmp)
+        } else {
+            eprintln!("{test}: skipped, needs a non-root user and a root-owned sticky /tmp");
+            None
+        }
+    }
+
     /// `HOME=/tmp` or `XDG_STATE_HOME=/tmp/x` for a person: `/tmp` is root's
     /// and sticky, as XP-01 accepts it.
     #[test]
     fn a_person_may_make_the_root_under_a_sticky_folder_of_roots() {
-        let tmp = Path::new("/tmp");
-        let Ok(metadata) = fs::metadata(tmp) else {
+        let Some(tmp) = sticky_tmp("sticky-root") else {
             return;
         };
-        if uid() == 0 || metadata.uid() != 0 || metadata.mode() & 0o1000 == 0 {
-            eprintln!("skipped: needs a person and a root-owned sticky /tmp");
-            return;
-        }
         let top = tmp.join(format!("orcel-lock-sticky-{}", crate::nonce()));
         let layout = Layout::new(top.join("x").join("orcel"));
         let result = LifecycleLock::acquire(&layout, SHORT).map(|_| ());
-        let modes = [&top, &layout.root].map(|path| {
+        let modes = [&top, &top.join("x"), &layout.root].map(|path| {
             fs::symlink_metadata(path)
                 .map(|made| made.mode() & 0o777)
                 .ok()
         });
         let _ = fs::remove_dir_all(&top);
         result.unwrap();
-        assert_eq!(modes, [Some(0o700), Some(0o700)]);
+        assert_eq!(modes, [Some(0o700), Some(0o700), Some(0o700)]);
     }
 
     /// The sticky exception is root's folder only: another user's sticky
@@ -704,25 +793,27 @@ mod tests {
         assert_eq!(fs::read_dir(&shared).unwrap().count(), 0);
     }
 
-    /// A root made by another user between the look above it and the create:
-    /// as if this command ran as another user, under a root-owned sticky
-    /// `/tmp` that lets it in, while this test's user makes the folders.
+    /// The root itself made by another user meanwhile: as if this command ran
+    /// as another user, under a root-owned sticky `/tmp` that lets it in,
+    /// while this test's user makes the folder.
     #[test]
     fn a_root_that_another_user_made_meanwhile_is_refused() {
-        let tmp = Path::new("/tmp");
-        let Ok(metadata) = fs::metadata(tmp) else {
+        let Some(tmp) = sticky_tmp("root-made-meanwhile") else {
             return;
         };
-        if uid() == 0 || metadata.uid() != 0 || metadata.mode() & 0o1000 == 0 {
-            eprintln!("skipped: needs a person and a root-owned sticky /tmp");
-            return;
-        }
-        let top = tmp.join(format!("orcel-lock-race-{}", crate::nonce()));
-        let layout = Layout::new(top.join("orcel"));
-        let result = LifecycleLock::acquire_as(&layout, SHORT, uid() + 1, &mut |_| {});
+        let root = tmp.join(format!("orcel-lock-race-{}", crate::nonce()));
+        let layout = Layout::new(&root);
+        let mut made = false;
+        let result = LifecycleLock::acquire_as(&layout, SHORT, uid() + 1, &mut |step| {
+            if step == Step::BeforeCreate && !made {
+                made = true;
+                fs::create_dir(&root).unwrap();
+            }
+        });
         let lock_made = layout.lifecycle_lock().exists();
-        let _ = fs::remove_dir_all(&top);
+        let _ = fs::remove_dir_all(&root);
         let error = result.err().unwrap();
+        assert!(made);
         assert_eq!(error.kind, Kind::State, "{}", error.message);
         assert!(
             error.message.contains("state folder") && error.message.contains("another user"),
@@ -730,6 +821,67 @@ mod tests {
             error.message
         );
         assert!(!lock_made, "no lock file in a folder of another user");
+    }
+
+    /// `XDG_STATE_HOME=/tmp/x` while another user makes `/tmp/x` between the
+    /// look above it and the create: refused, and nothing is made in it.
+    #[test]
+    fn a_folder_on_the_way_that_another_user_made_meanwhile_is_refused() {
+        let Some(tmp) = sticky_tmp("folder-made-meanwhile") else {
+            return;
+        };
+        let top = tmp.join(format!("orcel-lock-between-{}", crate::nonce()));
+        let layout = Layout::new(top.join("x").join("orcel"));
+        let mut made = false;
+        let result = LifecycleLock::acquire_as(&layout, SHORT, uid() + 1, &mut |step| {
+            if step == Step::BeforeCreate && !made {
+                made = true;
+                fs::create_dir(&top).unwrap();
+                fs::set_permissions(&top, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        });
+        let inside = fs::read_dir(&top).map(|entries| entries.count()).ok();
+        let _ = fs::remove_dir_all(&top);
+        let error = result.err().unwrap();
+        assert!(made);
+        assert_eq!(error.kind, Kind::State, "{}", error.message);
+        assert!(error.message.contains("another user"), "{}", error.message);
+        assert!(
+            error.message.contains("nothing more was created"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            inside,
+            Some(0),
+            "nothing was made in the other user's folder"
+        );
+    }
+
+    /// A link put on the way between the look above it and the create is
+    /// never followed: nothing is made where it leads.
+    #[test]
+    fn a_link_put_on_the_way_meanwhile_is_refused_and_never_followed() {
+        let base = layout("lock-link-between")
+            .root
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let outside = base.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let layout = Layout::new(base.join("x").join("orcel"));
+        let mut linked = false;
+        let result = LifecycleLock::acquire_as(&layout, SHORT, uid(), &mut |step| {
+            if step == Step::BeforeCreate && !linked {
+                linked = true;
+                symlink(&outside, base.join("x")).unwrap();
+            }
+        });
+        let error = result.err().unwrap();
+        assert!(linked);
+        assert_eq!(error.kind, Kind::State, "{}", error.message);
+        assert!(error.message.contains("is a link"), "{}", error.message);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0, "not followed");
     }
 
     /// The mode is fixed before the lock is tried: a try that finds the lock

@@ -485,15 +485,25 @@ mod macos {
             return Ok(());
         }
         let output = launchctl(&["bootout", &format!("{}/{label}", domain()?)])?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let failure = || {
+            LifecycleError::platform(launchd::unload_failure(
+                label,
+                output.status.success(),
+                &stderr,
+                &output.status.to_string(),
+            ))
+        };
+        // A bootout that failed outright is not waited for.
+        let wait = launchd::unload_may_still_finish(
+            output.status.success(),
+            output.status.code(),
+            &stderr,
+        );
         let deadline = std::time::Instant::now() + launchd::UNLOAD_WAIT;
         while loaded(label)? {
-            if std::time::Instant::now() > deadline {
-                return Err(LifecycleError::platform(launchd::unload_failure(
-                    label,
-                    output.status.success(),
-                    &String::from_utf8_lossy(&output.stderr),
-                    &output.status.to_string(),
-                )));
+            if !wait || std::time::Instant::now() > deadline {
+                return Err(failure());
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
