@@ -44,7 +44,7 @@ out=$(cd "$out" && pwd)
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 
-node "$repo/scripts/package-release-macos.mjs" --out "$stage/release" \
+node "$repo/scripts/package-release-macos.mjs" --out "$stage/release" --arch "$tar_arch" \
   --target-dir "$target" --contain-target-dir "$contain"
 version=$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version)' \
   "$stage/release/manifest.json")

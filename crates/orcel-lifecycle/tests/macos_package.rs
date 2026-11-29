@@ -479,8 +479,10 @@ fn the_dev_tarball_installs_serves_mcp_and_uninstalls() {
     );
 
     // An update to a second build. Its last step runs the new version's
-    // `orcel self-check`, which refuses before activation, so the update
-    // fails closed and the first version is restored.
+    // `orcel self-check` (the same binary as the installed one, which refused
+    // above as not activated); the update discards the child's output, so
+    // this shows the self-check failed, and that the update failed closed and
+    // restored the first version.
     let next = next_patch(&version);
     let second = second_build(&release, &next);
     manifest::verify_release(&second).expect("the second build is a release");
@@ -514,7 +516,7 @@ fn the_dev_tarball_installs_serves_mcp_and_uninstalls() {
         "{text}"
     );
     println!(
-        "MAC-PKG-EVIDENCE update to={next} outcome=failed_closed reason=self_check_not_activated restored={version} marker=failed staged_left=false"
+        "MAC-PKG-EVIDENCE update to={next} outcome=failed_closed reason=self_check_failed restored={version} marker=failed staged_left=false"
     );
 
     // With no update done, there is nothing to roll back to.
@@ -535,11 +537,16 @@ fn the_dev_tarball_installs_serves_mcp_and_uninstalls() {
     for gone in ["versions", "bin", "current.json", "install.json"] {
         assert!(!root.join(gone).exists(), "{gone} remains after uninstall");
     }
+    // Uninstall reports the top-level stores it keeps (the configuration is
+    // in `state`), not each file.
     let config_file = layout.config_file();
     assert!(config_file.exists(), "the configuration is kept");
     assert!(
-        report.retained.contains(&config_file),
-        "{:?}",
+        report
+            .retained
+            .iter()
+            .any(|kept| config_file.starts_with(kept)),
+        "{config_file:?} in {:?}",
         report.retained
     );
     assert_eq!(
@@ -556,15 +563,40 @@ fn the_dev_tarball_installs_serves_mcp_and_uninstalls() {
     let report = installer
         .uninstall(&UninstallOptions { purge_data: true })
         .expect("uninstall with purge");
+    assert!(report.residual.is_empty(), "{:?}", report.residual);
+    assert!(
+        report
+            .purged
+            .iter()
+            .any(|purged| config_file.starts_with(purged)),
+        "{config_file:?} in {:?}",
+        report.purged
+    );
+    assert!(!config_file.exists(), "the configuration is gone");
+    // Nothing is left under the root. The lifecycle lock is the one file a
+    // purge keeps, and only when it exists (the `orcel` command holds it;
+    // this test calls the installer directly and takes no lock).
+    let lock = layout.lifecycle_lock();
     let left: Vec<PathBuf> = fs::read_dir(&root)
         .map(|entries| entries.map(|entry| entry.unwrap().path()).collect())
         .unwrap_or_default();
-    assert!(report.residual.is_empty(), "{:?}", report.residual);
-    assert!(!root.exists(), "the Orcel folder remains: {left:?}");
-    assert!(report.purged.contains(&config_file), "{:?}", report.purged);
+    let unexpected: Vec<&PathBuf> = left.iter().filter(|path| **path != lock).collect();
+    assert!(unexpected.is_empty(), "left under the root: {left:?}");
+    let lock_kept = left.contains(&lock);
+    assert!(
+        !lock_kept || report.retained.contains(&lock),
+        "a kept lock is reported: {:?}",
+        report.retained
+    );
+    assert_eq!(
+        root.exists(),
+        lock_kept,
+        "the root goes with everything in it"
+    );
     println!(
-        "MAC-PKG-EVIDENCE purge purged={} residual=0 root_left=false",
-        report.purged.len()
+        "MAC-PKG-EVIDENCE purge purged={} residual=0 left_under_root=0 lock_kept={lock_kept} root_left={}",
+        report.purged.len(),
+        root.exists()
     );
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(release.parent().unwrap());

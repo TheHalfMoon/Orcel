@@ -2284,12 +2284,12 @@ jobs:
             "MAC-PKG-EVIDENCE mcp_stdio launch=resolved initialize=ok tools=" \
             "system_status_os=macos exit=0" \
             "MAC-PKG-EVIDENCE doctor platform=pass elevation=pass install_integrity=pass version_consistency=pass node_runtime=pass workspaces=pass ipc=pass mcp_stdio_entrypoint=pass update_state=pass" \
-            "outcome=failed_closed reason=self_check_not_activated" \
+            "outcome=failed_closed reason=self_check_failed" \
             "marker=failed staged_left=false" \
             "MAC-PKG-EVIDENCE rollback outcome=refused reason=no_previous" \
             "residual=0 payload_left=false config_kept=true" \
             "MAC-PKG-EVIDENCE purge purged=" \
-            "residual=0 root_left=false"; do
+            "residual=0 left_under_root=0"; do
             grep -qF "$line" "$log" || { echo "::error::missing $line" >&2; exit 1; }
           done
       - name: A tampered download fails its checksum
@@ -2423,6 +2423,9 @@ jobs:
           node scripts/check-lopdf-advisories.mjs
       - name: Provenance requires the .NET SDK version
         run: node --test scripts/provenance.test.mjs
+      # The manifest code the Windows and macOS release scripts share.
+      - name: The release manifest both release scripts write
+        run: node --test scripts/release-manifest.test.mjs
       # Text and logic only: the linux-packages job runs the real programs.
       - name: The Linux package builds keep their runner and their glibc floor check
         run: node --test scripts/check-linux-glibc-floor.test.mjs

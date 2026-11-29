@@ -11,8 +11,11 @@
 // (`host_platform()`); see distribution/macos/README.md.
 //
 // Usage (on macOS):
-//   node scripts/package-release-macos.mjs --out <empty-or-new-dir> [--target-dir target/release]
-//     [--contain-target-dir apps/orcel-contain/target/release]
+//   node scripts/package-release-macos.mjs --out <empty-or-new-dir> --arch <aarch64|x86_64>
+//     [--target-dir target/release] [--contain-target-dir apps/orcel-contain/target/release]
+//
+// --arch is the architecture the binaries were built for; package-dev.sh
+// passes the one it names the tarball by (uname -m), so both agree.
 //
 // Prerequisites: `cargo build --release --locked -p orceld -p orcel-lifecycle`,
 // `cargo build --release --locked --bin orcel-contain` in apps/orcel-contain
@@ -37,7 +40,7 @@ import { fileURLToPath } from "node:url";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const BINARIES = ["orcel", "orcel-mcp-host", "orceld"];
-const ARCHES = { arm64: "aarch64", x64: "x86_64" };
+const ARCHES = ["aarch64", "x86_64"];
 
 function fail(message) {
   console.error(`package-release-macos: ${message}`);
@@ -59,8 +62,9 @@ function copy(from, to, mode) {
 }
 
 if (process.platform !== "darwin") fail("this packages the macOS release and runs on macOS");
-const arch = ARCHES[process.arch];
-if (!arch) fail(`unsupported architecture ${process.arch}`);
+if (!process.argv.includes("--arch")) fail("--arch <aarch64|x86_64> is required");
+const arch = arg("--arch", "");
+if (!ARCHES.includes(arch)) fail(`unsupported architecture ${arch}`);
 if (!process.argv.includes("--out")) fail("--out <dir> is required");
 const out = resolve(arg("--out", ""));
 const targetDir = resolve(repo, arg("--target-dir", "target/release"));
