@@ -13,13 +13,23 @@
 //!   - for anyone else, it must be the user's own, or root's and not writable
 //!     by others unless it is sticky (as XP-01 accepts `/tmp`), so a first run
 //!     with `HOME=/tmp` or `XDG_STATE_HOME=/tmp/x` works. The 0700 root keeps
-//!     other users out.
+//!     other users out;
+//!   - for the owner's own folder (root's own, for root), one that others
+//!     (o+w) can write must be sticky: a person's own 0777 folder, or for
+//!     root a root-owned 0777 one, is refused, because there any user could
+//!     remove a folder the lock just made and put a link in its place. A
+//!     folder only its group can also write (0775, as Fedora's umask 002
+//!     makes `~/.local/state`) is accepted: a member of that group can then
+//!     interfere there, as with any group-writable home folder.
 //! - **The folders the lock makes** below that folder, the root among them,
-//!   are made one level at a time without following a link. Each must then
-//!   be a folder of the user's own, whoever made it: another user who makes
-//!   one first (`/tmp/x`), or puts a link there, gets the lock refused, with
-//!   nothing made below it. That user can still keep Orcel from starting
-//!   there.
+//!   are made one level at a time, each by its name in the folder opened
+//!   before it (`mkdirat`, then `openat` without following a link), starting
+//!   from the judged folder, opened once and checked to be the one judged.
+//!   Each must then be a folder of the user's own, whoever made it: another
+//!   user who makes one first (`/tmp/x`), or puts a link there, gets the lock
+//!   refused, with nothing made below it. That user can still keep Orcel
+//!   from starting there. Links on the way to the judged folder are followed,
+//!   as for any path; nothing below it is.
 //! - **Not judged here:** extended ACLs (macOS) and any folder above the
 //!   nearest existing one. Before a command writes state, XP-01's check
 //!   ([`crate::layout::Layout::ensure_private_root`] on macOS, orceld's own
@@ -32,6 +42,8 @@ use std::path::Path;
 const STICKY: u32 = 0o1000;
 /// Writable by the group or by others.
 const GROUP_OR_OTHER_WRITE: u32 = 0o022;
+/// Writable by others (anyone who is neither the owner nor in the group).
+const OTHER_WRITE: u32 = 0o002;
 
 /// Whether a command that runs as `uid` may use the existing state root
 /// `root` of `owner`; the reason, ending in what to do, when it may not.
@@ -79,10 +91,16 @@ pub(crate) fn judge_above(
     mode: u32,
     uid: u32,
 ) -> Result<(), String> {
-    let allowed = if uid == 0 {
-        owner == 0
+    // Whoever can write a folder that is not sticky can swap what is made in
+    // it for a link, or for a folder of theirs.
+    let not_sticky = mode & STICKY == 0;
+    let ours = owner == uid;
+    let allowed = if ours {
+        // The group is the owner's choice (umask 002); others are anyone.
+        !(not_sticky && mode & OTHER_WRITE != 0)
     } else {
-        owner == uid || (owner == 0 && (mode & GROUP_OR_OTHER_WRITE == 0 || mode & STICKY != 0))
+        // A person under a folder of root's: the group counts too.
+        uid != 0 && owner == 0 && !(not_sticky && mode & GROUP_OR_OTHER_WRITE != 0)
     };
     if allowed {
         return Ok(());
@@ -92,7 +110,15 @@ pub(crate) fn judge_above(
         root.display(),
         folder.display()
     );
-    Err(if uid == 0 {
+    Err(if ours {
+        let hint = match shell_quoted(folder) {
+            Some(quoted) => format!("remove that access with `chmod o-w {quoted}`, or "),
+            None => String::new(),
+        };
+        format!(
+            "{what}, which others can write and which is not sticky, where another user could put a link in place of a folder made there, so nothing was created; {hint}set XDG_STATE_HOME or HOME to a folder that others cannot write"
+        )
+    } else if uid == 0 {
         format!(
             "{what}, which belongs to another user (uid {owner}), so nothing was created; run it as that user, not as root (for example without sudo)"
         )
@@ -167,6 +193,15 @@ mod tests {
         let (root, folder) = (Path::new(ROOT), Path::new("/home/ana"));
         assert!(judge_above(root, folder, 0, 0o755, 0).is_ok());
         assert!(judge_above(root, folder, 0, 0o1777, 0).is_ok());
+        // Root's own folder that only its group can also write.
+        assert!(judge_above(root, folder, 0, 0o775, 0).is_ok());
+        // Root's own folder that others can write without the sticky bit.
+        for mode in [0o777, 0o757, 0o703] {
+            let message = judge_above(root, folder, 0, mode, 0).unwrap_err();
+            assert!(message.contains("is not sticky"), "{message}");
+            assert!(message.contains("nothing was created"), "{message}");
+            assert!(!message.contains("another user ("), "{message}");
+        }
         for mode in [0o700, 0o755, 0o1777] {
             let message = judge_above(root, folder, 1000, mode, 0).unwrap_err();
             assert!(message.contains("run it as that user"), "{message}");
@@ -183,13 +218,22 @@ mod tests {
         let tmp = Path::new("/tmp");
         for (owner, mode, allowed) in [
             (1000, 0o700, true),
+            (1000, 0o755, true),
+            (1000, 0o1777, true),
+            // Their own and group-writable (Fedora's umask 002).
             (1000, 0o775, true),
+            (1000, 0o770, true),
+            // Their own, but others can write it and it is not sticky.
+            (1000, 0o777, false),
+            (1000, 0o757, false),
+            (1000, 0o703, false),
             // /tmp, and a root-owned folder nobody else can write.
             (0, 0o1777, true),
             (0, 0o755, true),
-            // Root's and writable by others without the sticky bit.
+            // Root's and writable by its group or others without the sticky bit.
             (0, 0o777, false),
             (0, 0o775, false),
+            (0, 0o757, false),
             // Another person's, sticky or not.
             (1001, 0o1777, false),
             (1001, 0o755, false),
@@ -199,8 +243,14 @@ mod tests {
             if let Err(message) = result {
                 assert!(message.contains("nothing was created"), "{message}");
                 assert!(!message.contains("run it as that user"), "{message}");
-                let foreign = message.contains("another user");
-                assert_eq!(foreign, owner != 0, "{message}");
+                let foreign = message.contains("belongs to another user");
+                assert_eq!(foreign, owner != 0 && owner != 1000, "{message}");
+                assert_eq!(
+                    message.contains("`chmod o-w '/tmp'`"),
+                    owner == 1000,
+                    "{message}"
+                );
+                assert!(message.contains("not sticky") || foreign, "{message}");
             }
         }
     }
