@@ -55,6 +55,11 @@
 //! standard error goes to `/dev/null` first, so nothing it might print
 //! reaches the socket.
 //!
+//! An unload (`launchctl bootout`) sends each running `orceld` SIGTERM and,
+//! after the plist's `ExitTimeOut` of [`EXIT_TIMEOUT_SECS`], SIGKILL; the
+//! install waits [`UNLOAD_WAIT`] for it, longer than that, before it reports
+//! an agent that did not finish unloading in time.
+//!
 //! The plist is generated here, from pure inputs, so its content is tested on
 //! every OS. Writing, loading and unloading it is macOS only
 //! ([`crate::unix_install`]), and nothing calls that on a person's Mac until
@@ -90,6 +95,30 @@ const SHELL_SCRIPT: &str = r#"umask 077; exec 2>/dev/null; plain() { [ ! -L "$1"
 pub const STDERR_LOG: &str = "orceld-agent.log";
 /// The size over which the log is moved aside (the shell script's 1048576).
 pub const MAX_STDERR_LOG: u64 = 1024 * 1024;
+/// The plist's `ExitTimeOut`: how long launchd waits after SIGTERM before it
+/// sends an `orceld` SIGKILL when the agent is unloaded (launchd's own
+/// default, written out so the wait below is known to be longer).
+pub const EXIT_TIMEOUT_SECS: u64 = 20;
+/// How long an unload is waited for: longer than [`EXIT_TIMEOUT_SECS`], so an
+/// `orceld` that ignores SIGTERM is killed by launchd before the wait ends.
+pub const UNLOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(EXIT_TIMEOUT_SECS + 5);
+
+/// What an unload that did not finish within [`UNLOAD_WAIT`] is reported as:
+/// with `launchctl bootout`'s own words when it failed, and never with an
+/// empty reason.
+pub fn unload_failure(label: &str, bootout_succeeded: bool, stderr: &str, status: &str) -> String {
+    let stderr = stderr.trim();
+    if bootout_succeeded {
+        format!(
+            "launchctl accepted the unload of {label}, but it did not finish unloading in time ({} s)",
+            UNLOAD_WAIT.as_secs()
+        )
+    } else if stderr.is_empty() {
+        format!("launchctl could not unload {label} ({status})")
+    } else {
+        format!("launchctl could not unload {label}: {stderr}")
+    }
+}
 
 /// Whether `result` did its work: `false` when the file was gone, because an
 /// agent that is starting moved the same log aside first.
@@ -318,9 +347,12 @@ pub fn plist(spec: &AgentSpec) -> Result<String, LifecycleError> {
   <integer>63</integer>
   <key>ProcessType</key>
   <string>Background</string>
+  <key>ExitTimeOut</key>
+  <integer>{exit_timeout}</integer>
 </dict>
 </plist>
 "#,
+        exit_timeout = EXIT_TIMEOUT_SECS,
         label = escape(&spec.label),
         shell = SHELL,
         script = escape(SHELL_SCRIPT),
@@ -365,6 +397,8 @@ mod tests {
             "<key>SockPathMode</key>\n      <integer>384</integer>",
             // 0077: what orceld creates is owner-only, as UMask=0077 on Linux.
             "<key>Umask</key>\n  <integer>63</integer>",
+            // SIGKILL 20 s after SIGTERM, inside the unload wait.
+            "<key>ExitTimeOut</key>\n  <integer>20</integer>",
         ] {
             assert!(text.contains(needle), "missing {needle:?} in\n{text}");
         }
@@ -377,6 +411,30 @@ mod tests {
             "UserName",
         ] {
             assert!(!text.contains(absent), "{absent} in\n{text}");
+        }
+    }
+
+    /// An unload is waited for longer than launchd takes to kill an `orceld`
+    /// that ignores SIGTERM, and a slow one is never reported without a
+    /// reason.
+    #[test]
+    fn an_unload_is_waited_for_past_launchds_kill_and_named_when_slow() {
+        assert!(UNLOAD_WAIT > std::time::Duration::from_secs(EXIT_TIMEOUT_SECS));
+        let slow = unload_failure(LABEL, true, "", "exit status: 0");
+        assert!(slow.contains("did not finish unloading in time"), "{slow}");
+        assert!(slow.contains("25 s"), "{slow}");
+        let failed = unload_failure(LABEL, false, "Boot-out failed: 5\n", "exit status: 5");
+        assert_eq!(
+            failed,
+            "launchctl could not unload ai.orcel.orceld: Boot-out failed: 5"
+        );
+        let silent = unload_failure(LABEL, false, " \n", "exit status: 5");
+        assert_eq!(
+            silent,
+            "launchctl could not unload ai.orcel.orceld (exit status: 5)"
+        );
+        for message in [slow, failed, silent] {
+            assert!(!message.trim_end().ends_with(':'), "{message}");
         }
     }
 

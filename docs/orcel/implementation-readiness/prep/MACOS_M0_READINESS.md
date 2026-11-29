@@ -332,23 +332,40 @@ All are non-invasive to Windows: each edits only `cfg(target_os = "macos")` or `
      considered and not done: a rollback has no marker, so a stop in between would leave a verified install whose agent
      still starts the other version, and the agent of the version before is loaded anyway.
    - Reload: an agent that is already loaded is unloaded and loaded again with the real `launchctl`, idle and with a
-     connection open, and answers afterwards (`MAC-M1-07-EVIDENCE reload`, required by the macOS step in CI).
+     connection open whose `orceld` is shown running (`pgrep`) when the reload starts, and answers afterwards
+     (`MAC-M1-07-EVIDENCE reload`, with counted values, required by the macOS step in CI).
    - `StandardErrorPath` instead of the shell was tried once on the hosted runner (#840, macOS 15.8.2 and 26.7.2), with no shell and the plist `Umask` 63. The socket stayed clean, the readiness line reached the file and the JSON answer came first. But the file was created 0644: `Umask` did not apply there either. There is also no point at which to bound the log when launchd starts `orceld`. The shell stays for the owner-only umask and the start-time bound. The experiment was removed after that run.
    - `MacosPlatform` writes the plist and loads it with `/bin/launchctl bootstrap gui/<uid>` whenever the active version changes. On install that is after the final verify. On update, rollback, restore and recovery it is right after the version switch, before that path's final verify, on a version folder whose payload was verified earlier on the same path. Uninstall unloads it with `bootout` and removes the plist and socket before the payload goes. The `Platform` hooks default to doing nothing, so Windows is unchanged.
    - Lifecycle lock (Linux and macOS, `unix_lock.rs`): the commands that hold the named mutex on Windows hold an exclusive
      `flock` on `lifecycle.lock` in the state root, with the same 60 s wait and the same refusal. The file must be this
-     user's plain file with no other hard link, or the command is refused; one that others can open is made 0600. A state
-     folder of another user (for a missing one, the nearest folder above it) is refused before anything is created, so
-     `sudo orcel` with the person's `HOME` leaves nothing owned by root there. A folder the user cannot write (0500) with
-     no lock file yet fails and is not repaired, also by an install. The lock is close-on-exec, and the kernel releases it
-     when its holder dies. The file is never removed (checklist item 3). It is advisory: a person who deletes the file
-     while a command runs lets a second one start.
+     user's plain file with no other hard link, or the command is refused (a folder there gets the same message); one
+     that others can open is made 0600, before the lock is tried. A state folder of another user is refused before
+     anything is created. For a missing one, the nearest folder above it decides (`unix_lock_rules.rs`): run as root it
+     must be root's, so `sudo orcel`, or root in a container, with a person's `HOME` leaves nothing owned by root there
+     and is told to run as that user; for anyone else it must be their own, or root's and either not writable by others
+     or sticky, as XP-01 accepts `/tmp` (`distribution/linux/README.md`), so `HOME=/tmp` or `XDG_STATE_HOME=/tmp/x` works.
+     A link above that leads nowhere is refused. The root is looked at again after it is made, in case another user made
+     it first. A root owned by root, left by an earlier `sudo`, is refused with a `chown` hint. A folder the user cannot
+     write (0500) with no lock file yet fails and is not repaired, also by an install. The lock is close-on-exec, and the
+     kernel releases it when its holder dies. The file is never removed (checklist item 3). It is advisory: a person who
+     deletes the file while a command runs lets a second one start. A wait tries at least twice before it is refused.
+     The real `orcel` test proves the waiting command reached the lock (it made a wide lock file 0600) before it checks
+     that the command waited.
+   - Unload: the plist sets `ExitTimeOut` to 20 s (launchd's default, written out), so launchd sends SIGKILL 20 s after
+     SIGTERM, and an update or uninstall waits 25 s for the unload. One that is still loaded then is reported as not
+     finished unloading in time, or with `launchctl bootout`'s error when that failed; never with an empty reason.
+   - A file with a second name for a moment (orceld's `write_private_new` links a temp file to its name; the approval
+     ledger quarantines a file by a link) makes verify walk the tree again instead of failing an update or restore. Only
+     the last of the 16 walks refuses a file that still has another hard link.
+   - Logs and records: a log is opened with `O_NONBLOCK`, so a FIFO under its name fails at once instead of holding the
+     command (the flag is taken off once the file is known to be a regular file). The temp file of an atomic record
+     write is created new (`O_EXCL`), so nothing already under its name is written through or removed.
    - Nothing loads it on a person's Mac today: only `MacosPlatform` does, and `host_platform()` does not return it until approval 1.
    - The hosted macOS runners load it under a test label and folder in the runner user's `gui/<uid>` domain. Two `system.status` requests through the socket are each answered by a fresh `orceld`; none outlives its connection. Uninstall then leaves no plist, no socket and no loaded job.
    - Remaining for activation: a workspace change must rewrite the plist, because launchd has no environment file like Linux's `orceld.env` (until then `orcel install` again does it). The socket must also survive a reboot (the per-user temporary folder is cleaned by the system), which needs real Mac hardware: UNVERIFIED.
    **Activation checklist** (status after #841, which prepares the activation without switching `host_platform()`):
    1. Done (#841): on macOS every CLI path that launches `orceld` (`local_orceld`: emergency revoke, remote migrate-secrets) uses the active version from `Installer::verify`, as Windows does, never a binary beside `orcel`. Before activation it refuses first with the not-activated message. Linux keeps its pinned next-to-`orcel` or package binary.
-   2. Done (#841): `Layout::ensure_private_root` makes the state folder XP-01's private directory (0700, owner, no ACL grant, safe ancestors) before `Config::save`, the runtime key and the lifecycle transcript write on macOS. orceld requires that folder private and never repairs it. Windows and Linux are unchanged; the Linux tarball flow configures orceld through `orceld.env`. Since the lifecycle lock (Linux and macOS), a command that takes it creates a missing state folder first, 0700, also when the command is then refused; that folder passes this check only if the folders above it do, which the lock does not judge.
+   2. Done (#841): `Layout::ensure_private_root` makes the state folder XP-01's private directory (0700, owner, no ACL grant, safe ancestors) before `Config::save`, the runtime key and the lifecycle transcript write on macOS. orceld requires that folder private and never repairs it. Windows and Linux are unchanged; the Linux tarball flow configures orceld through `orceld.env`. Since the lifecycle lock (Linux and macOS), a command that takes it creates a missing state folder first, 0700, also when the command is then refused; that folder passes this check only if the folders above it do. The lock judges only the nearest existing folder above it (its owner, and whether others can write it unless it is root's and sticky), not the whole path.
    3. Done (#841): `uninstall --purge-data` removes everything Orcel keeps under `~/Library/Application Support/Orcel` (audit log, approvals, trust, configuration), as under `%USERPROFILE%\.orcel` on Windows, except that the folder itself and `lifecycle.lock` in it stay (Linux and macOS; Orcel writes nothing to that file): the uninstall holds the lock on it. The output names it, and a person can delete the folder when no Orcel command runs. On macOS the refusal without `--yes` names that folder. The activation PR must state this again.
    4. Open: an end-to-end run on the runner from a real dev-tarball install: install, verify, `orcel mcp stdio`/`doctor`, the emergency-revoke refusal headless, uninstall. The dev tarball does not yet carry `orcel`, `orcel-mcp-host` or `manifest.json`, and `verify` passes only after the switch.
    5. Done (#841): on macOS the refusal says the per-user install is not activated in this unsigned development build. Nothing claims notarization, and no TCC, SIP or Gatekeeper setting is touched.

@@ -1,0 +1,165 @@
+//! Which folders the Linux and macOS lifecycle lock ([`crate::unix_lock`])
+//! may work in, as pure decisions on an owner, a mode and the user a command
+//! runs as. Kept apart from the lock so the decisions and their messages are
+//! tested on every OS.
+//!
+//! - **The state root** must be the user's own. Root is no exception: what it
+//!   made there would lock the owner out.
+//! - **The nearest existing folder above a missing root**, where the lock
+//!   would create the root:
+//!   - for root, it must be root's, so `sudo orcel` with the person's `HOME`,
+//!     or root in a container with a person's `HOME`, leaves nothing owned by
+//!     root in a person's folder;
+//!   - for anyone else, it must be the user's own, or root's and not writable
+//!     by others unless it is sticky (as XP-01 accepts `/tmp`), so a first run
+//!     with `HOME=/tmp` or `XDG_STATE_HOME=/tmp/x` works. The 0700 root keeps
+//!     other users out; another user can still make the path first, which the
+//!     lock then refuses as another user's folder.
+
+use std::path::Path;
+
+/// The sticky bit: others may add entries, not remove or rename ours.
+const STICKY: u32 = 0o1000;
+/// Writable by the group or by others.
+const GROUP_OR_OTHER_WRITE: u32 = 0o022;
+
+/// Whether a command that runs as `uid` may use the existing state root
+/// `root` of `owner`; the reason, ending in what to do, when it may not.
+pub(crate) fn judge_root(root: &Path, owner: u32, uid: u32) -> Result<(), String> {
+    if owner == uid {
+        return Ok(());
+    }
+    let what = format!(
+        "the Orcel state folder {} belongs to another user (uid {owner}, and this command runs as uid {uid}), so nothing was changed",
+        root.display()
+    );
+    Err(if uid == 0 {
+        format!("{what}; run it as that user, not as root (for example without sudo)")
+    } else if owner == 0 {
+        format!(
+            "{what}; an earlier run as root (for example with sudo) may have made it: while no Orcel command runs, give it back with `sudo chown -R {uid} '{}'`",
+            root.display()
+        )
+    } else {
+        what
+    })
+}
+
+/// Whether a command that runs as `uid` may create the missing state root
+/// `root` under `folder`, the nearest folder above it that exists, of `owner`
+/// with mode bits `mode` (the sticky bit included); the reason when not.
+pub(crate) fn judge_above(
+    root: &Path,
+    folder: &Path,
+    owner: u32,
+    mode: u32,
+    uid: u32,
+) -> Result<(), String> {
+    let allowed = if uid == 0 {
+        owner == 0
+    } else {
+        owner == uid || (owner == 0 && (mode & GROUP_OR_OTHER_WRITE == 0 || mode & STICKY != 0))
+    };
+    if allowed {
+        return Ok(());
+    }
+    let what = format!(
+        "the Orcel state folder {} is missing and would be made in {}",
+        root.display(),
+        folder.display()
+    );
+    Err(if uid == 0 {
+        format!(
+            "{what}, which belongs to another user (uid {owner}), so nothing was created; run it as that user, not as root (for example without sudo)"
+        )
+    } else if owner == 0 {
+        format!(
+            "{what}, which others can write and which is not sticky, so nothing was created; set XDG_STATE_HOME or HOME to a folder of your own"
+        )
+    } else {
+        format!(
+            "{what}, which belongs to another user (uid {owner}, and this command runs as uid {uid}), so nothing was created"
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOT: &str = "/home/ana/.local/state/orcel";
+
+    #[test]
+    fn only_the_owner_uses_the_state_root() {
+        let root = Path::new(ROOT);
+        for (owner, uid, allowed) in [
+            (501, 501, true),
+            (0, 0, true),
+            // sudo in a person's folder, a person in root's, and two people.
+            (501, 0, false),
+            (0, 501, false),
+            (501, 502, false),
+        ] {
+            let result = judge_root(root, owner, uid);
+            assert_eq!(result.is_ok(), allowed, "{owner} {uid}");
+            if let Err(message) = result {
+                assert!(message.contains("another user"), "{message}");
+                assert!(message.contains("nothing was changed"), "{message}");
+                assert_eq!(
+                    message.contains("run it as that user"),
+                    uid == 0,
+                    "{message}"
+                );
+                assert_eq!(
+                    message.contains("sudo chown -R 501"),
+                    owner == 0,
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    /// Root, also in a container: only under a folder of root's.
+    #[test]
+    fn root_creates_the_state_root_only_under_a_folder_of_roots() {
+        let (root, folder) = (Path::new(ROOT), Path::new("/home/ana"));
+        assert!(judge_above(root, folder, 0, 0o755, 0).is_ok());
+        assert!(judge_above(root, folder, 0, 0o1777, 0).is_ok());
+        for mode in [0o700, 0o755, 0o1777] {
+            let message = judge_above(root, folder, 1000, mode, 0).unwrap_err();
+            assert!(message.contains("run it as that user"), "{message}");
+            assert!(message.contains("nothing was created"), "{message}");
+            assert!(message.contains("/home/ana"), "{message}");
+        }
+    }
+
+    /// A first run with `HOME=/tmp` or `XDG_STATE_HOME=/tmp/x`: `/tmp` is
+    /// root's and sticky.
+    #[test]
+    fn anyone_else_may_create_it_in_their_own_or_a_safe_folder_of_roots() {
+        let root = Path::new("/tmp/x/orcel");
+        let tmp = Path::new("/tmp");
+        for (owner, mode, allowed) in [
+            (1000, 0o700, true),
+            (1000, 0o775, true),
+            // /tmp, and a root-owned folder nobody else can write.
+            (0, 0o1777, true),
+            (0, 0o755, true),
+            // Root's and writable by others without the sticky bit.
+            (0, 0o777, false),
+            (0, 0o775, false),
+            // Another person's, sticky or not.
+            (1001, 0o1777, false),
+            (1001, 0o755, false),
+        ] {
+            let result = judge_above(root, tmp, owner, mode, 1000);
+            assert_eq!(result.is_ok(), allowed, "{owner} {mode:o}");
+            if let Err(message) = result {
+                assert!(message.contains("nothing was created"), "{message}");
+                assert!(!message.contains("run it as that user"), "{message}");
+                let foreign = message.contains("another user");
+                assert_eq!(foreign, owner != 0, "{message}");
+            }
+        }
+    }
+}
