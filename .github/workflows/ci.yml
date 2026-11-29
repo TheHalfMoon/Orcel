@@ -2283,6 +2283,8 @@ jobs:
             "root_mode=700 cli_ran=true cli_mcp_stdio=not_activated cli_self_check=not_activated" \
             "MAC-PKG-EVIDENCE mcp_stdio launch=resolved initialize=ok tools=" \
             "system_status_os=macos exit=0" \
+            "MAC-PKG-EVIDENCE mcp_stdio full_user_session=none session_id_passed=false fc_fs_write=AUTHORITY_UNAVAILABLE" \
+            "succeeded=false" \
             "MAC-PKG-EVIDENCE doctor platform=pass elevation=pass install_integrity=pass version_consistency=pass node_runtime=pass workspaces=pass ipc=pass mcp_stdio_entrypoint=pass update_state=pass" \
             "outcome=failed_closed reason=self_check_failed" \
             "marker=failed staged_left=false" \

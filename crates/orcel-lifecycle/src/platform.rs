@@ -118,6 +118,20 @@ pub trait Platform {
     fn has_service(&self) -> bool {
         false
     }
+    /// Opens the Full User runtime session (SG-000095) that one MCP session
+    /// (`orcel mcp stdio` or `serve`) binds, or `None` where this OS has no
+    /// such session. The default is the Windows session
+    /// ([`crate::full_control::begin_runtime_session`]), which fails off
+    /// Windows. macOS has none until its Full User lease exists
+    /// (MAC-M2-01), so its MCP sessions start without one and never claim
+    /// one: every Full User tool then refuses with the typed error it gives
+    /// without a lease.
+    fn begin_runtime_session(
+        &self,
+        layout: &crate::layout::Layout,
+    ) -> Result<Option<crate::full_control::RuntimeSessionRecord>, LifecycleError> {
+        crate::full_control::begin_runtime_session(layout).map(Some)
+    }
 }
 
 /// Parses `node --version` output such as `v24.19.0`.

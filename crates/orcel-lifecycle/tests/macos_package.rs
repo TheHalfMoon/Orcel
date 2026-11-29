@@ -13,8 +13,12 @@
 //!   `orcel self-check` as not activated, since `host_platform()` is still
 //!   the unsupported platform on macOS;
 //! - the launch `orcel mcp stdio` resolves (`mcp::resolve_stdio_launch`,
-//!   with `MacosPlatform`) runs and answers `initialize`, `tools/list` and
-//!   a `system_status` call from the installed `orceld`;
+//!   with `MacosPlatform`) runs, with the environment `orcel mcp stdio`
+//!   gives it (`mcp::session_environment`): no Full User runtime session,
+//!   since macOS has none until MAC-M2-01. It answers `initialize`,
+//!   `tools/list` and a `system_status` call from the installed `orceld`,
+//!   and a Full User tool (`fc_fs_write`) refuses with its typed error
+//!   (`AUTHORITY_UNAVAILABLE`) and writes nothing;
 //! - `orcel doctor`'s checks pass for the install;
 //! - an update to a second build stops at the new version's self-check
 //!   (the installed CLI, refused before activation) and restores the first;
@@ -363,8 +367,9 @@ fn the_dev_tarball_installs_serves_mcp_and_uninstalls() {
         state.manifest.files.len()
     );
 
-    // The launch `orcel mcp stdio` resolves, run as it runs it. The Full
-    // User runtime session it also opens exists on Windows only.
+    // The launch `orcel mcp stdio` resolves, run as it runs it, with the
+    // environment it gives the session. macOS has no Full User runtime
+    // session (MAC-M2-01), so none is opened, recorded or named.
     let (launch, config) = orcel_lifecycle::mcp::resolve_stdio_launch(&layout, &platform)
         .expect("resolve the stdio launch");
     assert_eq!(launch.orceld, version_dir.join("orceld"));
@@ -376,10 +381,21 @@ fn the_dev_tarball_installs_serves_mcp_and_uninstalls() {
             .join("dist")
             .join("index.js")
     );
-    let mut environment = orcel_lifecycle::ipc::child_environment(&config);
-    environment.insert(
-        "ORCEL_DAEMON".into(),
-        launch.orceld.to_str().unwrap().to_owned(),
+    let (mut environment, runtime_session) =
+        orcel_lifecycle::mcp::session_environment(&layout, &platform, &launch.orceld, &config)
+            .expect("an MCP session starts on macOS without a Full User session");
+    assert_eq!(runtime_session, None, "no Full User session on macOS");
+    assert!(
+        !environment.contains_key(orcel_lifecycle::full_control::RUNTIME_SESSION_ENV),
+        "no runtime session id is passed on"
+    );
+    assert!(
+        !orcel_lifecycle::full_control::session_record_path(&layout).exists(),
+        "no runtime session is recorded"
+    );
+    assert_eq!(
+        environment.get("ORCEL_DAEMON").map(String::as_str),
+        launch.orceld.to_str()
     );
     environment.insert("HOME".into(), home.to_str().unwrap().to_owned());
     let mut child = Command::new(&launch.node)
@@ -423,7 +439,7 @@ fn the_dev_tarball_installs_serves_mcp_and_uninstalls() {
         .iter()
         .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
         .collect();
-    for tool in ["system_status", "fs_read"] {
+    for tool in ["system_status", "fs_read", "fc_fs_write"] {
         assert!(tools.iter().any(|name| name == tool), "{tool}: {tools:?}");
     }
     let called = session.request(
@@ -441,11 +457,47 @@ fn the_dev_tarball_installs_serves_mcp_and_uninstalls() {
         .cloned()
         .unwrap_or(Value::Null);
     assert_eq!(os, json!("macos"), "orceld answered on macOS: {status}");
+    // A Full User tool: a file write the lease would cover on Windows. The
+    // tool's schema takes drive paths only (the Full Control worker is
+    // Windows-only), so the probe names one; orceld refuses it before any
+    // path is touched: no authority service and no lease exist on macOS.
+    let refused = session.request(
+        "tools/call",
+        json!({
+            "name": "fc_fs_write",
+            "arguments": {"path": "C:\\orcel-macos-probe\\fc-probe.txt", "text": "x"},
+        }),
+    );
+    assert_eq!(refused["isError"], json!(true), "{refused}");
+    let refusal: Value = serde_json::from_str(
+        refused["content"][0]["text"]
+            .as_str()
+            .expect("a text refusal"),
+    )
+    .expect("a JSON refusal");
+    let fc_code = refusal["error"]["code"].as_str().unwrap_or("").to_owned();
+    assert_eq!(fc_code, "AUTHORITY_UNAVAILABLE", "{refusal}");
     let exit = session.close();
     assert_eq!(exit, Some(0), "the session ends with its input");
+    orcel_lifecycle::mcp::end_session(&layout, runtime_session.as_ref());
+    // orceld itself refused it (the code is orceld's), and audited it.
+    let audit = fs::read_to_string(root.join("audit.jsonl")).expect("orceld's audit log");
+    let fc_lines: Vec<&str> = audit
+        .lines()
+        .filter(|line| line.contains("\"fc.fs\""))
+        .collect();
+    assert!(!fc_lines.is_empty(), "{audit}");
+    assert!(
+        !fc_lines.iter().any(|line| line.contains("\"SUCCESS\"")),
+        "{audit}"
+    );
     println!(
         "MAC-PKG-EVIDENCE mcp_stdio launch=resolved initialize=ok tools={} system_status_os=macos exit=0",
         tools.len()
+    );
+    println!(
+        "MAC-PKG-EVIDENCE mcp_stdio full_user_session=none session_id_passed=false fc_fs_write={fc_code} audited={} succeeded=false",
+        fc_lines.len()
     );
 
     // orcel doctor's checks for this install.
