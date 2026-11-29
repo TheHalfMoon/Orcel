@@ -24,9 +24,6 @@ const CONFIRM_REMOTE_LEASE: &str =
 const CONFIRM_EXECUTABLE_REGISTER: &str =
     "Registering an executable is a STRONG approval and cannot be granted by an agent.";
 
-const RESTART_HINT: &str =
-    "Restart Orcel (`orcel stop` then `orcel start`) for running sessions to pick up the change.\n";
-
 /// After a saved configuration change, rewrites and reloads the on-demand
 /// `orceld` service where it carries the configuration: the launchd agent on
 /// macOS, whose plist keeps the old workspaces otherwise (MAC-M1-07). Windows
@@ -125,10 +122,11 @@ pub fn workspace(args: &mut Args) -> Result<Output, LifecycleError> {
             Ok(Output {
                 exit_code: 0,
                 human: format!(
-                    "Workspace {} added: {}\nIt is not trusted for STRONG-gated operations until `orcel workspace trust {}`.\n{RESTART_HINT}{}",
+                    "Workspace {} added: {}\nIt is not trusted for STRONG-gated operations until `orcel workspace trust {}`.\n{}{}",
                     entry.id,
                     entry.root.display(),
                     entry.id,
+                    per_os::Os::CURRENT.restart_hint(),
                     service_line(service)
                 ),
                 json: with_service(json!({"ok": true, "workspace": entry}), service),
@@ -147,9 +145,10 @@ pub fn workspace(args: &mut Args) -> Result<Output, LifecycleError> {
             Ok(Output {
                 exit_code: 0,
                 human: format!(
-                    "Workspace {} removed from configuration. Files in {} were not touched.\n{RESTART_HINT}{}",
+                    "Workspace {} removed from configuration. Files in {} were not touched.\n{}{}",
                     entry.id,
                     entry.root.display(),
+                    per_os::Os::CURRENT.restart_hint(),
                     service_line(service)
                 ),
                 json: with_service(json!({"ok": true, "removed": entry}), service),
@@ -950,18 +949,11 @@ fn approval_previews(layout: &Layout, choice: Option<&str>) -> Result<Output, Li
     };
     let mut human = format!("Approval previews: {} ({meaning}).\n", current.as_str());
     if changed {
-        human.push_str(
-            "Sessions started from now on use it. Restart AI clients that run `orcel mcp stdio`, \
-             run `orcel stop` then `orcel start` for the tunnel, and reconnect `orcel remote connect`.\n",
-        );
+        human.push_str(per_os::Os::CURRENT.previews_changed());
     }
     human.push_str(service_line(service));
-    if cfg!(unix) {
-        human.push_str(
-            "On Linux and macOS, an orceld started by systemd or the dev tarball reads only its \
-             own environment: add ORCEL_APPROVAL_PREVIEWS=sizes there (for systemd, in \
-             ~/.config/orcel/orceld.env).\n",
-        );
+    if let Some(note) = per_os::Os::CURRENT.previews_environment_note() {
+        human.push_str(note);
     }
     Ok(Output {
         exit_code: 0,
