@@ -113,6 +113,9 @@ pub fn run_action(action: &str, port: Option<u16>) -> Result<i32, LifecycleError
             }
             let layout = Layout::for_current_user()?;
             let platform = crate::host_platform();
+            // macOS: say the install is not activated, before its verification fails.
+            #[cfg(target_os = "macos")]
+            platform.check_lifecycle_supported()?;
             let (launch, config) =
                 resolve_stdio_launch(&layout, platform.as_ref()).map_err(|error| {
                     LifecycleError::state(format!("orcel mcp stdio: {}", error.message))
@@ -125,6 +128,8 @@ pub fn run_action(action: &str, port: Option<u16>) -> Result<i32, LifecycleError
         "serve" => {
             let layout = Layout::for_current_user()?;
             let platform = crate::host_platform();
+            #[cfg(target_os = "macos")]
+            platform.check_lifecycle_supported()?;
             let token = std::env::var("ORCEL_LOOPBACK_TOKEN").unwrap_or_default();
             let (launch, config) = resolve_serve_launch(&layout, platform.as_ref(), port, &token)
                 .map_err(|error| {
