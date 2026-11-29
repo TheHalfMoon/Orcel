@@ -25,8 +25,11 @@
 //!   `sudo orcel` or root in a container, with a person's `HOME`, leaves
 //!   nothing owned by root there; for anyone else it must be their own, or
 //!   root's and not writable by others unless sticky, so `HOME=/tmp` or
-//!   `XDG_STATE_HOME=/tmp/x` works as XP-01 allows it; and for everyone, one
-//!   that its group or others can write must be sticky. A link above that
+//!   `XDG_STATE_HOME=/tmp/x` works as XP-01 allows it; and the owner's own
+//!   folder (root's, for root) must be sticky if others (o+w) can write it.
+//!   A folder only its group can also write is accepted (Fedora's umask 002
+//!   makes `~/.local/state` 0775): a member of that group can then interfere
+//!   there, as with any group-writable home folder. A link above that
 //!   leads nowhere is refused. The missing folders are made one level at a
 //!   time, and each, whoever made it, must be a folder of this user's. The
 //!   rest of the root's permissions are the commands' own checks, because an
@@ -39,7 +42,11 @@
 //!   each missing level is made and opened by its name in the folder opened
 //!   before it, without following a link, and the file is opened by its name
 //!   in the open root, so a level swapped for a link, or a folder above
-//!   renamed, after it was judged or made is never followed.
+//!   renamed, after it was judged or made is never followed. On Linux these
+//!   folders are opened with `O_PATH`, so a folder this user can write and
+//!   search but not read (0300, or a 1733 shared one) still works; on macOS
+//!   it is opened for reading, and one this user cannot read fails with a
+//!   message that names it and the missing read permission.
 //!   A root this user cannot write (0500) and that has no lock file yet is not
 //!   repaired: the command fails with the error of opening the file, where an
 //!   install without this lock would have made it 0700 first.
@@ -233,7 +240,7 @@ fn try_acquire(
 fn open_root(root: &Path, uid: u32, between: &mut dyn FnMut(Step)) -> Result<File, LifecycleError> {
     let opened = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(DIR_HANDLE | libc::O_NOFOLLOW)
         .open(root);
     match opened {
         Ok(dir) => {
@@ -250,7 +257,8 @@ fn open_root(root: &Path, uid: u32, between: &mut dyn FnMut(Step)) -> Result<Fil
             create_below(root, &judged, uid, between)
         }
         // A link, or not a folder: named as before; anything else that was
-        // there and passes is a folder that changed in between.
+        // there and passes is a folder that changed in between. (With
+        // `O_PATH`, a link with `O_NOFOLLOW|O_DIRECTORY` is ENOTDIR.)
         Err(error)
             if matches!(
                 error.raw_os_error(),
@@ -261,16 +269,39 @@ fn open_root(root: &Path, uid: u32, between: &mut dyn FnMut(Step)) -> Result<Fil
                 LifecycleError::io(format!("inspect {}", root.display()), error)
             })?;
             check_root(root, &metadata, uid)?;
-            Err(LifecycleError::io(
-                format!("open {}", root.display()),
-                error,
-            ))
+            Err(open_error(root, error))
         }
-        Err(error) => Err(LifecycleError::io(
-            format!("open {}", root.display()),
-            error,
-        )),
+        Err(error) => Err(open_error(root, error)),
     }
+}
+
+/// How a folder is opened to work from by name. On Linux (and Android)
+/// `O_PATH` needs no read permission on the folder, and `mkdirat`, `openat`
+/// and `fstatat` take such a handle (`fstat` too, since Linux 3.6), so a
+/// folder this user can write and search but not read (0300, or a 1733
+/// shared folder) still works. Elsewhere (macOS) the folder is opened for
+/// reading, which needs read permission; [`open_error`] says so.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const DIR_HANDLE: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const DIR_HANDLE: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NONBLOCK;
+
+/// A folder that could not be opened; a refused permission is named.
+fn open_error(folder: &Path, error: std::io::Error) -> LifecycleError {
+    if error.raw_os_error() != Some(libc::EACCES) {
+        return LifecycleError::io(format!("open {}", folder.display()), error);
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let why = "this user lacks search permission on it or on a folder above it";
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let why = "this user lacks read permission on it, which the lifecycle lock needs to open a folder here";
+    LifecycleError::io(
+        format!(
+            "open the folder {} ({why}), so nothing was created in it",
+            folder.display()
+        ),
+        error,
+    )
 }
 
 /// The nearest existing folder above a missing root, as it was judged.
@@ -322,12 +353,7 @@ fn create_below(
             }
         }
         between(Step::LevelMade);
-        let level = match open_at(
-            parent,
-            &name,
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-            0,
-        ) {
+        let level = match open_at(parent, &name, DIR_HANDLE | libc::O_NOFOLLOW, 0) {
             Ok(level) => level,
             Err(error)
                 if matches!(
@@ -341,12 +367,7 @@ fn create_below(
                     refused_below(root, folder, "is a link or not a folder".into())
                 });
             }
-            Err(error) => {
-                return Err(LifecycleError::io(
-                    format!("open {}", folder.display()),
-                    error,
-                ))
-            }
+            Err(error) => return Err(open_error(folder, error)),
         };
         let made = level
             .metadata()
@@ -385,9 +406,9 @@ fn create_below(
 fn open_judged(root: &Path, judged: &Judged, uid: u32) -> Result<File, LifecycleError> {
     let top = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .custom_flags(DIR_HANDLE)
         .open(&judged.path)
-        .map_err(|error| LifecycleError::io(format!("open {}", judged.path.display()), error))?;
+        .map_err(|error| open_error(&judged.path, error))?;
     let now = top
         .metadata()
         .map_err(|error| LifecycleError::io(format!("inspect {}", judged.path.display()), error))?;
@@ -1134,6 +1155,71 @@ mod tests {
             error.message
         );
         assert_eq!(inside, Some(0), "nothing was made in it");
+    }
+
+    /// A judged folder and an existing root this user can write and search
+    /// but not read (0300): on Linux they are opened with `O_PATH` and work;
+    /// on macOS opening a folder needs read permission, and the error names
+    /// the folder and that permission.
+    #[test]
+    fn a_folder_this_user_cannot_read_works_on_linux_and_is_named_elsewhere() {
+        // Root reads anywhere, so this says nothing for it.
+        if uid() == 0 {
+            return;
+        }
+        let base = layout("lock-unreadable")
+            .root
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let judged = base.join("judged");
+        fs::create_dir(&judged).unwrap();
+        fs::set_permissions(&judged, fs::Permissions::from_mode(0o300)).unwrap();
+        let missing = Layout::new(judged.join("orcel"));
+        let made = LifecycleLock::acquire(&missing, LONG).map(drop);
+        let existing = Layout::new(base.join("existing"));
+        fs::create_dir(&existing.root).unwrap();
+        fs::set_permissions(&existing.root, fs::Permissions::from_mode(0o300)).unwrap();
+        let opened = LifecycleLock::acquire(&existing, LONG).map(drop);
+        for folder in [&judged, &existing.root] {
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let _ = fs::remove_dir_all(&base);
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            made.unwrap();
+            opened.unwrap();
+        } else {
+            for (result, folder) in [(made, &judged), (opened, &existing.root)] {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind, Kind::Io, "{}", error.message);
+                assert!(
+                    error.message.contains("lacks read permission")
+                        && error.message.contains(&folder.display().to_string()),
+                    "{}",
+                    error.message
+                );
+            }
+        }
+    }
+
+    /// The judged folder is this user's own and only its group can also write
+    /// it (Fedora's umask 002): accepted.
+    #[test]
+    fn a_judged_folder_only_its_group_can_also_write_is_accepted() {
+        let base = layout("lock-group-judged")
+            .root
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let shared = base.join("state");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o775)).unwrap();
+        let layout = Layout::new(shared.join("orcel"));
+        let result = LifecycleLock::acquire(&layout, LONG).map(drop);
+        let mode = fs::symlink_metadata(&layout.root).map(|made| made.mode() & 0o777);
+        let _ = fs::remove_dir_all(&base);
+        result.unwrap();
+        assert_eq!(mode.unwrap(), 0o700);
     }
 
     /// The mode is fixed before the lock is tried: a try that finds the lock
