@@ -52,7 +52,7 @@ use std::path::Path;
 
 /// The macOS release the install supports at least (MAC-M1-01's deployment
 /// target).
-pub const MIN_MACOS_MAJOR: u32 = 15;
+pub use crate::platform::MIN_MACOS_MAJOR;
 
 fn effective_uid() -> Result<u32, LifecycleError> {
     orcel_platform::session::effective_uid()
@@ -351,12 +351,7 @@ pub(crate) fn move_agent_log_aside(layout: &crate::layout::Layout) -> std::path:
 /// Parses `sw_vers -productVersion` output such as `15.8.2` into its major
 /// version.
 pub fn parse_macos_major(output: &str) -> Result<u32, LifecycleError> {
-    let text = output.trim();
-    text.split('.')
-        .next()
-        .filter(|major| !major.is_empty() && major.bytes().all(|byte| byte.is_ascii_digit()))
-        .and_then(|major| major.parse().ok())
-        .ok_or_else(|| LifecycleError::prerequisite(format!("unexpected macOS version {text:?}")))
+    crate::platform::parse_macos_version(output).map(|(_, major)| major)
 }
 
 #[cfg(target_os = "macos")]
@@ -364,7 +359,7 @@ pub use macos::{AgentTarget, MacosPlatform};
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use super::{parse_macos_major, MIN_MACOS_MAJOR};
+    use super::MIN_MACOS_MAJOR;
     use crate::launchd::{self, AgentSpec};
     use crate::layout::Layout;
     use crate::platform::Platform;
@@ -455,6 +450,28 @@ mod macos {
                 }
             }
         }
+    }
+
+    /// The macOS product version and its major version, from
+    /// `/usr/bin/sw_vers -productVersion` by absolute path. The
+    /// `SYSTEM_VERSION_COMPAT` variable is not passed on: set, it can make
+    /// macOS report a compatibility version (10.16) instead of the real one.
+    fn read_macos_version() -> Result<(String, u32), LifecycleError> {
+        let output = Command::new("/usr/bin/sw_vers")
+            .arg("-productVersion")
+            .env_remove("SYSTEM_VERSION_COMPAT")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|error| {
+                LifecycleError::prerequisite(format!("read the macOS version: {error}"))
+            })?;
+        if !output.status.success() {
+            return Err(LifecycleError::prerequisite(
+                "sw_vers could not read the macOS version",
+            ));
+        }
+        crate::platform::parse_macos_version(&String::from_utf8_lossy(&output.stdout))
     }
 
     fn launchctl(args: &[&str]) -> Result<Output, LifecycleError> {
@@ -557,22 +574,55 @@ mod macos {
                 LifecycleError::io(format!("create {}", plist_dir.display()), error)
             })?;
             let plist_path = plist_dir.join(spec.plist_file_name());
-            bootout(&label)?;
-            remove_socket(&socket)?;
-            orcel_platform::files::write_private_atomic(&plist_path, text.as_bytes()).map_err(
-                |error| LifecycleError::io(format!("write {}", plist_path.display()), error),
-            )?;
-            let plist_text = plist_path.to_str().ok_or_else(|| {
-                LifecycleError::state("the launchd agent's folder is not valid UTF-8")
+            // Until the unload, a failure leaves the earlier agent loaded as it was.
+            bootout(&label).map_err(|error| {
+                LifecycleError::new(
+                    error.kind,
+                    format!(
+                        "unloading the agent failed, so it may still be loaded with its earlier \
+                         plist: {}",
+                        error.message
+                    ),
+                )
             })?;
-            let output = launchctl(&["bootstrap", &domain()?, plist_text])?;
+            // From here on the agent is unloaded: every failure says so, and which step it was.
+            let unloaded = |step: &str, error: LifecycleError| {
+                LifecycleError::new(
+                    error.kind,
+                    format!(
+                        "the agent was unloaded and is not loaded again ({step} failed): {}",
+                        error.message
+                    ),
+                )
+            };
+            remove_socket(&socket).map_err(|error| unloaded("removing the old socket", error))?;
+            orcel_platform::files::write_private_atomic(&plist_path, text.as_bytes())
+                .map_err(|error| {
+                    LifecycleError::io(format!("write {}", plist_path.display()), error)
+                })
+                .map_err(|error| unloaded("writing the new plist", error))?;
+            let plist_text = plist_path
+                .to_str()
+                .ok_or_else(|| {
+                    LifecycleError::state("the launchd agent's folder is not valid UTF-8")
+                })
+                .map_err(|error| unloaded("naming the new plist", error))?;
+            let domain = domain().map_err(|error| unloaded("loading the new plist", error))?;
+            let output = launchctl(&["bootstrap", &domain, plist_text])
+                .map_err(|error| unloaded("loading the new plist", error))?;
             if !output.status.success() {
                 return Err(LifecycleError::platform(format!(
-                    "launchctl could not load {label}: {}",
+                    "the agent was unloaded and its new plist is written, but launchctl could not \
+                     load {label}: {}",
                     String::from_utf8_lossy(&output.stderr).trim()
                 )));
             }
             Ok(())
+        }
+
+        /// The agent's plist carries the configured workspaces and previews.
+        fn has_service(&self) -> bool {
+            !matches!(self.agent, AgentTarget::None)
         }
 
         /// Unloads the agent, then removes its plist and socket.
@@ -631,26 +681,22 @@ mod macos {
         }
         /// macOS 15 or later, read from `/usr/bin/sw_vers` by absolute path.
         fn check_os_version(&self) -> Result<(), LifecycleError> {
-            let output = std::process::Command::new("/usr/bin/sw_vers")
-                .arg("-productVersion")
-                .stdin(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output()
-                .map_err(|error| {
-                    LifecycleError::prerequisite(format!("read the macOS version: {error}"))
-                })?;
-            if !output.status.success() {
-                return Err(LifecycleError::prerequisite(
-                    "sw_vers could not read the macOS version",
-                ));
-            }
-            let major = parse_macos_major(&String::from_utf8_lossy(&output.stdout))?;
+            let (_, major) = read_macos_version()?;
             if major < MIN_MACOS_MAJOR {
                 return Err(LifecycleError::prerequisite(format!(
                     "macOS {major} is older than the supported minimum macOS {MIN_MACOS_MAJOR}"
                 )));
             }
             Ok(())
+        }
+        fn os(&self) -> crate::per_os::Os {
+            crate::per_os::Os::MacOs
+        }
+        /// The product version from `/usr/bin/sw_vers`, as the install
+        /// check reads it.
+        fn os_version(&self) -> Result<crate::platform::OsVersion, LifecycleError> {
+            let (version, major) = read_macos_version()?;
+            Ok(crate::platform::OsVersion::MacOs { version, major })
         }
         fn check_lifecycle_supported(&self) -> Result<(), LifecycleError> {
             Ok(())
@@ -992,5 +1038,38 @@ mod tests {
         assert!(!platform.is_avoidably_elevated().unwrap());
         platform.check_lifecycle_supported().unwrap();
         assert!(platform.windows_build().is_err());
+        // What `orcel doctor` reports: the same sw_vers reading, the whole
+        // version kept, under the parent's compatibility variable too.
+        assert_eq!(platform.os(), crate::per_os::Os::MacOs);
+        let reported = platform.os_version().unwrap();
+        let major = match &reported {
+            crate::platform::OsVersion::MacOs { version, major } => {
+                assert!(version.starts_with(&format!("{major}")), "{version}");
+                *major
+            }
+            crate::platform::OsVersion::Windows { .. } => 0,
+        };
+        assert!(major >= MIN_MACOS_MAJOR, "{reported:?}");
+        // Run again in a child with SYSTEM_VERSION_COMPAT=1 set: the version
+        // read must still be the real one.
+        const CHILD: &str = "ORCEL_TEST_VERSION_COMPAT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let compat = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "unix_install::tests::this_runner_is_a_supported_macos_and_not_root",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env("SYSTEM_VERSION_COMPAT", "1")
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&compat.stdout);
+            assert!(
+                compat.status.success() && text.contains("1 passed"),
+                "{text}\n{}",
+                String::from_utf8_lossy(&compat.stderr)
+            );
+        }
     }
 }

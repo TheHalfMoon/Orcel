@@ -1,0 +1,104 @@
+//! The real `orcel` binary's per-OS help and refusals.
+//!
+//! On every OS, `orcel help` prints that OS's help. On macOS, the commands
+//! Orcel doesn't support there yet (the ChatGPT tunnel, its supervisor and the
+//! desktop app) refuse with a message that says so, before they read or
+//! create anything: each run gets its own empty `HOME`, which stays empty.
+//! Those commands are not run on Windows or Linux, where they would act.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+fn orcel(args: &[&str], home: Option<&PathBuf>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_orcel"));
+    command.args(args);
+    if let Some(home) = home {
+        command.env("HOME", home);
+    }
+    command.output().expect("run orcel")
+}
+
+#[test]
+fn help_is_this_oss_help() {
+    let output = orcel(&["help"], None);
+    assert!(output.status.success());
+    let help = String::from_utf8_lossy(&output.stdout);
+    if cfg!(target_os = "macos") {
+        assert!(
+            help.contains("~/Library/Application Support/Orcel"),
+            "{help}"
+        );
+        assert!(help.contains("Touch ID or your password"), "{help}");
+        assert!(help.contains("Not supported on macOS yet"), "{help}");
+        assert!(!help.contains("Windows Hello"), "{help}");
+        assert!(!help.contains("orcel.exe"), "{help}");
+        assert!(!help.contains("Start Menu"), "{help}");
+    } else {
+        assert!(help.contains("Windows Hello"), "{help}");
+        assert!(help.contains("orcel.exe"), "{help}");
+        assert!(!help.contains("Not supported on macOS yet"), "{help}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_refuses_the_tunnel_commands_and_the_app_before_touching_state() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let cases: [&[&str]; 7] = [
+        &["start"],
+        &["stop"],
+        &["status"],
+        &["supervise"],
+        &[
+            "tunnel",
+            "setup",
+            "--client",
+            "/bin/false",
+            "--tunnel-id",
+            "tunnel_x",
+        ],
+        &["tunnel", "show"],
+        &["app"],
+    ];
+    for args in cases {
+        let home = std::env::temp_dir().join(format!(
+            "orcel-per-os-cli-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let command = args[0];
+        let output = orcel(args, Some(&home));
+        assert_eq!(output.status.code(), Some(8), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.starts_with(&format!(
+                "orcel: macOS doesn't support `orcel {command}` yet"
+            )),
+            "{args:?}: {stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let mut with_json = args.to_vec();
+        with_json.push("--json");
+        let json = orcel(&with_json, Some(&home));
+        assert_eq!(json.status.code(), Some(8), "{args:?}");
+        let answer: serde_json::Value = serde_json::from_slice(&json.stdout).expect("JSON");
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert_eq!(answer["error"]["kind"], "platform", "{answer}");
+        assert!(
+            answer["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("Windows only for now")),
+            "{answer}"
+        );
+        // Refused before anything was read, locked or created.
+        assert_eq!(
+            std::fs::read_dir(&home).unwrap().count(),
+            0,
+            "{args:?} created something in HOME"
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+    println!("MACOS-CLI-EVIDENCE refused=start,stop,status,supervise,tunnel,app exit=8 home_untouched=true");
+}

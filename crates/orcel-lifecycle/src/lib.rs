@@ -204,6 +204,9 @@ impl platform::Platform for UnsupportedPlatform {
     fn node_version(&self, node: &std::path::Path) -> Result<version::Version, LifecycleError> {
         platform::run_node_version(node)
     }
+    fn os(&self) -> per_os::Os {
+        per_os::Os::CURRENT
+    }
 }
 
 #[cfg(test)]
@@ -281,6 +284,14 @@ pub(crate) mod test_support {
         pub protected: RefCell<Vec<PathBuf>>,
         pub start_menu: RefCell<Option<PathBuf>>,
         pub start_menu_fails: bool,
+        /// The OS whose words and version check apply (Windows by default).
+        pub os: crate::per_os::Os,
+        /// What `sw_vers -productVersion` says when `os` is macOS.
+        pub macos_version: String,
+        /// Whether this double has a service that carries the configuration
+        /// (the macOS launchd agent), and the `orceld` paths it was pointed at.
+        pub service: bool,
+        pub refreshed: RefCell<Vec<PathBuf>>,
     }
 
     impl Default for FakePlatform {
@@ -294,6 +305,10 @@ pub(crate) mod test_support {
                 protected: RefCell::new(Vec::new()),
                 start_menu: RefCell::new(None),
                 start_menu_fails: false,
+                os: crate::per_os::Os::Windows,
+                macos_version: "15.8.2".into(),
+                service: false,
+                refreshed: RefCell::new(Vec::new()),
             }
         }
     }
@@ -365,6 +380,30 @@ pub(crate) mod test_support {
         }
         fn node_version(&self, _node: &Path) -> Result<Version, LifecycleError> {
             Version::parse(&format!("{}.0.0", self.node_major))
+        }
+        fn os(&self) -> crate::per_os::Os {
+            self.os
+        }
+        fn has_service(&self) -> bool {
+            self.service
+        }
+        fn refresh_service(
+            &self,
+            _layout: &crate::layout::Layout,
+            orceld: &Path,
+        ) -> Result<(), LifecycleError> {
+            self.refreshed.borrow_mut().push(orceld.to_path_buf());
+            Ok(())
+        }
+        fn os_version(&self) -> Result<crate::platform::OsVersion, LifecycleError> {
+            use crate::platform::OsVersion;
+            match self.os {
+                crate::per_os::Os::MacOs => {
+                    crate::platform::parse_macos_version(&self.macos_version)
+                        .map(|(version, major)| OsVersion::MacOs { version, major })
+                }
+                _ => Ok(OsVersion::Windows { build: self.build }),
+            }
         }
     }
 }

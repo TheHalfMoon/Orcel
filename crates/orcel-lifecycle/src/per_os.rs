@@ -111,6 +111,100 @@ impl Os {
         }
     }
 
+    /// Why `orcel <command>` is refused on this OS before it does anything,
+    /// or `None` when this OS runs it. macOS refuses the ChatGPT tunnel and
+    /// its supervisor (`start`, `stop`, `status`, `supervise`, `tunnel`) and
+    /// the desktop app (`app`), which Orcel has on Windows only for now.
+    /// Nothing changes on Windows or Linux.
+    pub fn unsupported_command(self, command: &str) -> Option<String> {
+        let what = match command {
+            "start" | "stop" | "status" | "supervise" | "tunnel" => {
+                "the ChatGPT tunnel and its supervised client run on Windows only for now"
+            }
+            "app" => "the Orcel desktop app is on Windows only for now",
+            _ => return None,
+        };
+        (self == Os::MacOs).then(|| {
+            format!(
+                "macOS doesn't support `orcel {command}` yet: {what}. Local MCP clients use \
+                 `orcel mcp stdio`, and `orcel doctor` checks the install"
+            )
+        })
+    }
+
+    /// What a workspace change says last: how running sessions pick it up.
+    /// Windows (and Linux, unchanged) restart the supervised runtime; macOS
+    /// has none, and its launchd agent is rewritten by the change itself.
+    pub fn restart_hint(self) -> &'static str {
+        match self {
+            Os::MacOs => {
+                "Restart AI clients that run `orcel mcp stdio` for their running sessions to \
+                 pick up the change.\n"
+            }
+            Os::Windows | Os::Linux | Os::Other => {
+                "Restart Orcel (`orcel stop` then `orcel start`) for running sessions to pick up the change.\n"
+            }
+        }
+    }
+
+    /// What a saved approval-previews change says about who picks it up.
+    pub fn previews_changed(self) -> &'static str {
+        match self {
+            Os::MacOs => {
+                "Sessions started from now on use it. Restart AI clients that run `orcel mcp \
+                 stdio`, and reconnect `orcel remote connect`.\n"
+            }
+            Os::Windows | Os::Linux | Os::Other => {
+                "Sessions started from now on use it. Restart AI clients that run `orcel mcp stdio`, \
+                 run `orcel stop` then `orcel start` for the tunnel, and reconnect `orcel remote connect`.\n"
+            }
+        }
+    }
+
+    /// Where an `orceld` that this CLI does not start reads the previews
+    /// from, or `None` (Windows: every `orceld` is started by Orcel).
+    pub fn previews_environment_note(self) -> Option<&'static str> {
+        match self {
+            Os::Windows => None,
+            Os::MacOs => Some(
+                "On macOS, an orceld started from the dev tarball reads only its own \
+                 environment: add ORCEL_APPROVAL_PREVIEWS=sizes there.\n",
+            ),
+            Os::Linux | Os::Other => Some(
+                "On Linux and macOS, an orceld started by systemd or the dev tarball reads only its \
+                 own environment: add ORCEL_APPROVAL_PREVIEWS=sizes there (for systemd, in \
+                 ~/.config/orcel/orceld.env).\n",
+            ),
+        }
+    }
+
+    /// What `orcel install` says when it left `PATH` alone.
+    pub fn path_not_modified(self, bin_cli: &std::path::Path) -> String {
+        match self {
+            Os::MacOs => format!(
+                "  PATH: not modified (Orcel never edits PATH on macOS; run {} by its full path, \
+                 or add its folder to PATH yourself)\n",
+                bin_cli.display()
+            ),
+            Os::Windows | Os::Linux | Os::Other => "  PATH: not modified\n".to_owned(),
+        }
+    }
+
+    /// The file names that run `orcel` from a `PATH` folder: on Windows each
+    /// `PATHEXT` extension and `.ps1` (PowerShell runs scripts by name),
+    /// elsewhere the executable itself.
+    pub fn cli_names_on_path(self, pathext: &str) -> Vec<String> {
+        match self {
+            Os::Windows => pathext
+                .split(';')
+                .filter(|ext| !ext.is_empty())
+                .chain([".ps1"])
+                .map(|ext| format!("orcel{}", ext.to_ascii_lowercase()))
+                .collect(),
+            Os::MacOs | Os::Linux | Os::Other => vec![self.executable_name("orcel")],
+        }
+    }
+
     /// The line printed before a request that needs STRONG presence:
     /// "Confirm with <presence method> when prompted. <then>".
     pub fn confirm_when_prompted(self, then: &str) -> String {
@@ -162,6 +256,93 @@ mod tests {
             }
             assert!(!os.after_setup().contains("unchanged"));
             assert!(os.after_unchanged_setup().contains("are unchanged"));
+        }
+    }
+
+    /// macOS refuses the tunnel, its supervisor and the desktop app by name,
+    /// and says so; no other OS refuses anything here, and no other command
+    /// is refused on macOS.
+    #[test]
+    fn macos_refuses_the_tunnel_commands_and_the_app_by_name() {
+        for command in ["start", "stop", "status", "supervise", "tunnel", "app"] {
+            let refusal = Os::MacOs.unsupported_command(command).unwrap_or_default();
+            assert!(
+                refusal.starts_with(&format!("macOS doesn't support `orcel {command}` yet")),
+                "{refusal}"
+            );
+            assert!(refusal.contains("orcel mcp stdio"), "{refusal}");
+            for os in [Os::Windows, Os::Linux, Os::Other] {
+                assert_eq!(os.unsupported_command(command), None, "{os:?} {command}");
+            }
+        }
+        for command in [
+            "help",
+            "install",
+            "uninstall",
+            "doctor",
+            "workspace",
+            "mcp",
+            "approvals",
+            "version",
+        ] {
+            assert_eq!(Os::MacOs.unsupported_command(command), None, "{command}");
+        }
+    }
+
+    /// The Windows (and Linux) messages are the exact earlier strings; the
+    /// macOS ones name no Windows-only command or file.
+    #[test]
+    fn messages_are_per_os_and_windows_is_unchanged() {
+        assert_eq!(
+            Os::Windows.restart_hint(),
+            "Restart Orcel (`orcel stop` then `orcel start`) for running sessions to pick up the change.\n"
+        );
+        assert_eq!(Os::Linux.restart_hint(), Os::Windows.restart_hint());
+        assert_eq!(
+            Os::Windows.previews_changed(),
+            "Sessions started from now on use it. Restart AI clients that run `orcel mcp stdio`, run `orcel stop` then `orcel start` for the tunnel, and reconnect `orcel remote connect`.\n"
+        );
+        assert_eq!(Os::Windows.previews_environment_note(), None);
+        assert_eq!(
+            Os::Linux.previews_environment_note(),
+            Some("On Linux and macOS, an orceld started by systemd or the dev tarball reads only its own environment: add ORCEL_APPROVAL_PREVIEWS=sizes there (for systemd, in ~/.config/orcel/orceld.env).\n")
+        );
+        let cli = std::path::Path::new("/Users/ana/Library/Application Support/Orcel/bin/orcel");
+        assert_eq!(Os::Windows.path_not_modified(cli), "  PATH: not modified\n");
+        assert_eq!(
+            Os::Windows.cli_names_on_path(".COM;.EXE;.BAT;.CMD"),
+            [
+                "orcel.com",
+                "orcel.exe",
+                "orcel.bat",
+                "orcel.cmd",
+                "orcel.ps1"
+            ]
+        );
+        assert_eq!(Os::MacOs.cli_names_on_path(".COM;.EXE"), ["orcel"]);
+        assert!(Os::MacOs
+            .path_not_modified(cli)
+            .contains(&cli.display().to_string()));
+        let macos = [
+            Os::MacOs.restart_hint().to_owned(),
+            Os::MacOs.previews_changed().to_owned(),
+            Os::MacOs
+                .previews_environment_note()
+                .unwrap_or_default()
+                .to_owned(),
+            Os::MacOs.path_not_modified(cli),
+        ];
+        for text in macos {
+            for windows_only in [
+                "`orcel start`",
+                "`orcel stop`",
+                "systemd",
+                ".exe",
+                "Windows",
+                "Start Menu",
+            ] {
+                assert!(!text.contains(windows_only), "{windows_only}: {text}");
+            }
         }
     }
 
