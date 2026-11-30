@@ -429,6 +429,17 @@ mod tests {
         assert!(made.success());
         // Returns; opening the FIFO would not.
         transcript(&layout, "four");
+        // The open itself does not wait either, for a FIFO put there after a
+        // look at the name. In a thread, so a regression fails, not hangs.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let fifo = log.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(BoundedLog::open(&fifo).is_err());
+        });
+        let refused = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("opening the FIFO waited for a reader");
+        assert!(refused);
         let _ = fs::remove_dir_all(&base);
     }
 

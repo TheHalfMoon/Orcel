@@ -40,10 +40,9 @@
 //! [`MacosPlatform`] exists on macOS only. It also writes, loads, unloads
 //! and removes the per-user launchd agent that starts `orceld` on demand
 //! (MAC-M1-07, [`crate::launchd`]) whenever the active version changes and
-//! on uninstall. `host_platform()` does not return it yet: the `orcel`
-//! lifecycle commands on macOS wait for the founder's activation of the macOS
-//! M1 grain (approval 1 in `MACOS_M0_READINESS.md`). Until then it is reached
-//! from tests on the hosted macOS runner only.
+//! on uninstall. `host_platform()` returns it on macOS since the founder's
+//! activation of the macOS M1 grain (approval 1 in `MACOS_M0_READINESS.md`,
+//! SG-000136): an unsigned, not notarized development build.
 
 use crate::LifecycleError;
 use std::fs;
@@ -52,7 +51,7 @@ use std::path::Path;
 
 /// The macOS release the install supports at least (MAC-M1-01's deployment
 /// target).
-pub const MIN_MACOS_MAJOR: u32 = 15;
+pub use crate::platform::MIN_MACOS_MAJOR;
 
 fn effective_uid() -> Result<u32, LifecycleError> {
     orcel_platform::session::effective_uid()
@@ -92,6 +91,9 @@ const WALKS: u32 = 16;
 struct Walk<'a> {
     /// An entry was gone, or was another one, when it was looked at.
     changed: bool,
+    /// The last walk: what an earlier one takes for a passing state (a file
+    /// with a second name for a moment) is refused here.
+    last: bool,
     /// Called between the first look at an entry and its check; tests change
     /// the tree there.
     between: &'a mut dyn FnMut(&Path),
@@ -104,9 +106,10 @@ fn walk_until_still(
     walk: &mut dyn FnMut(&mut Walk) -> Result<(), LifecycleError>,
     between: &mut dyn FnMut(&Path),
 ) -> Result<(), LifecycleError> {
-    for _ in 0..WALKS {
+    for walk_number in 1..=WALKS {
         let mut one = Walk {
             changed: false,
+            last: walk_number == WALKS,
             between: &mut *between,
         };
         walk(&mut one)?;
@@ -138,6 +141,12 @@ fn same_entry(before: &fs::Metadata, after: &fs::Metadata) -> bool {
     before.dev() == after.dev()
         && before.ino() == after.ino()
         && before.file_type() == after.file_type()
+}
+
+/// Whether the only fault of a file can be a second name: this user's, not
+/// writable by others, and with more than one link.
+fn briefly_linked(after: &fs::Metadata, uid: u32) -> bool {
+    after.is_file() && after.nlink() > 1 && after.uid() == uid && after.mode() & 0o022 == 0
 }
 
 /// Sets the mode of the entry itself: a link is never followed.
@@ -199,9 +208,19 @@ impl Walk<'_> {
 
     /// Whether `path` is still the entry `before` described; noted when not.
     fn unchanged(&mut self, path: &Path, before: &fs::Metadata) -> Result<bool, LifecycleError> {
-        let same = look(path)?.is_some_and(|after| same_entry(before, &after));
-        self.changed |= !same;
-        Ok(same)
+        self.still(path, before).map(|after| after.is_some())
+    }
+
+    /// The entry under `path` now when it is still the one `before`
+    /// described; `None`, and noted, when not.
+    fn still(
+        &mut self,
+        path: &Path,
+        before: &fs::Metadata,
+    ) -> Result<Option<fs::Metadata>, LifecycleError> {
+        let after = look(path)?.filter(|after| same_entry(before, after));
+        self.changed |= after.is_none();
+        Ok(after)
     }
 
     fn protect(&mut self, root: &Path, uid: u32) -> Result<(), LifecycleError> {
@@ -259,16 +278,16 @@ impl Walk<'_> {
         }
     }
 
-    fn verify(&mut self, root: &Path) -> Result<(), LifecycleError> {
+    fn verify(&mut self, root: &Path, uid: u32) -> Result<(), LifecycleError> {
         let names = Self::names(root)
             .map_err(|error| LifecycleError::io(format!("read {}", root.display()), error))?;
         for path in names {
-            self.verify_entry(&path)?;
+            self.verify_entry(&path, uid)?;
         }
         Ok(())
     }
 
-    fn verify_entry(&mut self, path: &Path) -> Result<(), LifecycleError> {
+    fn verify_entry(&mut self, path: &Path, uid: u32) -> Result<(), LifecycleError> {
         let Some(before) = look(path)? else {
             self.changed = true;
             return Ok(());
@@ -277,14 +296,21 @@ impl Walk<'_> {
         let checked = orcel_platform::paths::check_migration_entry(path);
         // The check is of the entry there now; another one than before, or
         // none, says nothing about this one.
-        if !self.unchanged(path, &before)? {
+        let Some(after) = self.still(path, &before)? else {
+            return Ok(());
+        };
+        if checked.is_err() && !self.last && briefly_linked(&after, uid) {
+            // orceld writes a new file as a temp file linked to its name, and
+            // the approval ledger quarantines one by a link: the file has two
+            // names for a moment. Looked at again on the next walk.
+            self.changed = true;
             return Ok(());
         }
         checked
             .map_err(|reason| LifecycleError::state(format!("the Orcel install tree: {reason}")))?;
         if before.is_dir() {
             for child in self.enter(path, &before)?.unwrap_or_default() {
-                self.verify_entry(&child)?;
+                self.verify_entry(&child, uid)?;
             }
             Ok(())
         } else if before.is_file() {
@@ -300,7 +326,8 @@ impl Walk<'_> {
 pub fn verify_tree(root: &Path) -> Result<(), LifecycleError> {
     orcel_platform::paths::verify_existing_private_dir(root)
         .map_err(|error| LifecycleError::state(format!("the Orcel install root: {error}")))?;
-    walk_until_still(root, &mut |walk| walk.verify(root), &mut |_| {})
+    let uid = effective_uid()?;
+    walk_until_still(root, &mut |walk| walk.verify(root, uid), &mut |_| {})
 }
 
 /// Moves an oversized agent log aside (MAC-M1-07), best effort: the start
@@ -323,12 +350,7 @@ pub(crate) fn move_agent_log_aside(layout: &crate::layout::Layout) -> std::path:
 /// Parses `sw_vers -productVersion` output such as `15.8.2` into its major
 /// version.
 pub fn parse_macos_major(output: &str) -> Result<u32, LifecycleError> {
-    let text = output.trim();
-    text.split('.')
-        .next()
-        .filter(|major| !major.is_empty() && major.bytes().all(|byte| byte.is_ascii_digit()))
-        .and_then(|major| major.parse().ok())
-        .ok_or_else(|| LifecycleError::prerequisite(format!("unexpected macOS version {text:?}")))
+    crate::platform::parse_macos_version(output).map(|(_, major)| major)
 }
 
 #[cfg(target_os = "macos")]
@@ -336,7 +358,7 @@ pub use macos::{AgentTarget, MacosPlatform};
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use super::{parse_macos_major, MIN_MACOS_MAJOR};
+    use super::MIN_MACOS_MAJOR;
     use crate::launchd::{self, AgentSpec};
     use crate::layout::Layout;
     use crate::platform::Platform;
@@ -429,6 +451,28 @@ mod macos {
         }
     }
 
+    /// The macOS product version and its major version, from
+    /// `/usr/bin/sw_vers -productVersion` by absolute path. The
+    /// `SYSTEM_VERSION_COMPAT` variable is not passed on: set, it can make
+    /// macOS report a compatibility version (10.16) instead of the real one.
+    fn read_macos_version() -> Result<(String, u32), LifecycleError> {
+        let output = Command::new("/usr/bin/sw_vers")
+            .arg("-productVersion")
+            .env_remove("SYSTEM_VERSION_COMPAT")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|error| {
+                LifecycleError::prerequisite(format!("read the macOS version: {error}"))
+            })?;
+        if !output.status.success() {
+            return Err(LifecycleError::prerequisite(
+                "sw_vers could not read the macOS version",
+            ));
+        }
+        crate::platform::parse_macos_version(&String::from_utf8_lossy(&output.stdout))
+    }
+
     fn launchctl(args: &[&str]) -> Result<Output, LifecycleError> {
         Command::new(LAUNCHCTL)
             .args(args)
@@ -448,28 +492,39 @@ mod macos {
             .success())
     }
 
-    /// How long an agent may take to unload.
-    const UNLOAD: std::time::Duration = std::time::Duration::from_secs(10);
-
     /// Unloads the agent and waits until it is: `launchctl bootout` can
     /// answer before launchd is done, and a new agent of the same label
-    /// cannot be loaded until then.
-    fn bootout(label: &str) -> Result<(), LifecycleError> {
+    /// cannot be loaded until then. The wait outlasts the plist's
+    /// `ExitTimeOut` ([`launchd::UNLOAD_WAIT`]). Returns whether it was
+    /// loaded: `false` when there was nothing to unload.
+    fn bootout(label: &str) -> Result<bool, LifecycleError> {
         if !loaded(label)? {
-            return Ok(());
+            return Ok(false);
         }
         let output = launchctl(&["bootout", &format!("{}/{label}", domain()?)])?;
-        let deadline = std::time::Instant::now() + UNLOAD;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let failure = || {
+            LifecycleError::platform(launchd::unload_failure(
+                label,
+                output.status.success(),
+                &stderr,
+                &output.status.to_string(),
+            ))
+        };
+        // A bootout that failed outright is not waited for.
+        let wait = launchd::unload_may_still_finish(
+            output.status.success(),
+            output.status.code(),
+            &stderr,
+        );
+        let deadline = std::time::Instant::now() + launchd::UNLOAD_WAIT;
         while loaded(label)? {
-            if std::time::Instant::now() > deadline {
-                return Err(LifecycleError::platform(format!(
-                    "launchctl could not unload {label}: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                )));
+            if !wait || std::time::Instant::now() > deadline {
+                return Err(failure());
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Removes a leftover socket of this user; anything else there is an
@@ -493,9 +548,10 @@ mod macos {
     impl Platform for MacosPlatform {
         /// Writes the agent for the `orceld` of the active version, with the
         /// configured workspaces, and loads it in place of an earlier one.
-        fn refresh_service(&self, layout: &Layout, orceld: &Path) -> Result<(), LifecycleError> {
+        /// Returns whether an earlier agent was loaded, and so restarted.
+        fn refresh_service(&self, layout: &Layout, orceld: &Path) -> Result<bool, LifecycleError> {
             let Some((plist_dir, label, socket, extra)) = self.agent()? else {
-                return Ok(());
+                return Ok(false);
             };
             let config = crate::config::Config::load(layout)?;
             let stderr_log = super::move_agent_log_aside(layout);
@@ -509,6 +565,17 @@ mod macos {
                 environment,
             };
             let text = launchd::plist(&spec)?;
+            let plist_path = plist_dir.join(spec.plist_file_name());
+            // `launchctl bootstrap` takes the plist's path as text. Checked
+            // before anything is changed, so this refusal never unloads the agent.
+            let plist_text = plist_path
+                .to_str()
+                .ok_or_else(|| {
+                    LifecycleError::state(
+                        "the launchd agent's folder is not valid UTF-8; the agent was not unloaded",
+                    )
+                })?
+                .to_owned();
             let socket_dir = socket.parent().ok_or_else(|| {
                 LifecycleError::state("the orceld socket path has no parent folder")
             })?;
@@ -518,23 +585,49 @@ mod macos {
             std::fs::create_dir_all(&plist_dir).map_err(|error| {
                 LifecycleError::io(format!("create {}", plist_dir.display()), error)
             })?;
-            let plist_path = plist_dir.join(spec.plist_file_name());
-            bootout(&label)?;
-            remove_socket(&socket)?;
-            orcel_platform::files::write_private_atomic(&plist_path, text.as_bytes()).map_err(
-                |error| LifecycleError::io(format!("write {}", plist_path.display()), error),
-            )?;
-            let plist_text = plist_path.to_str().ok_or_else(|| {
-                LifecycleError::state("the launchd agent's folder is not valid UTF-8")
+            // Until the unload, a failure leaves the earlier agent loaded as it was.
+            let was_loaded = bootout(&label).map_err(|error| {
+                LifecycleError::new(
+                    error.kind,
+                    format!(
+                        "unloading the agent failed, so it may still be loaded with its earlier \
+                         plist: {}",
+                        error.message
+                    ),
+                )
             })?;
-            let output = launchctl(&["bootstrap", &domain()?, plist_text])?;
+            // From here on the agent is unloaded: every failure says so, and which step it was.
+            let unloaded = |step: &str, error: LifecycleError| {
+                LifecycleError::new(
+                    error.kind,
+                    format!(
+                        "the agent was unloaded and is not loaded again ({step} failed): {}",
+                        error.message
+                    ),
+                )
+            };
+            remove_socket(&socket).map_err(|error| unloaded("removing the old socket", error))?;
+            orcel_platform::files::write_private_atomic(&plist_path, text.as_bytes())
+                .map_err(|error| {
+                    LifecycleError::io(format!("write {}", plist_path.display()), error)
+                })
+                .map_err(|error| unloaded("writing the new plist", error))?;
+            let domain = domain().map_err(|error| unloaded("loading the new plist", error))?;
+            let output = launchctl(&["bootstrap", &domain, &plist_text])
+                .map_err(|error| unloaded("loading the new plist", error))?;
             if !output.status.success() {
                 return Err(LifecycleError::platform(format!(
-                    "launchctl could not load {label}: {}",
+                    "the agent was unloaded and its new plist is written, but launchctl could not \
+                     load {label}: {}",
                     String::from_utf8_lossy(&output.stderr).trim()
                 )));
             }
-            Ok(())
+            Ok(was_loaded)
+        }
+
+        /// The agent's plist carries the configured workspaces and previews.
+        fn has_service(&self) -> bool {
+            !matches!(self.agent, AgentTarget::None)
         }
 
         /// Unloads the agent, then removes its plist and socket.
@@ -593,20 +686,7 @@ mod macos {
         }
         /// macOS 15 or later, read from `/usr/bin/sw_vers` by absolute path.
         fn check_os_version(&self) -> Result<(), LifecycleError> {
-            let output = std::process::Command::new("/usr/bin/sw_vers")
-                .arg("-productVersion")
-                .stdin(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output()
-                .map_err(|error| {
-                    LifecycleError::prerequisite(format!("read the macOS version: {error}"))
-                })?;
-            if !output.status.success() {
-                return Err(LifecycleError::prerequisite(
-                    "sw_vers could not read the macOS version",
-                ));
-            }
-            let major = parse_macos_major(&String::from_utf8_lossy(&output.stdout))?;
+            let (_, major) = read_macos_version()?;
             if major < MIN_MACOS_MAJOR {
                 return Err(LifecycleError::prerequisite(format!(
                     "macOS {major} is older than the supported minimum macOS {MIN_MACOS_MAJOR}"
@@ -614,8 +694,26 @@ mod macos {
             }
             Ok(())
         }
+        fn os(&self) -> crate::per_os::Os {
+            crate::per_os::Os::MacOs
+        }
+        /// The product version from `/usr/bin/sw_vers`, as the install
+        /// check reads it.
+        fn os_version(&self) -> Result<crate::platform::OsVersion, LifecycleError> {
+            let (version, major) = read_macos_version()?;
+            Ok(crate::platform::OsVersion::MacOs { version, major })
+        }
         fn check_lifecycle_supported(&self) -> Result<(), LifecycleError> {
             Ok(())
+        }
+        /// No Full User runtime session exists on macOS (the macOS Full
+        /// User lease, MAC-M2-01, is not built), so an MCP session starts
+        /// without one: nothing is written and no session id is passed on.
+        fn begin_runtime_session(
+            &self,
+            _layout: &Layout,
+        ) -> Result<Option<crate::full_control::RuntimeSessionRecord>, LifecycleError> {
+            Ok(None)
         }
     }
 }
@@ -697,7 +795,33 @@ mod tests {
         protect_tree(&root).unwrap();
         let alias = temp_dir("unix-hardlink-alias").join("alias");
         fs::hard_link(root.join("versions/0.2.0/orceld"), alias).unwrap();
-        assert!(verify_tree(&root).is_err());
+        let error = verify_tree(&root).unwrap_err();
+        assert!(error.message.contains("hard link"), "{}", error.message);
+    }
+
+    /// orceld's `write_private_new` and the approval ledger's quarantine give
+    /// a file a second name for a moment: a walk that sees it walks again.
+    #[test]
+    fn a_file_with_a_second_name_for_a_moment_passes() {
+        let (root, log) = with_log("unix-brief-link");
+        let alias = parent("unix-brief-link-alias").join("alias");
+        let mut visits = 0;
+        walk_both(&root, false, &mut |path| {
+            if path == log {
+                visits += 1;
+                if visits == 1 {
+                    fs::hard_link(&log, &alias).unwrap();
+                } else {
+                    let _ = fs::remove_file(&alias);
+                }
+            }
+        })
+        .unwrap();
+        assert!(visits >= 2, "walked again");
+        // One that keeps its second name is refused by the last walk.
+        fs::hard_link(&log, &alias).unwrap();
+        let error = walk_both(&root, false, &mut |_| {}).unwrap_err();
+        assert!(error.message.contains("hard link"), "{}", error.message);
     }
 
     #[test]
@@ -723,7 +847,7 @@ mod tests {
                 if protect {
                     walk.protect(root, uid)
                 } else {
-                    walk.verify(root)
+                    walk.verify(root, uid)
                 }
             },
             between,
@@ -884,10 +1008,14 @@ mod tests {
                 while !stop.load(Ordering::Acquire) {
                     let record = root.join(format!("logs/record-{round}"));
                     orcel_platform::files::write_private_atomic(&record, b"x").unwrap();
+                    // As orceld's resume key: a temp file linked to its name.
+                    let created = root.join(format!("logs/created-{round}"));
+                    orcel_platform::files::write_private_new(&created, b"x").unwrap();
                     fs::rename(&log, root.join("logs/agent.log.1")).unwrap();
                     orcel_platform::files::write_private_atomic(&log, b"x").unwrap();
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     fs::remove_file(&record).unwrap();
+                    fs::remove_file(&created).unwrap();
                     round += 1;
                 }
                 round
@@ -924,5 +1052,38 @@ mod tests {
         assert!(!platform.is_avoidably_elevated().unwrap());
         platform.check_lifecycle_supported().unwrap();
         assert!(platform.windows_build().is_err());
+        // What `orcel doctor` reports: the same sw_vers reading, the whole
+        // version kept, under the parent's compatibility variable too.
+        assert_eq!(platform.os(), crate::per_os::Os::MacOs);
+        let reported = platform.os_version().unwrap();
+        let major = match &reported {
+            crate::platform::OsVersion::MacOs { version, major } => {
+                assert!(version.starts_with(&format!("{major}")), "{version}");
+                *major
+            }
+            crate::platform::OsVersion::Windows { .. } => 0,
+        };
+        assert!(major >= MIN_MACOS_MAJOR, "{reported:?}");
+        // Run again in a child with SYSTEM_VERSION_COMPAT=1 set: the version
+        // read must still be the real one.
+        const CHILD: &str = "ORCEL_TEST_VERSION_COMPAT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let compat = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "unix_install::tests::this_runner_is_a_supported_macos_and_not_root",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env("SYSTEM_VERSION_COMPAT", "1")
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&compat.stdout);
+            assert!(
+                compat.status.success() && text.contains("1 passed"),
+                "{text}\n{}",
+                String::from_utf8_lossy(&compat.stderr)
+            );
+        }
     }
 }

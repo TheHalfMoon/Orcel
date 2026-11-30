@@ -18,11 +18,10 @@ pub const INSTALL_SCHEMA: &str = "orcel-install-v1";
 /// root. On Linux only the state paths apply there (`state_dir`,
 /// `config_file`, `logs_dir`, the ledgers). On macOS the payload paths
 /// (`bin_dir`, `versions_dir`, `current.json`, `install.json`) are the same
-/// per-user install as on Windows (MAC-M1-03, [`crate::unix_install`]), but
-/// `host_platform()` still refuses `install`, `update`, `rollback` and
-/// `uninstall` there until the macOS M1 grain is activated. Until then, and on
-/// Linux, `orceld` comes from the package or tarball location instead
-/// (`commands::local_orceld`, XP-17).
+/// per-user install as on Windows (MAC-M1-03, [`crate::unix_install`]),
+/// activated by SG-000136, and `orceld` comes from its verified active
+/// version. On Linux `orceld` comes from the package or tarball location
+/// instead (`commands::local_orceld`, XP-17).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     pub root: PathBuf,
@@ -111,6 +110,14 @@ impl Layout {
     }
     pub fn health_url_file(&self) -> PathBuf {
         self.run_dir().join("tunnel-health.url")
+    }
+    /// Why `orcel-mcp-host` last refused to serve.
+    pub fn host_refusal(&self) -> PathBuf {
+        self.run_dir().join("mcp-host-refusal.json")
+    }
+    /// The id of the saved tunnel setup.
+    pub fn tunnel_setup_id(&self) -> PathBuf {
+        stores::TUNNEL_SETUP_ID.path(&self.root)
     }
     pub fn config_file(&self) -> PathBuf {
         stores::CONFIG.path(&self.root)
@@ -285,26 +292,38 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), LifecycleErro
         file_name.to_string_lossy(),
         crate::nonce()
     ));
+    write_bytes_atomic_through(path, &temp, bytes)
+}
+
+/// [`write_bytes_atomic`] through the temp file `temp`, which must not exist
+/// yet: anything already there (a file, a link, a folder) is left alone, never
+/// written through or removed, and the write fails.
+fn write_bytes_atomic_through(
+    path: &Path,
+    temp: &Path,
+    bytes: &[u8],
+) -> Result<(), LifecycleError> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(temp)
+        .map_err(|error| LifecycleError::io(format!("create {}", temp.display()), error))?;
     let result = (|| {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&temp)
-            .map_err(|error| LifecycleError::io(format!("create {}", temp.display()), error))?;
         file.write_all(bytes)
             .and_then(|()| file.sync_all())
             .map_err(|error| LifecycleError::io(format!("write {}", temp.display()), error))?;
         drop(file);
-        fs::rename(&temp, path)
+        fs::rename(temp, path)
             .map_err(|error| LifecycleError::io(format!("replace {}", path.display()), error))
     })();
+    // Only the temp file this call made is removed.
     if result.is_err() {
-        let _ = fs::remove_file(&temp);
+        let _ = fs::remove_file(temp);
     }
     result
 }
@@ -313,6 +332,35 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), LifecycleErro
 mod tests {
     use super::*;
     use crate::test_support::temp_dir;
+
+    /// The temp file is made new: one already under its name is neither
+    /// written through, nor renamed into place, nor removed.
+    #[test]
+    fn an_atomic_write_never_uses_a_temp_file_that_is_already_there() {
+        let dir = temp_dir("atomic-temp");
+        let path = dir.join("current.json");
+        let temp = dir.join(".current.json.tmp-taken");
+        fs::write(&path, b"old").unwrap();
+        fs::write(&temp, b"somebody's").unwrap();
+        let error = write_bytes_atomic_through(&path, &temp, b"new").unwrap_err();
+        assert_eq!(error.kind, crate::ErrorKind::Io, "{}", error.message);
+        assert_eq!(fs::read(&temp).unwrap(), b"somebody's");
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        #[cfg(unix)]
+        {
+            // A link there is not followed.
+            let outside = dir.join("outside");
+            let link = dir.join(".current.json.tmp-link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(write_bytes_atomic_through(&path, &link, b"new").is_err());
+            assert!(!outside.exists());
+            assert!(fs::symlink_metadata(&link).is_ok());
+        }
+        // A fresh one works.
+        write_bytes_atomic(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn destructive_guard_accepts_only_strict_descendants() {

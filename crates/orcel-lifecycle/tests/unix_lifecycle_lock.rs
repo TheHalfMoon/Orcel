@@ -17,6 +17,17 @@ fn a_state_changing_command_waits_for_the_lock() {
     let layout = Layout::from_lookup(&|name| (name == "HOME").then(|| home.clone().into()))
         .expect("the state root under this HOME");
     let lock = orcel_lifecycle::lifecycle::lock(&layout).unwrap();
+    // A command that tries the lock makes a wide lock file 0600 first, so
+    // the mode coming back proves the child reached the lock.
+    let lock_file = layout.lifecycle_lock();
+    let mode = || {
+        fs::symlink_metadata(&lock_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    fs::set_permissions(&lock_file, fs::Permissions::from_mode(0o644)).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_orcel"))
         .args(["workspace", "add", "ci"])
         .arg(&workspace)
@@ -28,7 +39,13 @@ fn a_state_changing_command_waits_for_the_lock() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_secs(2));
+    let reached = Instant::now() + Duration::from_secs(30);
+    while mode() != 0o600 && command.try_wait().unwrap().is_none() && Instant::now() < reached {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let reached_lock = mode() == 0o600;
+    // Still waiting a while after it got there.
+    std::thread::sleep(Duration::from_millis(500));
     let early = command.try_wait().unwrap();
     let saved_early = layout.config_file().exists();
     drop(lock);
@@ -41,6 +58,7 @@ fn a_state_changing_command_waits_for_the_lock() {
     }
     let output = command.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(reached_lock, "the child never reached the lock: {stderr}");
     assert!(early.is_none(), "it did not wait: {early:?} {stderr}");
     assert!(!saved_early, "it changed the configuration while waiting");
     assert!(output.status.success(), "{:?} {stderr}", output.status);

@@ -8,6 +8,39 @@ use std::path::Path;
 pub const MIN_WINDOWS_BUILD: u32 = 17_763;
 /// Minimum supported Node.js major version.
 pub const MIN_NODE_MAJOR: u64 = 20;
+/// The macOS release the install supports at least: MAC-M1-01's deployment
+/// target and the floor `MACOS_M0_READINESS.md` section 4 records (macOS 15
+/// Sequoia, Apple silicon).
+pub const MIN_MACOS_MAJOR: u32 = 15;
+
+/// The running OS's version as a platform read it, for `orcel doctor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OsVersion {
+    /// The Windows build number (`RtlGetVersion`).
+    Windows { build: u32 },
+    /// The macOS product version (`sw_vers -productVersion`, such as
+    /// `15.8.2`) and its major version.
+    MacOs { version: String, major: u32 },
+}
+
+/// Parses `sw_vers -productVersion` output such as `15.8.2`: digits and
+/// dots only, no empty part. Returns the trimmed text and its major version.
+pub fn parse_macos_version(output: &str) -> Result<(String, u32), LifecycleError> {
+    let text = output.trim();
+    let wellformed = !text.is_empty()
+        && text
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
+    let major = text
+        .split('.')
+        .next()
+        .filter(|_| wellformed)
+        .and_then(|major| major.parse().ok())
+        .ok_or_else(|| {
+            LifecycleError::prerequisite(format!("unexpected macOS version {text:?}"))
+        })?;
+    Ok((text.to_owned(), major))
+}
 
 pub trait Platform {
     /// Windows build number of the running OS.
@@ -54,19 +87,52 @@ pub trait Platform {
     fn check_lifecycle_supported(&self) -> Result<(), LifecycleError> {
         self.windows_build().map(|_| ())
     }
+    /// The OS family these host operations are for, which picks the words
+    /// `orcel doctor` uses. The default is Windows; macOS overrides it.
+    fn os(&self) -> crate::per_os::Os {
+        crate::per_os::Os::Windows
+    }
+    /// The running OS's version, read from the OS. The default is the
+    /// Windows build, which fails off Windows; macOS overrides it.
+    fn os_version(&self) -> Result<OsVersion, LifecycleError> {
+        self.windows_build()
+            .map(|build| OsVersion::Windows { build })
+    }
     /// Points the per-user service that starts `orceld` on demand at
-    /// `orceld`, the active version's, and loads it. The default is none
-    /// (Windows); macOS writes its launchd agent (MAC-M1-07).
+    /// `orceld`, the active version's, and loads it. Returns whether an
+    /// earlier service was loaded, and so was unloaded first (a restart),
+    /// rather than loaded where none was. The default is none (Windows), and
+    /// returns `false`; macOS writes its launchd agent (MAC-M1-07).
     fn refresh_service(
         &self,
         _layout: &crate::layout::Layout,
         _orceld: &Path,
-    ) -> Result<(), LifecycleError> {
-        Ok(())
+    ) -> Result<bool, LifecycleError> {
+        Ok(false)
     }
     /// Unloads and removes that service; returns the files it removed.
     fn remove_service(&self) -> Result<Vec<std::path::PathBuf>, LifecycleError> {
         Ok(Vec::new())
+    }
+    /// Whether [`Platform::refresh_service`] writes a service that carries
+    /// the configuration, so a configuration change must rewrite it. The
+    /// default is none (Windows); macOS's launchd agent does.
+    fn has_service(&self) -> bool {
+        false
+    }
+    /// Opens the Full User runtime session (SG-000095) that one MCP session
+    /// (`orcel mcp stdio` or `serve`) binds, or `None` where this OS has no
+    /// such session. The default is the Windows session
+    /// ([`crate::full_control::begin_runtime_session`]), which fails off
+    /// Windows. macOS has none until its Full User lease exists
+    /// (MAC-M2-01), so its MCP sessions start without one and never claim
+    /// one: every Full User tool then refuses with the typed error it gives
+    /// without a lease.
+    fn begin_runtime_session(
+        &self,
+        layout: &crate::layout::Layout,
+    ) -> Result<Option<crate::full_control::RuntimeSessionRecord>, LifecycleError> {
+        crate::full_control::begin_runtime_session(layout).map(Some)
     }
 }
 
@@ -890,5 +956,27 @@ mod tests {
             let sddl = format!("D:PAI(A;OICI;FA;;;LA)(A;OICI;FA;;;{alias})");
             assert!(check_sddl(&sddl, &tokens, true).is_err(), "{alias}");
         }
+    }
+
+    #[test]
+    fn macos_versions_parse_strictly_and_keep_the_whole_version() {
+        assert_eq!(
+            parse_macos_version("15.8.2\n").unwrap(),
+            ("15.8.2".to_owned(), 15)
+        );
+        assert_eq!(parse_macos_version("26").unwrap(), ("26".to_owned(), 26));
+        for bad in [
+            "",
+            "x.1",
+            "-15.0",
+            " .1",
+            "15..1",
+            "15.1.",
+            "15.1 beta",
+            "15\u{1b}[0m",
+        ] {
+            assert!(parse_macos_version(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(MIN_MACOS_MAJOR, 15);
     }
 }

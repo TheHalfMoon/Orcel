@@ -91,9 +91,10 @@ The per-component view (state, commits, tests, limitations, blockers) is in
 | SG-000132 authority service, engineering only, **nothing installed; founder run pending**: slice 1 service, slice 2 enrollment, grants and service-issued Full Access (OB-08), the hardened native installer with its CI install E2E (post-merge main run 44318446161: `Authority service artifact`, including attestation and the runbook's `gh attestation verify`, and `Authority install E2E` passed), WP1-10 slices 3 to 7 (dispatcher and service-made jobs, fc-worker process and Git, nested `.git` refusal, desktop input host in a lease-lifetime job with handle acknowledgement, the calling client at the desktop check, SG-000036 bounded execution through the dispatcher). The installed-service rows stay UNVERIFIED (founder run) | #808 → `47c8fc42`, #809 → `909453f7`, #816 → `7a8b7c8e`, #823 → `7114c2ee`, #824 → `f7f6a1a5`, #825 → `b896ce37`, #826 → `79fae183`, #827 → `08fab6e0`, #828 → `f22247a3` |
 | SG-000132 Full Control tool surface, engineering only, **nothing installed; founder runs pending**: the founder's decision of 2026-11-19 (option B), recorded as the SG-000132 amendment "SG-000132 amendment: Full Control file writes covered by the lease, and the fc_* tool surface" with the brief `prep/FC_TOOL_SURFACE_OPTIONS.md`; slice 8, orceld's `fc.fs`, `fc.process`, `fc.git` and `fc.status` request capabilities (file writes and `mkdir` covered by the lease, programs and Git changes asking on every call through the Windows dialog, remote refused before dispatch); slice 9, the 14 local-only `fc_*` MCP tools; `mkdir` relative to its checked parent's handle. Also the ledger and readiness refreshes | #829 → `5cfdd9d8`, #830 → `66bc7da0`, #831 → `bd32ce9d`, #832 → `3c8481ee`, #833 → `fc4c8ec8` |
 | SG-000132 WP1-14 standing approvals, engineering only, **nothing installed; founder runs pending** (they wait for the indicator, WP1-12): issued with their lease through the grant gate, runs covered only for programs pinned by contents and file, and refused (`INDICATOR_UNAVAILABLE`) until the indicator's heartbeat exists, so none is issued or used today (`prep/SG132_SLICE10.md`) | #844 → `11978921` |
-| macOS M1 engineering, **inert until founder approval 1** (`prep/MACOS_M0_READINESS.md`; `host_platform()` not switched): deployment target 15.0 and a macOS 15 leg, per-OS `orceld` and presence wording, per-user install, launchd agent, CLI emergency revoke, activation preparation | #834 → `babe2ef1`, #835 → `2d22db12`, #839 → `2fabe4d3`, #840 → `b914f762`, #841 → `baa87616` |
+| macOS M1 engineering (`prep/MACOS_M0_READINESS.md`): deployment target 15.0 and a macOS 15 leg, per-OS `orceld` and presence wording, per-user install, launchd agent, CLI emergency revoke, activation preparation. Founder approval 1 was given on 2026-11-23 ("Yes, after fixes merge"); the switch is the SG-000136 activation PR (branch `macos/m1-activation`), an unsigned, not notarized developer install with no Full User lease | #834 → `babe2ef1`, #835 → `2d22db12`, #839 → `2fabe4d3`, #840 → `b914f762`, #841 → `baa87616` |
 | SG-000135 Orcel Browser, engineering under scripted consent, **founder runs pending**: activation and B0 inventory, B1 takeover state machine, OB-01/OB-02 broker and local `browser_full`, OB-03 screenshots and tabs, OB-04 Shadow and Visible modes with persistent profiles, OB-05 evidence receipts on the audit chain, OB-06 human takeover (3000 ms quiet), OB-07 challenge handoff (never bypass), OB-07b sign-in stays the person's and agent-facing URLs sanitized. OB-09 remote `browser_full` (orceld gating and the remote profile through the ChatGPT tunnel only; the real ChatGPT run is UNVERIFIED (founder run)), SH-2 switch between Shadow and Visible, `browser_structured` through the broker; OB-10 not started | #800, #801, #802, #803, #806, #807, #818, #817, #810, #820 → `7ad1ac77`, #821 → `9cb83e07`, #822 → `6004e52e`, #836 → `a33e784e`, #838 → `7e2cd674`, #842 → `03c638e5`, #843 → `1ca2cfd4` (per-PR commits in `COMPLETION_LEDGER.md`) |
 | Chromium 157 qualified for the browser worker (A10), after the Windows runner image moved to it | #819 → `38551823` |
+| Chromium 158 qualified for the browser worker (A10), after the Windows runner image moved to it | #863 → `3944fc81` |
 | Inert donor transplants, denied by default or not wired: W2-01 HCU semantic refs, W2-02 Agent S planner, W2-03 Stagehand outline and extract, REA P-1 `orcel-search`; transplant ledgers | #795, #798, #797, #792, #791, #793 |
 | Design handoff contract and validator; the Design System v1 package added at status `review` (**not approved**; nothing integrated) | #812 → `6f31f0f1`, #814 → `068b51f0` |
 | CI flake fixes: Control Room native shell probe waits for its counters (#805); `native_qualify` ignores PID-reuse orphans such as `vctip.exe` (#815) | #805 → `d1d28d1d`, #815 → `9083f742` |
@@ -188,7 +189,7 @@ Merged 2026-11-22 to 2026-11-23, after #832 (main `11978921` at #844):
   tunnel only), #842 (SH-2 mode switch), #843 (`browser_structured` through the broker).
   Founder runs pending; the real ChatGPT run is UNVERIFIED (founder run). Founder
   decision 2026-11-23: no Full Access lease covers a remote session (section 4).
-- macOS M1, inert until founder approval 1: #834, #835, #839, #840, #841.
+- macOS M1, inert until founder approval 1 (given 2026-11-23, "Yes, after fixes merge"; activated by SG-000136 in a later PR): #834, #835, #839, #840, #841.
 - Dependencies: #837 (url 2.5.9, RUSTSEC-2026-0592).
 - Open (2026-11-23): #811, #785, #342 and #328.
 
@@ -310,8 +311,12 @@ those. Orcel itself stays public.
    `verified` means, so they need adopting first. Then #438: a browser loop on CI shows about 40 s of slowdown during a
    `StorSvc` or VSS burst after a Defender update, in 3 of 3 runs, gone in the 2 runs with `StorSvc`
    stopped and the update running, but with no navigation timeout in any of them, so its link to
-   this issue is unproven. Compare `MACHINE` lines at the next real timeout. Don't change Windows
-   services on a person's machine for this. Then #649 when its evidence first prints, #653 by comparing supervisor logs if it recurs,
+   this issue is unproven. In the 4 failed Windows Node jobs read since 2026-11-07 the first timeout came
+   41 to 59 s after `VSSVC` appeared, but `VSSVC` also came in jobs without one, and disk was not
+   measured then. Until 2026-12-22 that job stops `StorSvc` on its GitHub-hosted runner in runs with an
+   even number, against the odd ones as a control, and samples disk latency; compare the arms, write the
+   result on #438 and remove the step by then. Compare `MACHINE` lines at the next real timeout.
+   Don't change Windows services on a person's machine for this. Then #649 when its evidence first prints, #653 by comparing supervisor logs if it recurs,
    and #655 (uninstall's lists miss some state). A cgroup the engine cannot leave stays open: B9c shows Landlock alone
    doesn't do it (an inherited descriptor, `clone3` and the user bus all get past it),
    and refusing `clone3` needs a real engine to test against, which waits on activation.

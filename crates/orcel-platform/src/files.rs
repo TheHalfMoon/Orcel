@@ -285,13 +285,43 @@ pub fn create_private_dir_new(path: &Path) -> io::Result<()> {
 /// open descriptor. On Windows its DACL must admit nobody but the user,
 /// `SYSTEM` and Administrators. Anything else is refused with
 /// [`io::ErrorKind::PermissionDenied`].
+///
+/// On Unix the open does not wait for a FIFO (`O_NONBLOCK`): one that nobody
+/// reads fails at once (`ENXIO`), one that somebody reads is refused as not a
+/// regular file. The flag is taken off again once the file is known to be a
+/// regular file.
 pub fn open_private_append(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     owner_only(&mut options);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
     let file = options.open(path)?;
     tighten_existing(path, &file)?;
+    #[cfg(unix)]
+    blocking(&file)?;
     Ok(file)
+}
+
+/// Takes `O_NONBLOCK` off an open file.
+#[cfg(unix)]
+fn blocking(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is open for as long as `file` is borrowed; F_GETFL takes no
+    // further argument and touches no memory.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: as above; F_SETFL takes an int of status flags.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -761,6 +791,46 @@ mod tests {
         std::os::unix::fs::symlink(&victim, &path).expect("link");
         assert!(open_private_append(&path).is_err());
         assert_eq!(std::fs::read(&victim).expect("victim"), b"keep");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A FIFO under the name never holds the open, whether somebody reads it
+    /// or not, and a regular file is left blocking for its writes.
+    #[cfg(unix)]
+    #[test]
+    fn an_append_target_that_is_a_fifo_fails_at_once() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = sandbox("append-fifo");
+        let path = dir.join("lifecycle.log");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        // In a thread, so a regression fails the test instead of hanging it.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let target = path.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(open_private_append(&target).map(|_| ()));
+        });
+        let unread = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the open waited for a reader");
+        assert!(unread.is_err());
+        // With a reader the open succeeds and the FIFO is refused.
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .expect("reader");
+        let read = open_private_append(&path).map(|_| ()).unwrap_err();
+        assert_eq!(read.kind(), io::ErrorKind::PermissionDenied, "{read}");
+        drop(reader);
+        let file = open_private_append(&dir.join("plain.log")).expect("plain");
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor is open while `file` lives.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0 && flags & libc::O_NONBLOCK == 0, "{flags}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

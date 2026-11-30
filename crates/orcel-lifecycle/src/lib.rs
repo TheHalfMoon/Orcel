@@ -33,6 +33,9 @@ pub mod tunnel_route;
 pub mod unix_install;
 #[cfg(unix)]
 pub mod unix_lock;
+// Compiled on every OS so its decisions are tested on Windows too.
+#[cfg_attr(not(unix), allow(dead_code))]
+mod unix_lock_rules;
 pub mod update;
 pub mod version;
 
@@ -136,32 +139,36 @@ pub fn nonce() -> String {
     )
 }
 
-/// Why the per-user install is refused on this OS.
-#[cfg(not(windows))]
-const UNSUPPORTED: &str = if cfg!(target_os = "macos") {
-    "the Orcel per-user install is not activated on macOS in this build (it waits for the founder's activation of the macOS M1 grain); this unsigned development build refuses install, verify and the commands that need a verified install"
-} else {
-    "Orcel installation is supported on Windows only"
-};
+/// Why the per-user install is refused on this OS (neither Windows nor
+/// macOS).
+#[cfg(all(not(windows), not(target_os = "macos")))]
+const UNSUPPORTED: &str = "Orcel installation is supported on Windows and macOS only";
 
-/// The host platform for the running build. Installation is supported on
-/// Windows only; elsewhere every host query fails closed. On macOS the
-/// per-user install exists (`unix_install::MacosPlatform`) but is not
-/// returned here until the founder activates the macOS M1 grain.
+/// The host platform for the running build. On Windows, the Windows
+/// per-user install. On macOS, the per-user install under
+/// `~/Library/Application Support/Orcel` with its launchd agent
+/// (`unix_install::MacosPlatform`), activated by the founder's approval of
+/// the macOS M1 grain (SG-000136): an unsigned, not notarized development
+/// build. Elsewhere every host query fails closed.
 #[cfg(windows)]
 pub fn host_platform() -> Box<dyn platform::Platform> {
     Box::new(platform::WindowsPlatform::default())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn host_platform() -> Box<dyn platform::Platform> {
+    Box::new(unix_install::MacosPlatform::default())
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn host_platform() -> Box<dyn platform::Platform> {
     Box::new(UnsupportedPlatform)
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 struct UnsupportedPlatform;
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 impl platform::Platform for UnsupportedPlatform {
     fn windows_build(&self) -> Result<u32, LifecycleError> {
         Err(LifecycleError::prerequisite(UNSUPPORTED))
@@ -200,6 +207,9 @@ impl platform::Platform for UnsupportedPlatform {
     }
     fn node_version(&self, node: &std::path::Path) -> Result<version::Version, LifecycleError> {
         platform::run_node_version(node)
+    }
+    fn os(&self) -> per_os::Os {
+        per_os::Os::CURRENT
     }
 }
 
@@ -278,6 +288,20 @@ pub(crate) mod test_support {
         pub protected: RefCell<Vec<PathBuf>>,
         pub start_menu: RefCell<Option<PathBuf>>,
         pub start_menu_fails: bool,
+        /// The OS whose words and version check apply (Windows by default).
+        pub os: crate::per_os::Os,
+        /// What `sw_vers -productVersion` says when `os` is macOS.
+        pub macos_version: String,
+        /// Whether this double has a service that carries the configuration
+        /// (the macOS launchd agent), and the `orceld` paths it was pointed at.
+        pub service: bool,
+        pub refreshed: RefCell<Vec<PathBuf>>,
+        /// Whether that service is loaded: every refresh loads it, and a test
+        /// clears it to stand for an agent that was not loaded.
+        pub service_loaded: std::cell::Cell<bool>,
+        /// What `begin_runtime_session` returns instead of the real (Windows)
+        /// session: `None` keeps the trait's default.
+        pub runtime_session: Option<Option<crate::full_control::RuntimeSessionRecord>>,
     }
 
     impl Default for FakePlatform {
@@ -291,6 +315,12 @@ pub(crate) mod test_support {
                 protected: RefCell::new(Vec::new()),
                 start_menu: RefCell::new(None),
                 start_menu_fails: false,
+                os: crate::per_os::Os::Windows,
+                macos_version: "15.8.2".into(),
+                service: false,
+                refreshed: RefCell::new(Vec::new()),
+                service_loaded: std::cell::Cell::new(false),
+                runtime_session: None,
             }
         }
     }
@@ -362,6 +392,39 @@ pub(crate) mod test_support {
         }
         fn node_version(&self, _node: &Path) -> Result<Version, LifecycleError> {
             Version::parse(&format!("{}.0.0", self.node_major))
+        }
+        fn os(&self) -> crate::per_os::Os {
+            self.os
+        }
+        fn has_service(&self) -> bool {
+            self.service
+        }
+        fn begin_runtime_session(
+            &self,
+            layout: &crate::layout::Layout,
+        ) -> Result<Option<crate::full_control::RuntimeSessionRecord>, LifecycleError> {
+            match &self.runtime_session {
+                Some(session) => Ok(session.clone()),
+                None => crate::full_control::begin_runtime_session(layout).map(Some),
+            }
+        }
+        fn refresh_service(
+            &self,
+            _layout: &crate::layout::Layout,
+            orceld: &Path,
+        ) -> Result<bool, LifecycleError> {
+            self.refreshed.borrow_mut().push(orceld.to_path_buf());
+            Ok(self.service_loaded.replace(true))
+        }
+        fn os_version(&self) -> Result<crate::platform::OsVersion, LifecycleError> {
+            use crate::platform::OsVersion;
+            match self.os {
+                crate::per_os::Os::MacOs => {
+                    crate::platform::parse_macos_version(&self.macos_version)
+                        .map(|(version, major)| OsVersion::MacOs { version, major })
+                }
+                _ => Ok(OsVersion::Windows { build: self.build }),
+            }
         }
     }
 }

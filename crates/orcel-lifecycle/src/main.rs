@@ -36,7 +36,9 @@ Configuration:
   orcel tunnel setup --client <tunnel-client.exe> --tunnel-id <tunnel_...> [--key-file <path>] [--profile core|browser_full]
       Configure the official OpenAI tunnel client. Without --key-file the runtime key
       is read from a hidden console prompt. The key is stored owner-only and passed to
-      the tunnel client by file reference; it is never printed or logged.
+      the tunnel client by file reference; it is never printed or logged. Needs a
+      workspace; changing the tunnel id or profile also needs a working orceld (its
+      audit chain included), to end the old route's leases. {setup_while_running}
   orcel tunnel show                       Show the tunnel configuration (never the key).
   orcel tunnel allow [--workspaces <a,b>] [--scopes <s,...>] [--minutes <1-15>] [--read-mode <m>]
       Allow one finite ChatGPT tunnel session (Windows Hello). Tunnel clients see only
@@ -162,6 +164,88 @@ Optional web search (off until a provider is enabled in ORCEL_SEARCH_PROVIDERS_J
 Every command accepts --json for machine-readable output.
 ";
 
+/// The help on macOS: the commands as they are there.
+const MACOS_HELP: &str = "\
+Orcel - Computer Orchestration & Trusted Runtime Access
+
+Install and maintenance:
+  orcel install [--source <release-dir>] [--node <node>]
+      Install or repair the per-user install under ~/Library/Application Support/Orcel.
+      The release directory defaults to the directory containing this orcel. Every
+      payload file is verified against manifest.json before anything is copied. Orcel
+      never edits your shell's PATH: run its bin/orcel by its full path, or add that
+      folder to PATH yourself. Administrator rights are not required; running as root
+      is refused.
+  orcel uninstall [--purge-data --yes]
+      Remove the launchd agent, binaries and the version pointer. Configuration, secrets,
+      logs, and audit/approval/trust history are kept unless --purge-data --yes is given.
+      A purge removes everything Orcel keeps in ~/Library/Application Support/Orcel except
+      that folder and its lifecycle.lock, which you can delete when no Orcel command runs.
+      Workspaces are never touched.
+  orcel self-check
+      Verify the install: every payload file against its manifest, the version pointer,
+      the bin/orcel copy and the folder's owner-only permissions. Exits non-zero when
+      anything fails. `orcel update` runs it with the new version and restores the
+      earlier version if it fails.
+  orcel version
+      Show this CLI version and the installed and previous versions.
+
+Configuration:
+  orcel workspace add <id> <directory>    Add a workspace the agent may use.
+  orcel workspace remove <id>             Remove a workspace from configuration.
+      Adding or removing one rewrites the launchd agent and restarts it, so an orceld
+      it starts has the new list; the restart ends any connection it was serving.
+  orcel workspace list                    List workspaces and their trust state.
+  orcel workspace trust <id>              Grant workspace trust (Touch ID or your password).
+  orcel workspace untrust <id>            Revoke workspace trust (Touch ID or your password).
+
+Updates:
+  orcel update --source <release-dir> [--check] [--allow-downgrade] [--reinstall]
+      Verify a downloaded release and switch to it. Orcel never downloads or checks
+      for updates itself; get releases from the project's GitHub Releases page. If the
+      new version fails its own integrity check, the previous version is restored
+      automatically.
+  orcel rollback                          Switch back to the retained previous version.
+
+Diagnostics:
+  orcel doctor                            Run diagnostics; exits non-zero on failures.
+
+Local MCP (no tunnel required):
+  orcel mcp stdio                         Run the authoritative MCP server over stdio
+      for local AI clients (Claude Desktop, Codex, Mistral Vibe Code, generic
+      MCP clients). Uses the active verified install with the sanitized
+      environment. Standard output stays the MCP channel.
+  orcel mcp serve [--port <1-65535>]      Serve the same MCP server over loopback
+      Streamable HTTP at http://127.0.0.1:<port>/mcp (ephemeral port by
+      default). Requires ORCEL_LOOPBACK_TOKEN of at least 32 characters in
+      the environment. Binds 127.0.0.1 only and never opens a LAN port.
+
+Approvals (STRONG ones use Touch ID or your password, through LocalAuthentication):
+  orcel approvals [--limit <n>]           Show recent approval decisions.
+  orcel approvals previews [content|sizes]
+      Show or save what approval prompts show of the content they approve:
+      a short preview hidden when it looks like a credential (content, the
+      default), or sizes only. Applies to sessions started afterwards. A change
+      rewrites the launchd agent and restarts it, which ends any connection it
+      was serving.
+  orcel approvals recover                 Quarantine an approval ledger that fails
+                                          verification and start a new one.
+  orcel emergency-revoke                  Invalidate all pending approvals and every
+      remote session lease (Touch ID or your password).
+
+Not supported on macOS yet (these refuse before they read or create anything):
+  orcel start, stop, status, supervise and tunnel refuse: the ChatGPT tunnel and its
+      supervised client run on Windows only for now.
+  orcel app refuses: the Orcel desktop app is on Windows only for now.
+  orcel remote refuses: remote sessions through a relay are not part of the macOS
+      install yet.
+  orcel exec, search, audit and state refuse: they are not part of the macOS install yet.
+  orcel full-control, authority and browser refuse: Full User desktop control and the
+      Orcel authority service that grants its leases are Windows only for now.
+
+Every command accepts --json for machine-readable output.
+";
+
 mod authority_commands;
 mod commands;
 
@@ -218,6 +302,20 @@ fn main() {
         command,
         rest: raw.collect(),
     };
+    // A command this OS doesn't support yet (on macOS: the tunnel, its
+    // supervisor and the app) is refused before it reads or locks anything.
+    if let Some(refusal) = orcel_lifecycle::per_os::Os::CURRENT.unsupported_command(&args.command) {
+        let error = LifecycleError::platform(refusal);
+        if args.rest.iter().any(|arg| arg == "--json") {
+            println!(
+                "{}",
+                json!({"ok": false, "error": {"kind": error.kind, "message": error.message}})
+            );
+        } else {
+            eprintln!("orcel: {}", error.message);
+        }
+        std::process::exit(error.kind.exit_code());
+    }
     if args.command == "supervise" {
         let code = match Layout::for_current_user() {
             Ok(layout) => orcel_lifecycle::lifecycle::supervise(&layout),
@@ -302,6 +400,20 @@ pub(crate) struct Output {
     pub(crate) json: serde_json::Value,
 }
 
+/// The help text, with this OS's words where they differ.
+fn help() -> String {
+    help_for(orcel_lifecycle::per_os::Os::CURRENT)
+}
+
+/// The help on `os`: macOS has its own, every other OS the Windows text with
+/// that OS's tunnel words (unchanged).
+fn help_for(os: orcel_lifecycle::per_os::Os) -> String {
+    if os == orcel_lifecycle::per_os::Os::MacOs {
+        return MACOS_HELP.to_owned();
+    }
+    HELP.replace("{setup_while_running}", os.setup_while_running())
+}
+
 /// The action as `Args::positional` reads it: the first argument not starting with `--`.
 fn action_of(rest: &[String]) -> Option<&str> {
     rest.iter()
@@ -316,7 +428,28 @@ fn action_of(rest: &[String]) -> Option<&str> {
 ///   revoke is refused (`full_control_store::grant_local_at_epoch`);
 /// - listing workspaces, which only reads (see below).
 fn holds_lifecycle_lock(command: &str, rest: &[String]) -> bool {
+    holds_lifecycle_lock_on(orcel_lifecycle::per_os::Os::CURRENT, command, rest)
+}
+
+/// [`holds_lifecycle_lock`] on `os`. On macOS, saving the approval previews
+/// also rewrites and reloads the launchd agent (its plist carries them), so
+/// `approvals previews` holds the lock there, as a workspace change does;
+/// elsewhere it does not, as before.
+fn holds_lifecycle_lock_on(
+    os: orcel_lifecycle::per_os::Os,
+    command: &str,
+    rest: &[String],
+) -> bool {
     let action = action_of(rest);
+    // `commands::approvals` takes `previews` wherever it stands (`Args::flag`), so the lock
+    // does too: `orcel approvals sizes previews` saves the previews as surely as
+    // `orcel approvals previews sizes`.
+    if os == orcel_lifecycle::per_os::Os::MacOs
+        && command == "approvals"
+        && rest.iter().any(|arg| arg == "previews")
+    {
+        return true;
+    }
     // SG-000132 slice 2: with the authority service installed, a grant
     // waits on the person (unlock, confirmation, Hello) in the service, not
     // on this install's state, so it does not hold the lock either.
@@ -377,8 +510,8 @@ fn run(args: &mut Args, json_output: bool) -> Result<Output, LifecycleError> {
             args.finish()?;
             Ok(Output {
                 exit_code: 0,
-                human: HELP.into(),
-                json: json!({"ok": true, "help": HELP}),
+                human: help(),
+                json: json!({"ok": true, "help": help()}),
             })
         }
         "install" => install(args),
@@ -439,7 +572,7 @@ fn install(args: &mut Args) -> Result<Output, LifecycleError> {
             "  PATH: the Orcel bin directory is on your user PATH (open a new terminal)\n",
         );
     } else {
-        human.push_str("  PATH: not modified\n");
+        human.push_str(&orcel_lifecycle::per_os::Os::CURRENT.path_not_modified(&report.cli));
     }
     if report.start_menu_added {
         human.push_str("  Start Menu: Orcel opens the app\n");
@@ -451,8 +584,9 @@ fn install(args: &mut Args) -> Result<Output, LifecycleError> {
         ));
     }
     let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
-    let other = std::env::var_os("PATH")
-        .and_then(|path| earlier_on_path(&layout.bin_dir(), &path, &pathext));
+    let names = orcel_lifecycle::per_os::Os::CURRENT.cli_names_on_path(&pathext);
+    let other =
+        std::env::var_os("PATH").and_then(|path| earlier_on_path(&layout.bin_dir(), &path, &names));
     if let Some(other) = other {
         human.push_str(&format!(
             "  Note: {} comes first on this terminal's PATH, so `orcel` runs that copy. If it's an \
@@ -491,20 +625,15 @@ fn install(args: &mut Args) -> Result<Output, LifecycleError> {
 }
 
 /// The first `orcel` command on this process's PATH, when it isn't the installed one in `bin`.
-/// Folders are compared as the file system resolves them, so another spelling of `bin` (a short
-/// name, `..`, a junction) isn't mistaken for a different copy.
+/// `names` are the file names that run it from a PATH folder on this OS
+/// ([`orcel_lifecycle::per_os::Os::cli_names_on_path`]). Folders are compared as the file system
+/// resolves them, so another spelling of `bin` (a short name, `..`, a junction) isn't mistaken
+/// for a different copy.
 fn earlier_on_path(
     bin: &std::path::Path,
     path: &std::ffi::OsStr,
-    pathext: &str,
+    names: &[String],
 ) -> Option<PathBuf> {
-    // PowerShell also runs scripts by name.
-    let names: Vec<String> = pathext
-        .split(';')
-        .filter(|ext| !ext.is_empty())
-        .chain([".ps1"])
-        .map(|ext| format!("orcel{}", ext.to_ascii_lowercase()))
-        .collect();
     let bin = std::fs::canonicalize(bin).ok()?;
     std::env::split_paths(path)
         .filter(|dir| dir.is_absolute())
@@ -519,8 +648,9 @@ fn earlier_on_path(
 }
 
 fn default_release_dir() -> Result<PathBuf, LifecycleError> {
-    let exe =
-        std::env::current_exe().map_err(|error| LifecycleError::io("locate orcel.exe", error))?;
+    let cli = orcel_lifecycle::per_os::cli_file_name();
+    let exe = std::env::current_exe()
+        .map_err(|error| LifecycleError::io(format!("locate {cli}"), error))?;
     let dir = exe
         .parent()
         .ok_or_else(|| LifecycleError::usage("pass --source <release-dir>"))?
@@ -528,9 +658,9 @@ fn default_release_dir() -> Result<PathBuf, LifecycleError> {
     if dir.join(MANIFEST_FILE).is_file() {
         Ok(dir)
     } else {
-        Err(LifecycleError::usage(
-            "no manifest.json next to orcel.exe; pass --source <release-dir>",
-        ))
+        Err(LifecycleError::usage(format!(
+            "no manifest.json next to {cli}; pass --source <release-dir>"
+        )))
     }
 }
 
@@ -561,15 +691,19 @@ fn uninstall(args: &mut Args) -> Result<Output, LifecycleError> {
     }
     let layout = Layout::for_current_user()?;
     let mut human = String::new();
-    if layout.supervisor_record().exists() {
-        let stopped = orcel_lifecycle::lifecycle::stop(&layout, std::time::Duration::from_secs(20))
+    let stopped =
+        orcel_lifecycle::lifecycle::stop_if_observed(&layout, std::time::Duration::from_secs(20))
             .map_err(|error| {
-                LifecycleError::conflict(format!(
-                    "Orcel could not be stopped, so nothing was uninstalled: {}",
-                    error.message
-                ))
-            })?;
-        human.push_str(&format!("Stopped Orcel first: {}.\n", stopped.detail));
+            LifecycleError::conflict(format!(
+                "Orcel could not be stopped, so nothing was uninstalled: {}",
+                error.message
+            ))
+        })?;
+    if let Some(stopped) = stopped {
+        human.push_str(&format!(
+            "Stopped Orcel first: {}.\n",
+            stopped.report.detail
+        ));
     }
     let platform = host_platform();
     let installer = Installer::new(layout, platform.as_ref());
@@ -607,7 +741,8 @@ fn uninstall(args: &mut Args) -> Result<Output, LifecycleError> {
     }
     if let Some(relocated) = &report.relocated_cli {
         human.push_str(&format!(
-            "  The running orcel.exe was moved to {} for OS temp cleanup\n",
+            "  The running {} was moved to {} for OS temp cleanup\n",
+            orcel_lifecycle::per_os::cli_file_name(),
             relocated.display()
         ));
     }
@@ -692,8 +827,113 @@ mod tests {
         assert!(!checks_legacy_gate("stop", &rest(&[])));
         assert!(!checks_legacy_gate("status", &rest(&[])));
         assert!(!holds_lifecycle_lock("status", &rest(&[])));
+        // SG-000135 OB-09: the help says this OS's words, and no placeholder. macOS has its own
+        // help, which lists the tunnel commands as not supported.
+        let os = orcel_lifecycle::per_os::Os::CURRENT;
+        if os != orcel_lifecycle::per_os::Os::MacOs {
+            assert!(super::help().contains(os.setup_while_running()));
+        }
+        assert!(!super::help().contains('{'));
+        // SG-000135 OB-09: a setup and a start, stop or update never overlap.
+        for command in ["start", "stop", "tunnel", "update", "rollback"] {
+            assert!(holds_lifecycle_lock(command, &rest(&[])), "{command}");
+        }
+        assert!(holds_lifecycle_lock("tunnel", &rest(&["setup"])));
+        assert!(holds_lifecycle_lock("tunnel", &rest(&["allow"])));
+        // Saving the previews rewrites the launchd agent on macOS, under the lock; nowhere
+        // else does it take the lock.
+        use orcel_lifecycle::per_os::Os;
+        for os in [Os::Windows, Os::MacOs, Os::Linux] {
+            // Both spellings the parser accepts, as `commands::approvals` reads `previews`
+            // anywhere in the arguments.
+            for spelling in [
+                &["previews", "sizes"][..],
+                &["sizes", "previews"],
+                &["--json", "content", "previews"],
+            ] {
+                let previews = rest(spelling);
+                assert_eq!(
+                    super::holds_lifecycle_lock_on(os, "approvals", &previews),
+                    os == Os::MacOs,
+                    "{os:?} {spelling:?}"
+                );
+            }
+            assert!(!super::holds_lifecycle_lock_on(os, "approvals", &rest(&[])));
+            assert!(!super::holds_lifecycle_lock_on(
+                os,
+                "approvals",
+                &rest(&["--limit", "5"])
+            ));
+            assert!(super::holds_lifecycle_lock_on(
+                os,
+                "workspace",
+                &rest(&["add", "a", "b"])
+            ));
+        }
     }
     use std::fs;
+
+    /// The Windows help is byte for byte the text before macOS had its own (SHA-256 pinned),
+    /// and Linux keeps the Windows text with its own tunnel words.
+    #[test]
+    fn the_windows_help_is_unchanged() {
+        use orcel_lifecycle::per_os::Os;
+        let windows = super::help_for(Os::Windows);
+        assert_eq!(
+            orcel_lifecycle::manifest::sha256_bytes(windows.as_bytes()),
+            "22a4f4d7a25273fbeeca55df128628daf090a14b9f350347def70151d0d83510"
+        );
+        assert_eq!(
+            super::help_for(Os::Linux),
+            super::HELP.replace("{setup_while_running}", Os::Linux.setup_while_running())
+        );
+        if cfg!(windows) {
+            assert_eq!(super::help(), windows);
+        }
+    }
+
+    /// The macOS help names macOS's folder, PATH rule and presence method, lists what refuses
+    /// there, and carries no Windows-only instruction.
+    #[test]
+    fn the_macos_help_has_macos_words_only() {
+        use orcel_lifecycle::per_os::Os;
+        let help = super::help_for(Os::MacOs);
+        for macos in [
+            "~/Library/Application Support/Orcel",
+            "never edits your shell's PATH",
+            "Touch ID or your password",
+            "lifecycle.lock",
+            "rewrites the launchd agent",
+            "Not supported on macOS yet",
+            "orcel start, stop, status, supervise and tunnel refuse",
+            "orcel app refuses",
+            "orcel self-check",
+        ] {
+            assert!(help.contains(macos), "{macos}");
+        }
+        for windows_only in [
+            "Windows Hello",
+            "orcel.exe",
+            "node.exe",
+            ".exe>",
+            "%USERPROFILE%",
+            "%LOCALAPPDATA%",
+            "Start Menu",
+            "Run as administrator",
+            "Win+L",
+            "--no-path",
+            "{",
+        ] {
+            assert!(!help.contains(windows_only), "{windows_only}");
+        }
+        // Since the macOS M1 activation (SG-000136) the install is on: no
+        // note says it refuses.
+        assert!(!help.contains("Note:"));
+        assert!(!help.contains("not activated"));
+        if cfg!(target_os = "macos") {
+            assert_eq!(super::help(), help);
+        }
+    }
 
     #[test]
     fn the_purge_confirmation_names_the_macos_folder_and_is_unchanged_elsewhere() {
@@ -728,7 +968,7 @@ mod tests {
         fs::create_dir_all(&other).unwrap();
         fs::write(bin.join("orcel.exe"), b"").unwrap();
         let path = |dirs: &[&std::path::Path]| std::env::join_paths(dirs).unwrap();
-        let ext = ".COM;.EXE;.BAT;.CMD";
+        let ext = &orcel_lifecycle::per_os::Os::Windows.cli_names_on_path(".COM;.EXE;.BAT;.CMD");
         // The installed copy, however its folder is spelled, isn't another one.
         assert_eq!(earlier_on_path(&bin, &path(&[&bin]), ext), None);
         let spelled = base.join("other").join("..").join("bin");

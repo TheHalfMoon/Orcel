@@ -3,7 +3,7 @@
 use crate::{Args, Output};
 use orcel_lifecycle::config::{self, Config};
 use orcel_lifecycle::doctor::{self, CheckStatus};
-use orcel_lifecycle::install::Installer;
+use orcel_lifecycle::install::{Installer, ServiceRefresh};
 use orcel_lifecycle::layout::Layout;
 use orcel_lifecycle::lifecycle::{self, RunState, StopOutcome};
 use orcel_lifecycle::{host_platform, ipc, per_os, LifecycleError};
@@ -24,8 +24,55 @@ const CONFIRM_REMOTE_LEASE: &str =
 const CONFIRM_EXECUTABLE_REGISTER: &str =
     "Registering an executable is a STRONG approval and cannot be granted by an agent.";
 
-const RESTART_HINT: &str =
-    "Restart Orcel (`orcel stop` then `orcel start`) for running sessions to pick up the change.\n";
+/// After a saved configuration change, rewrites and reloads the on-demand
+/// `orceld` service where it carries the configuration: the launchd agent on
+/// macOS, whose plist keeps the old workspaces otherwise (MAC-M1-07). Windows
+/// has no such service. The caller holds the lifecycle lock; `saved` says
+/// what was already saved, for a failure.
+fn refresh_service_after(layout: &Layout, saved: &str) -> Result<ServiceRefresh, LifecycleError> {
+    let platform = host_platform();
+    Installer::new(layout.clone(), platform.as_ref())
+        .refresh_service_for_config()
+        .map_err(|error| {
+            LifecycleError::new(
+                error.kind,
+                format!(
+                    "{saved}, but rewriting the launchd agent failed: {}. The agent may now be \
+                     unloaded, or still have the earlier configuration; run `orcel install \
+                     --source <release-dir>` using the extracted release of the installed version \
+                     to write and load it again",
+                    error.message
+                ),
+            )
+        })
+}
+
+/// What a configuration change says of the service: nothing where there is
+/// none (Windows) or nothing is installed yet; a restart only where an agent
+/// was loaded and so restarted.
+fn service_line(refresh: ServiceRefresh) -> &'static str {
+    match refresh {
+        ServiceRefresh::Loaded => {
+            "The launchd agent was rewritten and loaded: an orceld it starts from now on has \
+             this configuration. It was not loaded before, so nothing was restarted.\n"
+        }
+        ServiceRefresh::Restarted => {
+            "The launchd agent was rewritten and restarted: an orceld it starts from now on has \
+             this configuration. Restarting it ended any connection it was serving; a client \
+             connected through it must connect again.\n"
+        }
+        ServiceRefresh::NoService | ServiceRefresh::NotInstalled => "",
+    }
+}
+
+/// `json` with the service's refresh, where there is a service, so the
+/// Windows output stays as it was.
+fn with_service(mut json: Value, refresh: ServiceRefresh) -> Value {
+    if refresh != ServiceRefresh::NoService {
+        json["service"] = json!(refresh);
+    }
+    json
+}
 
 fn active_version(layout: &Layout) -> Result<String, LifecycleError> {
     let platform = host_platform();
@@ -37,20 +84,15 @@ fn active_version(layout: &Layout) -> Result<String, LifecycleError> {
 
 /// The `orceld` a one-shot local request runs in: the active version of the
 /// verified per-user install on Windows and macOS (macOS M1 activation
-/// checklist: never a binary found beside `orcel`, and nothing at all while
-/// `host_platform()` refuses the install there); on Linux, which has no such
-/// payload, the pinned binary next to `orcel` or from the package (#382 item
-/// 6, [`orcel_lifecycle::orceld_path`]).
+/// checklist: never a binary found beside `orcel`, so nothing runs without
+/// a verified install); on Linux, which has no such payload, the pinned
+/// binary next to `orcel` or from the package (#382 item 6,
+/// [`orcel_lifecycle::orceld_path`]).
 fn local_orceld(layout: &Layout) -> Result<PathBuf, LifecycleError> {
     #[cfg(any(windows, target_os = "macos"))]
     {
-        // macOS: say the install is not activated, before "not installed".
-        #[cfg(target_os = "macos")]
-        host_platform().check_lifecycle_supported()?;
-        let version = active_version(layout)?;
-        Ok(layout
-            .version_dir(&version)
-            .join(per_os::orceld_file_name()))
+        let platform = host_platform();
+        Installer::new(layout.clone(), platform.as_ref()).verified_orceld()
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -77,15 +119,19 @@ pub fn workspace(args: &mut Args) -> Result<Output, LifecycleError> {
             let mut config = Config::load(&layout)?;
             let entry = config.add_workspace(&id, &dir)?;
             config.save(&layout)?;
+            let service =
+                refresh_service_after(&layout, &format!("Workspace {} was added", entry.id))?;
             Ok(Output {
                 exit_code: 0,
                 human: format!(
-                    "Workspace {} added: {}\nIt is not trusted for STRONG-gated operations until `orcel workspace trust {}`.\n{RESTART_HINT}",
+                    "Workspace {} added: {}\nIt is not trusted for STRONG-gated operations until `orcel workspace trust {}`.\n{}{}",
                     entry.id,
                     entry.root.display(),
-                    entry.id
+                    entry.id,
+                    per_os::Os::CURRENT.restart_hint(),
+                    service_line(service)
                 ),
-                json: json!({"ok": true, "workspace": entry}),
+                json: with_service(json!({"ok": true, "workspace": entry}), service),
             })
         }
         "remove" => {
@@ -94,14 +140,20 @@ pub fn workspace(args: &mut Args) -> Result<Output, LifecycleError> {
             let mut config = Config::load(&layout)?;
             let entry = config.remove_workspace(&id)?;
             config.save(&layout)?;
+            let service = refresh_service_after(
+                &layout,
+                &format!("Workspace {} was removed from configuration", entry.id),
+            )?;
             Ok(Output {
                 exit_code: 0,
                 human: format!(
-                    "Workspace {} removed from configuration. Files in {} were not touched.\n{RESTART_HINT}",
+                    "Workspace {} removed from configuration. Files in {} were not touched.\n{}{}",
                     entry.id,
-                    entry.root.display()
+                    entry.root.display(),
+                    per_os::Os::CURRENT.restart_hint(),
+                    service_line(service)
                 ),
-                json: json!({"ok": true, "removed": entry}),
+                json: with_service(json!({"ok": true, "removed": entry}), service),
             })
         }
         "list" => {
@@ -231,6 +283,17 @@ pub fn tunnel(args: &mut Args) -> Result<Output, LifecycleError> {
             let version = active_version(&layout)?;
             let mut config = Config::load(&layout)?;
             config.check_workspaces_with_policy()?;
+            let previous = config.clone();
+            let previous_route = previous
+                .tunnel
+                .as_ref()
+                .map(|tunnel| (tunnel.tunnel_id.as_str(), tunnel.profile.as_str()));
+            // Before the key is asked for, when the route alone is a change.
+            let observe = || lifecycle::observe(&layout);
+            orcel_lifecycle::tunnel_route::setup_allowed(
+                previous_route != Some((&tunnel_id, &profile)),
+                observe,
+            )?;
             let key = match &key_file {
                 Some(path) => std::fs::read_to_string(path)
                     .map_err(|error| LifecycleError::io("read --key-file", error))?
@@ -241,14 +304,26 @@ pub fn tunnel(args: &mut Args) -> Result<Output, LifecycleError> {
                 )?,
             };
             config::validate_runtime_key(&key)?;
-            let previous = config.clone();
+            // SG-000135 OB-09: nothing a running client was launched with is
+            // changed under it. `orcel start` cannot run between this check
+            // and the save: both commands hold the lifecycle lock.
+            let current_key = config::key_to_replace(&layout);
+            // A key that cannot be read cannot be told to be the same one.
+            let changes = current_key.as_ref().map_or(true, |current| {
+                orcel_lifecycle::tunnel_route::setup_changes(
+                    previous_route,
+                    &tunnel_id,
+                    &profile,
+                    current.as_deref(),
+                    &key,
+                )
+            });
+            orcel_lifecycle::tunnel_route::setup_allowed(changes, observe)?;
+            current_key?;
             // SG-000135 OB-09: a new tunnel id or profile is a new route; the
             // old route's remote-session leases end with the change.
             let replaced = orcel_lifecycle::tunnel_route::connections_revoked_by_setup(
-                previous
-                    .tunnel
-                    .as_ref()
-                    .map(|tunnel| (tunnel.tunnel_id.as_str(), tunnel.profile.as_str())),
+                previous_route,
                 &tunnel_id,
                 &profile,
             );
@@ -261,48 +336,53 @@ pub fn tunnel(args: &mut Args) -> Result<Output, LifecycleError> {
             // is written restores both the previous key and configuration.
             // A current key that cannot be read (and so could not be put
             // back) refuses here, before anything changes.
-            let previous_key = config::replace_runtime_key(&layout, &key)?;
-            drop(key);
             let platform = host_platform();
-            // The old route is revoked before the new one is saved: a crash
-            // in between leaves the saved setup naming the old id. The runtime
-            // key above is already the new one then; a rerun fixes that.
-            let mut report = orcel_lifecycle::tunnel_route::RevokeReport::default();
-            let committed = config::tunnel_config(&layout, &config, &version).and_then(|_| {
-                let (ended, result) = orcel_lifecycle::tunnel_route::change_route(
-                    &replaced,
-                    |connection| revoke_connection(&layout, &previous, &version, connection),
-                    || {
-                        config.save(&layout)?;
-                        platform.verify_tree_acl(&layout.root)
-                    },
-                );
-                report = ended;
-                result
-            });
-            let revoked = match committed {
-                Ok(()) => report.revoked(),
-                Err(error) => {
-                    let restored_key = match previous_key {
-                        Some(bytes) => orcel_lifecycle::layout::write_bytes_atomic(
-                            &layout.runtime_key_file(),
-                            &bytes,
-                        ),
-                        None => std::fs::remove_file(layout.runtime_key_file())
-                            .or_else(|error| match error.kind() {
-                                std::io::ErrorKind::NotFound => Ok(()),
-                                _ => Err(error),
-                            })
-                            .map_err(|error| LifecycleError::io("remove new runtime key", error)),
-                    };
-                    let restored_config = previous.save(&layout);
-                    return Err(orcel_lifecycle::tunnel_route::setup_failure(
-                        error,
-                        &report,
-                        restored_key.is_ok() && restored_config.is_ok(),
-                    ));
+            let renew = || {
+                config::renew_setup_id(&layout)?;
+                // It was about the setup that is being replaced.
+                lifecycle::clear_host_refusal(&layout);
+                Ok(())
+            };
+            let apply = || {
+                let previous_key = config::replace_runtime_key(&layout, &key)?;
+                // The old route is revoked before the new one is saved: a crash
+                // in between leaves the saved setup naming the old id. The runtime
+                // key above is already the new one then; a rerun fixes that.
+                let mut report = orcel_lifecycle::tunnel_route::RevokeReport::default();
+                let committed = config::tunnel_config(&layout, &config, &version).and_then(|_| {
+                    let (ended, result) = orcel_lifecycle::tunnel_route::change_route(
+                        &replaced,
+                        |connection| revoke_connection(&layout, &previous, &version, connection),
+                        || {
+                            config.save(&layout)?;
+                            platform.verify_tree_acl(&layout.root)
+                        },
+                    );
+                    report = ended;
+                    result
+                });
+                match committed {
+                    Ok(()) => Ok(report),
+                    Err(error) => {
+                        let restored_key =
+                            config::restore_runtime_key(&layout, previous_key.as_deref());
+                        let restored_config = previous.save(&layout);
+                        Err(orcel_lifecycle::tunnel_route::with_audit_remedy(
+                            orcel_lifecycle::tunnel_route::setup_failure(
+                                error,
+                                &report,
+                                restored_key.is_ok() && restored_config.is_ok(),
+                            ),
+                            &layout
+                                .version_dir(&version)
+                                .join(per_os::orceld_file_name()),
+                        ))
+                    }
                 }
             };
+            let report = orcel_lifecycle::tunnel_route::under_new_setup_id(changes, renew, apply)?;
+            drop(key);
+            let revoked = report.revoked();
             let mut human = format!(
                 "Tunnel {tunnel_id} configured with client {}.\nThe runtime key is stored in {} (owner-only) and is passed to the tunnel client by file reference only.\n",
                 client.display(),
@@ -320,7 +400,7 @@ pub fn tunnel(args: &mut Args) -> Result<Output, LifecycleError> {
                     report.describe()
                 ));
             }
-            human.push_str("Next: `orcel start`, then `orcel status` or `orcel doctor`.\n");
+            human.push_str(orcel_lifecycle::tunnel_route::setup_closing(changes));
             Ok(Output {
                 exit_code: 0,
                 human,
@@ -389,7 +469,14 @@ pub fn tunnel(args: &mut Args) -> Result<Output, LifecycleError> {
                 &orcel_lifecycle::tunnel_route::all_connections(&tunnel_id),
                 |connection| revoke_connection(&layout, &config, &version, connection),
             );
-            report.check()?;
+            report.check().map_err(|error| {
+                orcel_lifecycle::tunnel_route::with_audit_remedy(
+                    error,
+                    &layout
+                        .version_dir(&version)
+                        .join(per_os::orceld_file_name()),
+                )
+            })?;
             Ok(Output {
                 exit_code: 0,
                 human: format!(
@@ -838,6 +925,7 @@ pub fn doctor(args: &mut Args) -> Result<Output, LifecycleError> {
 fn approval_previews(layout: &Layout, choice: Option<&str>) -> Result<Output, LifecycleError> {
     let mut config = Config::load(layout)?;
     let mut changed = false;
+    let mut service = ServiceRefresh::NoService;
     if let Some(choice) = choice {
         let parsed = config::ApprovalPreviews::parse(choice)
             .ok_or_else(|| LifecycleError::usage("approval previews are `content` or `sizes`"))?;
@@ -848,6 +936,8 @@ fn approval_previews(layout: &Layout, choice: Option<&str>) -> Result<Output, Li
             config.approval_previews = saved;
             config.save(layout)?;
             changed = true;
+            // The launchd agent's plist carries ORCEL_APPROVAL_PREVIEWS (macOS).
+            service = refresh_service_after(layout, "The approval previews were saved")?;
         }
     }
     let current = config
@@ -861,22 +951,19 @@ fn approval_previews(layout: &Layout, choice: Option<&str>) -> Result<Output, Li
     };
     let mut human = format!("Approval previews: {} ({meaning}).\n", current.as_str());
     if changed {
-        human.push_str(
-            "Sessions started from now on use it. Restart AI clients that run `orcel mcp stdio`, \
-             run `orcel stop` then `orcel start` for the tunnel, and reconnect `orcel remote connect`.\n",
-        );
+        human.push_str(per_os::Os::CURRENT.previews_changed());
     }
-    if cfg!(unix) {
-        human.push_str(
-            "On Linux and macOS, an orceld started by systemd or the dev tarball reads only its \
-             own environment: add ORCEL_APPROVAL_PREVIEWS=sizes there (for systemd, in \
-             ~/.config/orcel/orceld.env).\n",
-        );
+    human.push_str(service_line(service));
+    if let Some(note) = per_os::Os::CURRENT.previews_environment_note() {
+        human.push_str(note);
     }
     Ok(Output {
         exit_code: 0,
         human,
-        json: json!({"ok": true, "approval_previews": current.as_str(), "changed": changed}),
+        json: with_service(
+            json!({"ok": true, "approval_previews": current.as_str(), "changed": changed}),
+            service,
+        ),
     })
 }
 
@@ -1028,14 +1115,11 @@ pub fn emergency_revoke(args: &mut Args) -> Result<Output, LifecycleError> {
     // macOS; on Linux the pinned binary next to `orcel` or from the package.
     // orceld asks for STRONG presence either way.
     let orceld = local_orceld(&layout)?;
-    let workspace = config.default_workspace().unwrap_or("default").to_string();
     eprintln!(
         "{}",
         per_os::confirm_when_prompted(CONFIRM_EMERGENCY_REVOKE)
     );
-    let request = ipc::request(&workspace, "trust.revoke_emergency", "revoke", json!({}));
-    let response = ipc::call(&orceld, &config, &request, Duration::from_secs(180))?;
-    let result = ipc::expect_ok(&response)?.clone();
+    let result = ipc::emergency_revoke(&orceld, &config, &[])?;
     Ok(Output {
         exit_code: 0,
         human: format!(
@@ -1215,10 +1299,16 @@ pub fn rollback(args: &mut Args) -> Result<Output, LifecycleError> {
         "Rolled back from {} to {}{}.\n",
         report.from,
         report.to,
-        if report.restarted {
-            " and restarted"
-        } else {
-            "; the ChatGPT tunnel is not running, start it with `orcel start` if you use it"
+        match (report.restarted, report.stopped) {
+            (true, _) => " and restarted".to_owned(),
+            (false, true) => format!(
+                "; the ChatGPT tunnel was running and has been stopped. {}",
+                per_os::Os::CURRENT.start_tunnel()
+            ),
+            (false, false) => format!(
+                "; the ChatGPT tunnel is not running. {}",
+                per_os::Os::CURRENT.start_tunnel()
+            ),
         }
     );
     human.push_str(&start_menu_line(&report.start_menu));
@@ -1774,6 +1864,35 @@ pub fn self_check(args: &mut Args) -> Result<Output, LifecycleError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reload of a loaded launchd agent says it restarted the agent and ended its connections;
+    /// one that was not loaded says it was loaded, and claims no restart. Where there is no
+    /// service (Windows) or nothing installed, nothing is added, and the JSON gains no field
+    /// without a service.
+    #[test]
+    fn a_service_reload_says_whether_it_restarted_the_agent() {
+        let restarted = service_line(ServiceRefresh::Restarted);
+        assert!(restarted.contains("rewritten and restarted"), "{restarted}");
+        assert!(restarted.contains("ended any connection"), "{restarted}");
+        let loaded = service_line(ServiceRefresh::Loaded);
+        assert!(loaded.contains("rewritten and loaded"), "{loaded}");
+        assert!(loaded.contains("nothing was restarted"), "{loaded}");
+        assert!(!loaded.contains("ended any connection"), "{loaded}");
+        assert_eq!(service_line(ServiceRefresh::NoService), "");
+        assert_eq!(service_line(ServiceRefresh::NotInstalled), "");
+        assert_eq!(
+            with_service(json!({"ok": true}), ServiceRefresh::NoService),
+            json!({"ok": true})
+        );
+        assert_eq!(
+            with_service(json!({"ok": true}), ServiceRefresh::Restarted),
+            json!({"ok": true, "service": "restarted"})
+        );
+        assert_eq!(
+            with_service(json!({"ok": true}), ServiceRefresh::Loaded),
+            json!({"ok": true, "service": "loaded"})
+        );
+    }
 
     /// MAC-M1-02: on Windows every STRONG prompt is the exact line the CLI
     /// printed before the per-OS wording existed.

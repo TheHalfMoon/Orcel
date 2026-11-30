@@ -15,9 +15,11 @@
 //! the `orceld` it starts for `system.status`, and unloads it through
 //! uninstall.
 //!
-//! `host_platform()` still refuses these commands on macOS until the macOS
-//! M1 grain is activated; these tests are the hosted-runner evidence the
-//! plan asks for before then. Real Mac hardware: UNVERIFIED.
+//! Since the macOS M1 activation (SG-000136) `host_platform()` returns
+//! `MacosPlatform` on macOS, and the `orcel` commands themselves are driven
+//! from the dev tarball in `tests/macos_package.rs`; these tests keep the
+//! library-level evidence, refusals included, with test agents that never
+//! touch the runner user's real agent. Real Mac hardware: UNVERIFIED.
 #![cfg(target_os = "macos")]
 
 use orcel_lifecycle::install::{InstallOptions, Installer, UninstallOptions};
@@ -353,6 +355,12 @@ fn agent_loaded(label: &str) -> bool {
 }
 
 fn system_status(socket: &Path) -> serde_json::Value {
+    request(socket, "ci", "system.status")
+}
+
+/// One `get` request through the agent's socket, answered by the `orceld`
+/// launchd starts for the connection.
+fn request(socket: &Path, workspace: &str, capability: &str) -> serde_json::Value {
     use std::io::{BufRead, BufReader, Write};
     let mut stream = std::os::unix::net::UnixStream::connect(socket).expect("connect");
     stream
@@ -362,8 +370,8 @@ fn system_status(socket: &Path) -> serde_json::Value {
         "version": 1,
         "request_id": "mac-m1-07",
         "client_session_id": "mac-m1-07",
-        "workspace_id": "ci",
-        "capability": "system.status",
+        "workspace_id": workspace,
+        "capability": capability,
         "operation": "get",
         "target": null,
         "arguments": {},
@@ -480,7 +488,240 @@ fn the_launch_agent_starts_orceld_per_connection_and_uninstall_removes_it() {
     println!("MAC-M1-07-EVIDENCE bootout loaded=false plist_left=false socket_left=false");
 }
 
-/// MAC-M1-08: the path emergency revoke takes on macOS once activated: the
+/// macOS activation checklist: a workspace change rewrites the agent's plist
+/// and loads it again, because launchd has no environment file like Linux's
+/// `orceld.env` and the agent keeps the old workspace list otherwise. Here as
+/// `orcel workspace add` and `remove` do it (save the configuration, then
+/// `Installer::refresh_service_for_config`), with the real `launchctl` and
+/// `orceld`: before the change orceld refuses the new workspace, after it
+/// orceld started through the reloaded agent serves it, and after the removal
+/// refuses it again.
+#[test]
+fn a_workspace_change_rewrites_the_agent_and_loads_it_again() {
+    use orcel_lifecycle::config::Config;
+    use orcel_lifecycle::install::ServiceRefresh;
+    let Some(node) = node() else { return };
+    if std::env::var_os("ORCEL_MACOS_ORCELD").is_none() {
+        assert!(!required(), "ORCEL_MACOS_ORCELD must name the built orceld");
+        eprintln!("MAC-M1-07 skipped: needs the real orceld");
+        return;
+    }
+    let (home, root) = home_and_root("config");
+    let layout = Layout::new(&root);
+    let workspace = home.join("workspace");
+    let second = home.join("second");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    Config {
+        workspaces: vec![orcel_lifecycle::config::WorkspaceEntry {
+            id: "ci".into(),
+            root: workspace,
+        }],
+        ..Config::default()
+    }
+    .save(&layout)
+    .unwrap();
+    let label = format!("ai.orcel.orceld.config{}", std::process::id());
+    let _guard = Bootout(label.clone());
+    let plist_dir = home.join("Library").join("LaunchAgents");
+    let socket = unique("c").join("orcel").join("orceld.sock");
+    let platform = MacosPlatform {
+        agent: AgentTarget::Custom {
+            plist_dir: plist_dir.clone(),
+            label: label.clone(),
+            socket: socket.clone(),
+            extra_environment: std::collections::BTreeMap::from([(
+                "HOME".to_owned(),
+                home.to_str().unwrap().to_owned(),
+            )]),
+        },
+    };
+    let installer = Installer::new(layout.clone(), &platform);
+    installer
+        .install(&release("config"), &options(node))
+        .expect("install");
+    let plist = plist_dir.join(format!("{label}.plist"));
+    assert!(agent_loaded(&label));
+    let refused_before = request(&socket, "two", "workspace.get");
+    assert_eq!(refused_before["ok"], false, "{refused_before}");
+    assert_eq!(
+        refused_before["error"]["code"], "WORKSPACE_DENIED",
+        "{refused_before}"
+    );
+
+    let mut config = Config::load(&layout).unwrap();
+    let entry = config.add_workspace("two", &second).expect("add");
+    config.save(&layout).unwrap();
+    let added = entry.root.to_str().unwrap().to_owned();
+    assert!(
+        !fs::read_to_string(&plist).unwrap().contains(&added),
+        "the plist had the workspace before the refresh"
+    );
+    assert_eq!(
+        installer.refresh_service_for_config().expect("refresh"),
+        ServiceRefresh::Restarted
+    );
+    let text = fs::read_to_string(&plist).unwrap();
+    assert!(text.contains(&added), "{text}");
+    assert_eq!(mode(&plist), 0o600);
+    assert!(agent_loaded(&label), "the agent is loaded again");
+    let served = request(&socket, "two", "workspace.get");
+    assert_eq!(served["ok"], true, "{served}");
+    assert_eq!(served["result"]["id"], "two", "{served}");
+    assert!(
+        served["result"]["root"]
+            .as_str()
+            .is_some_and(|served| served.ends_with("second")),
+        "{served}"
+    );
+    assert_eq!(system_status(&socket)["ok"], true);
+
+    let mut config = Config::load(&layout).unwrap();
+    config.remove_workspace("two").expect("remove");
+    config.save(&layout).unwrap();
+    assert_eq!(
+        installer.refresh_service_for_config().expect("refresh"),
+        ServiceRefresh::Restarted
+    );
+    assert!(!fs::read_to_string(&plist).unwrap().contains(&added));
+    assert!(agent_loaded(&label));
+    let refused_after = request(&socket, "two", "workspace.get");
+    assert_eq!(refused_after["ok"], false, "{refused_after}");
+    assert_eq!(
+        refused_after["error"]["code"], "WORKSPACE_DENIED",
+        "{refused_after}"
+    );
+    // The agent still serves after the removal: only that workspace is refused.
+    let status_after = system_status(&socket);
+    assert_eq!(status_after["ok"], true, "{status_after}");
+    assert_eq!(status_after["result"]["name"], "orceld", "{status_after}");
+    println!(
+        "MAC-M1-07-EVIDENCE config_reload added_in_plist=true served_after_add=true removed_from_plist=true refused_after_remove=true code=WORKSPACE_DENIED served_after_remove=true loaded=true"
+    );
+
+    let report = installer
+        .uninstall(&UninstallOptions::default())
+        .expect("uninstall");
+    assert!(report.residual.is_empty(), "{:?}", report.residual);
+    assert!(!agent_loaded(&label));
+}
+
+/// A configuration change says what it did to the agent: an agent that was
+/// loaded is restarted, one that was not (booted out by hand) is loaded, and
+/// nothing claims a restart then. A plist folder whose path is not valid UTF-8
+/// is refused before the unload, so the loaded agent and its plist are left
+/// as they were. With the real `launchctl`, under this test's own label.
+#[test]
+fn a_refresh_says_loaded_or_restarted_and_a_bad_folder_unloads_nothing() {
+    use orcel_lifecycle::install::ServiceRefresh;
+    use std::os::unix::ffi::OsStrExt;
+    let Some(node) = node() else { return };
+    if std::env::var_os("ORCEL_MACOS_ORCELD").is_none() {
+        assert!(!required(), "ORCEL_MACOS_ORCELD must name the built orceld");
+        eprintln!("MAC-M1-07 skipped: needs the real orceld");
+        return;
+    }
+    let (home, root) = home_and_root("refresh-kind");
+    let layout = Layout::new(&root);
+    let workspace = home.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    orcel_lifecycle::config::Config {
+        workspaces: vec![orcel_lifecycle::config::WorkspaceEntry {
+            id: "ci".into(),
+            root: workspace,
+        }],
+        ..orcel_lifecycle::config::Config::default()
+    }
+    .save(&layout)
+    .unwrap();
+    let label = format!("ai.orcel.orceld.kind{}", std::process::id());
+    let _guard = Bootout(label.clone());
+    let plist_dir = home.join("Library").join("LaunchAgents");
+    let socket = unique("k").join("orcel").join("orceld.sock");
+    let extra_environment =
+        std::collections::BTreeMap::from([("HOME".to_owned(), home.to_str().unwrap().to_owned())]);
+    let platform = MacosPlatform {
+        agent: AgentTarget::Custom {
+            plist_dir: plist_dir.clone(),
+            label: label.clone(),
+            socket: socket.clone(),
+            extra_environment: extra_environment.clone(),
+        },
+    };
+    let installer = Installer::new(layout.clone(), &platform);
+    installer
+        .install(&release("refresh-kind"), &options(node))
+        .expect("install");
+    let plist = plist_dir.join(format!("{label}.plist"));
+    let plist_before = fs::read(&plist).unwrap();
+    assert!(agent_loaded(&label));
+
+    // The same agent, its plist folder named with a byte that is not UTF-8.
+    let bad_dir = home.join(std::ffi::OsStr::from_bytes(b"LaunchAgents-\xff"));
+    let bad = MacosPlatform {
+        agent: AgentTarget::Custom {
+            plist_dir: bad_dir.clone(),
+            label: label.clone(),
+            socket: socket.clone(),
+            extra_environment,
+        },
+    };
+    let error = Installer::new(layout.clone(), &bad)
+        .refresh_service_for_config()
+        .expect_err("a folder that is not UTF-8 is refused");
+    assert!(
+        error.message.contains("not valid UTF-8"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("the agent was not unloaded"),
+        "{}",
+        error.message
+    );
+    assert!(agent_loaded(&label), "the refusal unloaded the agent");
+    assert_eq!(fs::read(&plist).unwrap(), plist_before, "the plist changed");
+    assert!(
+        fs::symlink_metadata(&bad_dir).is_err(),
+        "the folder was made"
+    );
+
+    // Restarted while loaded.
+    assert_eq!(
+        installer.refresh_service_for_config().expect("refresh"),
+        ServiceRefresh::Restarted
+    );
+    assert!(agent_loaded(&label));
+
+    // Booted out by hand, then loaded, not restarted.
+    let uid = orcel_platform::session::effective_uid().unwrap();
+    let _ = std::process::Command::new("/bin/launchctl")
+        .args(["bootout", &format!("gui/{uid}/{label}")])
+        .output()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while agent_loaded(&label) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(!agent_loaded(&label), "the agent did not unload");
+    assert_eq!(
+        installer.refresh_service_for_config().expect("refresh"),
+        ServiceRefresh::Loaded
+    );
+    assert!(agent_loaded(&label), "the agent was not loaded");
+    assert_eq!(system_status(&socket)["ok"], true);
+
+    let report = installer
+        .uninstall(&UninstallOptions::default())
+        .expect("uninstall");
+    assert!(report.residual.is_empty(), "{:?}", report.residual);
+    assert!(!agent_loaded(&label));
+    println!(
+        "MAC-M1-07-EVIDENCE refresh_kind loaded_before=restarted not_loaded_before=loaded answered=true non_utf8_folder_refused=true agent_still_loaded=true plist_unchanged=true"
+    );
+}
+
+/// MAC-M1-08: the path emergency revoke takes on macOS since activation: the
 /// `orceld` of the verified install (from `Installer::verify`, never a
 /// sibling of `orcel`), with the configured workspaces. With nobody at the
 /// runner, and the donor's two bypass variables set, its STRONG check fails
@@ -684,12 +925,40 @@ fn an_agent_that_is_already_loaded_is_loaded_again() {
     };
     let installer = Installer::new(Layout::new(&root), &platform);
     let source = release("reload");
+    let program = root.join("versions").join(VERSION).join("orceld");
+    // The whole command line is exactly the program: orceld after the start
+    // script's `exec "$0"`, never the shell that names it as an argument.
+    let exact: String = program
+        .to_str()
+        .unwrap()
+        .chars()
+        .flat_map(|character| {
+            let special = r".[]()*+?{}|^$\".contains(character);
+            special.then_some('\\').into_iter().chain([character])
+        })
+        .collect();
+    let orceld_running = || {
+        std::process::Command::new("/usr/bin/pgrep")
+            .args(["-f", "-x", &exact])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
     let mut reloads = 0;
+    let mut running_at_reload = false;
+    let mut answered = 0;
     for round in ["first", "idle", "open connection"] {
         // Held open across the reload; what becomes of it is launchd's.
         let open = (round == "open connection").then(|| {
             let stream = std::os::unix::net::UnixStream::connect(&socket).expect("connect");
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            // Its orceld runs before the reload starts.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !orceld_running() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            assert!(orceld_running(), "no orceld runs for the open connection");
+            running_at_reload = true;
             stream
         });
         let before = agent_loaded(&label);
@@ -701,6 +970,7 @@ fn an_agent_that_is_already_loaded_is_loaded_again() {
         assert!(agent_loaded(&label), "{round}");
         let response = system_status(&socket);
         assert_eq!(response["ok"], true, "{round}: {response}");
+        answered += 1;
         installer.verify().expect("verify");
         reloads += u32::from(before);
         drop(open);
@@ -711,6 +981,6 @@ fn an_agent_that_is_already_loaded_is_loaded_again() {
     assert!(report.residual.is_empty(), "{:?}", report.residual);
     assert!(!agent_loaded(&label));
     println!(
-        "MAC-M1-07-EVIDENCE reload reloads={reloads} answered_after=true open_connection=true"
+        "MAC-M1-07-EVIDENCE reload reloads={reloads} answered_after={answered} orceld_running_at_reload={running_at_reload}"
     );
 }

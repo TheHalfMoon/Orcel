@@ -8,14 +8,76 @@
 use crate::config::{self, Config};
 use crate::install::Installer;
 use crate::layout::{InstallRecord, Layout};
-use crate::platform::{Platform, MIN_NODE_MAJOR, MIN_WINDOWS_BUILD};
+use crate::per_os::Os;
+use crate::platform::{OsVersion, Platform, MIN_MACOS_MAJOR, MIN_NODE_MAJOR, MIN_WINDOWS_BUILD};
+use crate::LifecycleError;
 use serde::Serialize;
 use std::path::Path;
 use std::time::Duration;
 
-/// Repairing the install records a Node.js runtime again.
-const NODE_FIX: &str = "point Orcel at a current one with `orcel install --source <release-dir> \
-                        --node <node.exe>`, using the extracted release of the installed version";
+/// Repairing the install records a Node.js runtime again: `<node.exe>` on
+/// Windows (the exact earlier text), `<node>` on macOS.
+fn node_fix(os: Os) -> String {
+    format!(
+        "point Orcel at a current one with `orcel install --source <release-dir> --node <{}>`, \
+         using the extracted release of the installed version",
+        os.executable_name("node")
+    )
+}
+
+/// The OS version check: the Windows build on Windows, the macOS product
+/// version (`sw_vers`) against the documented floor on macOS. A version that
+/// could not be read fails; nothing passes unread.
+fn platform_check(version: Result<OsVersion, LifecycleError>) -> Check {
+    match version {
+        Ok(OsVersion::Windows { build }) if build >= MIN_WINDOWS_BUILD => check(
+            "platform",
+            CheckStatus::Pass,
+            format!("Windows build {build}"),
+        ),
+        Ok(OsVersion::Windows { build }) => check(
+            "platform",
+            CheckStatus::Fail,
+            format!("Windows build {build} is older than {MIN_WINDOWS_BUILD}"),
+        ),
+        Ok(OsVersion::MacOs { version, major }) if major >= MIN_MACOS_MAJOR => {
+            check("platform", CheckStatus::Pass, format!("macOS {version}"))
+        }
+        Ok(OsVersion::MacOs { version, .. }) => check(
+            "platform",
+            CheckStatus::Fail,
+            format!("macOS {version} is older than the supported minimum macOS {MIN_MACOS_MAJOR}"),
+        ),
+        Err(error) => check("platform", CheckStatus::Fail, error.message),
+    }
+}
+
+/// What an avoidable elevation is called on each OS.
+fn elevated_detail(os: Os) -> &'static str {
+    match os {
+        Os::MacOs => "running as root; run Orcel as your own user, since the install is per user",
+        Os::Windows | Os::Linux | Os::Other => {
+            "running elevated from a split-token administrator; use a normal prompt"
+        }
+    }
+}
+
+/// How the install tree is kept private: the owner-only DACL on Windows,
+/// owner-only mode bits on macOS.
+fn tree_protection(os: Os) -> &'static str {
+    match os {
+        Os::MacOs => "owner-only permissions",
+        Os::Windows | Os::Linux | Os::Other => "owner-only ACL",
+    }
+}
+
+/// What doctor says of the ChatGPT tunnel and its supervised client on macOS,
+/// where neither runs yet. Neither is checked there, so both are `unknown`.
+const MACOS_NO_TUNNEL: &str =
+    "macOS doesn't support the ChatGPT tunnel yet; local MCP clients don't need it";
+const MACOS_NO_SUPERVISOR: &str = "macOS doesn't run the supervised tunnel client yet, so there \
+                                   is no process to check; local MCP clients start orceld \
+                                   themselves";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -144,27 +206,12 @@ pub fn run_with_approval_history(
     approval_path: &Path,
 ) -> DoctorReport {
     let mut checks = Vec::new();
+    let os = platform.os();
 
-    checks.push(match platform.windows_build() {
-        Ok(build) if build >= MIN_WINDOWS_BUILD => check(
-            "platform",
-            CheckStatus::Pass,
-            format!("Windows build {build}"),
-        ),
-        Ok(build) => check(
-            "platform",
-            CheckStatus::Fail,
-            format!("Windows build {build} is older than {MIN_WINDOWS_BUILD}"),
-        ),
-        Err(error) => check("platform", CheckStatus::Fail, error.message),
-    });
+    checks.push(platform_check(platform.os_version()));
     checks.push(match platform.is_avoidably_elevated() {
         Ok(false) => check("elevation", CheckStatus::Pass, "no avoidable elevation"),
-        Ok(true) => check(
-            "elevation",
-            CheckStatus::Fail,
-            "running elevated from a split-token administrator; use a normal prompt",
-        ),
+        Ok(true) => check("elevation", CheckStatus::Fail, elevated_detail(os)),
         Err(error) => check("elevation", CheckStatus::Unknown, error.message),
     });
 
@@ -175,9 +222,10 @@ pub fn run_with_approval_history(
                 "install_integrity",
                 CheckStatus::Pass,
                 format!(
-                    "Orcel {} verified: pointer, {} payload files, CLI copy, owner-only ACL",
+                    "Orcel {} verified: pointer, {} payload files, CLI copy, {}",
                     state.active.version,
-                    state.manifest.files.len()
+                    state.manifest.files.len(),
+                    tree_protection(os)
                 ),
             ));
             Some(state.active.version.clone())
@@ -235,14 +283,15 @@ pub fn run_with_approval_history(
                 "node_runtime",
                 CheckStatus::Fail,
                 format!(
-                    "Node.js {version} at {} is older than {MIN_NODE_MAJOR}; {NODE_FIX}",
-                    record.node_path
+                    "Node.js {version} at {} is older than {MIN_NODE_MAJOR}; {}",
+                    record.node_path,
+                    node_fix(os)
                 ),
             ),
             Err(error) => check(
                 "node_runtime",
                 CheckStatus::Fail,
-                format!("{} ({}); {NODE_FIX}", error.message, record.node_path),
+                format!("{} ({}); {}", error.message, record.node_path, node_fix(os)),
             ),
         },
         None => check("node_runtime", CheckStatus::Unknown, "no install record"),
@@ -280,76 +329,100 @@ pub fn run_with_approval_history(
     // The tunnel only carries ChatGPT; local MCP clients start Orcel themselves, so an
     // unconfigured tunnel is a choice, not a fault.
     let tunnel_unset = matches!(&config, Ok(config) if config.tunnel.is_none());
-    checks.push(match (&config, &active_version) {
-        (Ok(_), _) if tunnel_unset => check(
-            "tunnel_configuration",
-            CheckStatus::Warn,
-            "not configured. It's optional: only ChatGPT over the tunnel needs it \
-             (`orcel tunnel setup`); local MCP clients don't",
-        ),
-        (Ok(config), Some(version)) => match config::tunnel_config(layout, config, version) {
-            Ok(tunnel) => check(
-                "tunnel_configuration",
-                CheckStatus::Pass,
-                format!(
-                    "tunnel {} with client {}; runtime key supplied by file reference",
-                    tunnel.tunnel_id,
-                    tunnel.tunnel_client.display()
-                ),
-            ),
-            Err(error) => check("tunnel_configuration", CheckStatus::Fail, error.message),
-        },
-        _ => check(
+    if os == Os::MacOs {
+        checks.push(check(
             "tunnel_configuration",
             CheckStatus::Unknown,
-            "requires a verified install and a readable configuration",
-        ),
-    });
-
-    match crate::lifecycle::status(layout) {
-        Ok(status) => {
-            // Only with no record at all: a stale one still deserves its WARN.
-            let idle = tunnel_unset
-                && status.state == crate::lifecycle::RunState::NotRunning
-                && !layout.supervisor_record().exists();
-            let (process, health) = match status.state {
-                crate::lifecycle::RunState::Running => (CheckStatus::Pass, CheckStatus::Pass),
-                crate::lifecycle::RunState::Degraded => (CheckStatus::Warn, CheckStatus::Warn),
-                _ if idle => (CheckStatus::Pass, CheckStatus::Unknown),
-                crate::lifecycle::RunState::NotRunning => (CheckStatus::Warn, CheckStatus::Unknown),
-            };
-            checks.push(check(
-                "process_health",
-                process,
-                if idle {
+            MACOS_NO_TUNNEL,
+        ));
+        checks.push(check(
+            "process_health",
+            CheckStatus::Unknown,
+            MACOS_NO_SUPERVISOR,
+        ));
+    } else {
+        checks.push(match (&config, &active_version) {
+            (Ok(_), _) if tunnel_unset => check(
+                "tunnel_configuration",
+                CheckStatus::Warn,
+                "not configured. It's optional: only ChatGPT over the tunnel needs it \
+             (`orcel tunnel setup`); local MCP clients don't",
+            ),
+            (Ok(config), Some(version)) => match config::tunnel_config(layout, config, version) {
+                Ok(tunnel) => check(
+                    "tunnel_configuration",
+                    CheckStatus::Pass,
                     format!(
-                        "the ChatGPT tunnel isn't running and isn't configured, so nothing \
-                         should be ({})",
-                        status.detail
-                    )
-                } else {
-                    status.detail.clone()
-                },
-            ));
-            checks.push(check(
-                "tunnel_health",
-                health,
-                match (&status.health_url, status.health_status) {
-                    (Some(url), Some(code)) => format!("{url} answered {code}"),
-                    (Some(url), None) => format!("{url} did not answer"),
-                    _ if idle => "no tunnel to check".into(),
-                    _ => "no health URL published".into(),
-                },
-            ));
-            if let Some(last) = status.last_exit {
+                        "tunnel {} with client {}; runtime key supplied by file reference",
+                        tunnel.tunnel_id,
+                        tunnel.tunnel_client.display()
+                    ),
+                ),
+                Err(error) => check("tunnel_configuration", CheckStatus::Fail, error.message),
+            },
+            _ => check(
+                "tunnel_configuration",
+                CheckStatus::Unknown,
+                "requires a verified install and a readable configuration",
+            ),
+        });
+
+        match crate::lifecycle::status(layout) {
+            Ok(status) => {
+                // Only with no record at all: a stale one still deserves its WARN.
+                let idle = tunnel_unset
+                    && status.state == crate::lifecycle::RunState::NotRunning
+                    && !layout.supervisor_record().exists();
+                let (process, health) = match status.state {
+                    crate::lifecycle::RunState::Running => (CheckStatus::Pass, CheckStatus::Pass),
+                    crate::lifecycle::RunState::Degraded => (CheckStatus::Warn, CheckStatus::Warn),
+                    _ if idle => (CheckStatus::Pass, CheckStatus::Unknown),
+                    crate::lifecycle::RunState::NotRunning => {
+                        (CheckStatus::Warn, CheckStatus::Unknown)
+                    }
+                };
                 checks.push(check(
-                    "last_exit",
-                    CheckStatus::Warn,
-                    format!("{} (exit code {:?})", last.reason, last.exit_code),
+                    "process_health",
+                    process,
+                    if idle {
+                        format!(
+                            "the ChatGPT tunnel isn't running and isn't configured, so nothing \
+                         should be ({})",
+                            status.detail
+                        )
+                    } else {
+                        status.detail.clone()
+                    },
                 ));
+                checks.push(check(
+                    "tunnel_health",
+                    health,
+                    match (&status.health_url, status.health_status) {
+                        (Some(url), Some(code)) => format!("{url} answered {code}"),
+                        (Some(url), None) => format!("{url} did not answer"),
+                        _ if idle => "no tunnel to check".into(),
+                        _ => "no health URL published".into(),
+                    },
+                ));
+                // The process checks see the client only, which runs on while its
+                // host refuses everything.
+                if let Some(refusal) = status.host_refusal {
+                    checks.push(check(
+                        "mcp_host",
+                        CheckStatus::Fail,
+                        crate::lifecycle::describe_host_refusal(layout, &refusal),
+                    ));
+                }
+                if let Some(last) = status.last_exit {
+                    checks.push(check(
+                        "last_exit",
+                        CheckStatus::Warn,
+                        format!("{} (exit code {:?})", last.reason, last.exit_code),
+                    ));
+                }
             }
+            Err(error) => checks.push(check("process_health", CheckStatus::Unknown, error.message)),
         }
-        Err(error) => checks.push(check("process_health", CheckStatus::Unknown, error.message)),
     }
 
     checks.push(match (&config, &active_version, workspaces_ok) {
@@ -566,41 +639,73 @@ fn remote_integration_check(layout: &Layout) -> Check {
     }
 }
 
-#[cfg(windows)]
+/// The approval surface of this build's OS. On Windows and macOS the
+/// broker's presence availability is queried (on macOS: a graphical login
+/// session, and LocalAuthentication able to evaluate, which never prompts);
+/// the real approval ledger is not loaded.
+#[cfg(any(windows, target_os = "macos"))]
 fn approval_surface() -> Check {
-    // Only presence availability is queried; the real approval ledger is not
-    // loaded.
     let broker = orcel_approval::LocalApprovalBroker::with_path(
         std::env::temp_dir().join(format!("orcel-doctor-{}.jsonl", crate::nonce())),
     );
-    if broker.presence_available() {
-        check(
-            "approval_surface",
-            CheckStatus::Pass,
-            format!(
-                "SOFT prompts use the interactive desktop; STRONG presence via {} is available",
-                broker.presence_method()
-            ),
-        )
-    } else {
-        check(
-            "approval_surface",
-            CheckStatus::Warn,
-            format!(
-                "STRONG presence via {} is unavailable; STRONG-class operations will fail closed",
-                broker.presence_method()
-            ),
-        )
-    }
+    approval_surface_check(
+        Os::CURRENT,
+        broker.presence_available(),
+        broker.presence_method(),
+    )
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn approval_surface() -> Check {
     check(
         "approval_surface",
         CheckStatus::Unknown,
         "the approval surface is available on Windows only",
     )
+}
+
+/// What doctor reports of the approval surface, from the broker's answer.
+/// The Windows text is the exact earlier one. On macOS the SOFT alert and the
+/// LocalAuthentication STRONG check exist (MACOS_M0_READINESS.md matrix row
+/// 6), but the macOS Full User lease (MAC-M2-01) does not, so doctor says
+/// that desktop control is refused there.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn approval_surface_check(os: Os, available: bool, method: &str) -> Check {
+    let local = os.presence_method();
+    match (os, available) {
+        (Os::MacOs, true) => check(
+            "approval_surface",
+            CheckStatus::Pass,
+            format!(
+                "SOFT prompts are macOS system alerts; STRONG presence with {local} is available \
+                 in this login session. The Full User lease isn't available on macOS yet (M2), \
+                 so Full User desktop control is refused"
+            ),
+        ),
+        (Os::MacOs, false) => check(
+            "approval_surface",
+            CheckStatus::Warn,
+            format!(
+                "STRONG presence with {local} is unavailable (no graphical login session, or \
+                 neither Touch ID nor a login password can be used); STRONG-class operations \
+                 will fail closed. The Full User lease isn't available on macOS yet (M2)"
+            ),
+        ),
+        (_, true) => check(
+            "approval_surface",
+            CheckStatus::Pass,
+            format!(
+                "SOFT prompts use the interactive desktop; STRONG presence via {method} is available"
+            ),
+        ),
+        (_, false) => check(
+            "approval_surface",
+            CheckStatus::Warn,
+            format!(
+                "STRONG presence via {method} is unavailable; STRONG-class operations will fail closed"
+            ),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -714,6 +819,194 @@ mod tests {
         let corrupt = approval_history(&path);
         assert_eq!(corrupt.status, CheckStatus::Fail);
         assert!(corrupt.detail.contains("orcel approvals recover"));
+    }
+
+    /// SG-000135 OB-09: a supervisor without a record is not "not running", and
+    /// a refusal of the MCP host is no check while no client runs (the Windows
+    /// runtime test has the one that fails the doctor).
+    #[cfg(windows)]
+    #[test]
+    fn ob09_an_unrecorded_supervisor_is_shown_and_a_lone_refusal_is_not() {
+        use crate::runtime::{stop_event_name, StopEvent};
+        let layout = Layout::new(temp_dir("doctor-host").join("Orcel"));
+        let named = |name: &str| {
+            let report = run(&layout, &FakePlatform::default());
+            report.checks.into_iter().find(|check| check.name == name)
+        };
+        assert_eq!(named("process_health").unwrap().status, CheckStatus::Pass);
+        crate::lifecycle::record_host_refusal(&layout, "because");
+        assert!(named("mcp_host").is_none());
+        let event = StopEvent::create(&stop_event_name(&layout.root)).unwrap();
+        let process = named("process_health").unwrap();
+        assert_eq!(process.status, CheckStatus::Warn);
+        assert!(process.detail.contains("without a record"));
+        drop(event);
+    }
+
+    fn named(report: &DoctorReport, name: &str) -> Check {
+        report
+            .checks
+            .iter()
+            .find(|check| check.name == name)
+            .cloned()
+            .unwrap_or_else(|| check("missing", CheckStatus::Fail, name.to_owned()))
+    }
+
+    /// Windows keeps its exact earlier words: the build check, the elevation
+    /// refusal, the Node.js repair hint and the approval surface.
+    #[test]
+    fn windows_doctor_wording_is_unchanged() {
+        assert_eq!(
+            node_fix(Os::Windows),
+            "point Orcel at a current one with `orcel install --source <release-dir> --node \
+             <node.exe>`, using the extracted release of the installed version"
+        );
+        assert_eq!(tree_protection(Os::Windows), "owner-only ACL");
+        let layout = Layout::new(temp_dir("doctor-windows").join("Orcel"));
+        let report = run(&layout, &FakePlatform::default());
+        let platform = named(&report, "platform");
+        assert_eq!(platform.status, CheckStatus::Pass);
+        assert_eq!(platform.detail, "Windows build 22631");
+        let old = run(
+            &layout,
+            &FakePlatform {
+                build: 17_134,
+                elevated: true,
+                ..FakePlatform::default()
+            },
+        );
+        let platform = named(&old, "platform");
+        assert_eq!(platform.status, CheckStatus::Fail);
+        assert_eq!(platform.detail, "Windows build 17134 is older than 17763");
+        let elevation = named(&old, "elevation");
+        assert_eq!(elevation.status, CheckStatus::Fail);
+        assert_eq!(
+            elevation.detail,
+            "running elevated from a split-token administrator; use a normal prompt"
+        );
+        // The tunnel checks are Windows's own: an unconfigured tunnel warns.
+        assert_eq!(
+            named(&report, "tunnel_configuration").status,
+            CheckStatus::Warn
+        );
+        let pass = approval_surface_check(Os::Windows, true, "windows-hello");
+        assert_eq!(pass.status, CheckStatus::Pass);
+        assert_eq!(
+            pass.detail,
+            "SOFT prompts use the interactive desktop; STRONG presence via windows-hello is available"
+        );
+        let warn = approval_surface_check(Os::Windows, false, "windows-hello");
+        assert_eq!(warn.status, CheckStatus::Warn);
+        assert_eq!(
+            warn.detail,
+            "STRONG presence via windows-hello is unavailable; STRONG-class operations will fail closed"
+        );
+    }
+
+    /// macOS: the version from `sw_vers` against the macOS 15 floor, its own
+    /// words for root, the tree and Node.js, the tunnel reported as not
+    /// supported (never passing), and approvals that say the Full User lease
+    /// isn't there yet.
+    #[test]
+    fn macos_doctor_checks_its_own_version_and_says_what_it_lacks() {
+        let mac = |version: &str, elevated: bool| FakePlatform {
+            os: Os::MacOs,
+            macos_version: version.into(),
+            elevated,
+            ..FakePlatform::default()
+        };
+        let layout = Layout::new(temp_dir("doctor-macos").join("Orcel"));
+        let report = run(&layout, &mac("15.8.2", false));
+        let platform = named(&report, "platform");
+        assert_eq!(platform.status, CheckStatus::Pass);
+        assert_eq!(platform.detail, "macOS 15.8.2");
+        assert_eq!(named(&report, "elevation").status, CheckStatus::Pass);
+        for name in ["tunnel_configuration", "process_health"] {
+            let tunnel = named(&report, name);
+            assert_eq!(tunnel.status, CheckStatus::Unknown, "{name}");
+            assert!(
+                tunnel.detail.starts_with("macOS doesn't"),
+                "{}",
+                tunnel.detail
+            );
+        }
+        assert!(report
+            .checks
+            .iter()
+            .all(|check| !matches!(check.name, "tunnel_health" | "mcp_host" | "last_exit")));
+
+        let old = run(&layout, &mac("14.6", true));
+        let platform = named(&old, "platform");
+        assert_eq!(platform.status, CheckStatus::Fail);
+        assert_eq!(
+            platform.detail,
+            "macOS 14.6 is older than the supported minimum macOS 15"
+        );
+        let elevation = named(&old, "elevation");
+        assert_eq!(elevation.status, CheckStatus::Fail);
+        assert!(elevation.detail.contains("root"), "{}", elevation.detail);
+        assert!(!old.healthy);
+
+        // A version that cannot be read fails; it never passes.
+        let unreadable = run(&layout, &mac("fifteen", false));
+        assert_eq!(named(&unreadable, "platform").status, CheckStatus::Fail);
+
+        assert_eq!(tree_protection(Os::MacOs), "owner-only permissions");
+        assert!(node_fix(Os::MacOs).contains("--node <node>`"));
+        for available in [true, false] {
+            let surface =
+                approval_surface_check(Os::MacOs, available, "macos-local-authentication");
+            assert!(
+                surface.detail.contains("Full User lease"),
+                "{}",
+                surface.detail
+            );
+            assert!(
+                surface.detail.contains("LocalAuthentication"),
+                "{}",
+                surface.detail
+            );
+            assert!(!surface.detail.contains("Windows"), "{}", surface.detail);
+            assert_eq!(
+                surface.status,
+                if available {
+                    CheckStatus::Pass
+                } else {
+                    CheckStatus::Warn
+                }
+            );
+        }
+        for text in [
+            elevated_detail(Os::MacOs),
+            MACOS_NO_TUNNEL,
+            MACOS_NO_SUPERVISOR,
+        ] {
+            assert!(
+                !text.contains("Windows") && !text.contains(".exe"),
+                "{text}"
+            );
+        }
+    }
+
+    /// On the macOS runner: doctor with the real macOS host operations reads
+    /// the real version and reports it, and its approval line is macOS's.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_doctor_reads_this_macs_version() {
+        let layout = Layout::new(temp_dir("doctor-real-macos").join("Orcel"));
+        let platform = crate::unix_install::MacosPlatform::without_agent();
+        let report = run(&layout, &platform);
+        let version = named(&report, "platform");
+        assert_eq!(version.status, CheckStatus::Pass, "{}", version.detail);
+        assert!(version.detail.starts_with("macOS "), "{}", version.detail);
+        assert_eq!(named(&report, "elevation").status, CheckStatus::Pass);
+        let surface = named(&report, "approval_surface");
+        assert!(!surface.detail.contains("Windows"), "{}", surface.detail);
+        assert!(
+            surface.detail.contains("Full User lease"),
+            "{}",
+            surface.detail
+        );
     }
 
     #[test]

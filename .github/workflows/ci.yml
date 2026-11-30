@@ -314,11 +314,21 @@ jobs:
       # agent under a test label in gui/<uid>, two system.status answers
       # through its socket, no lingering orceld, uninstall unloads it; an
       # install with a log that cannot be moved aside; and an agent that is
-      # already loaded is loaded again, idle and with an open connection.
-      # MAC-M1-08: `orcel emergency-revoke` with the real orceld beside orcel
-      # fails closed headless, revokes nothing and is audited. Each test uses
-      # its own HOME. The tests fail instead of skipping when the
-      # ORCEL_REQUIRE_* variables are set.
+      # already loaded is loaded again, idle and with an open connection; and a
+      # workspace change rewrites the agent's plist and loads it again.
+      # MAC-M1-08: emergency revoke's STRONG path from the verified install
+      # (Installer::verified_orceld and the CLI's own request, with
+      # MacosPlatform) fails closed headless, revokes nothing and is
+      # audited; a tampered install runs no orceld. Since the macOS M1
+      # activation (SG-000136), `orcel install` and then the installed
+      # `orcel emergency-revoke` reach that path through host_platform():
+      # the LocalAuthentication prompt line, an APPROVAL_ refusal, nothing
+      # revoked, the refusal audited, a tampered install refused before any
+      # prompt, and `orcel uninstall` unloading the agent (loaded under its
+      # real label, so only here, one test at a time). Without an install
+      # the command refuses before any prompt, with the real orceld beside
+      # orcel. Each test uses its own HOME. The tests fail instead of
+      # skipping when the ORCEL_REQUIRE_* variables are set.
       - name: macOS per-user install, launchd agent and emergency revoke (MAC-M1-03, -07, -08)
         if: runner.os == 'macOS'
         shell: bash
@@ -332,8 +342,28 @@ jobs:
           node --version
           log="$RUNNER_TEMP/mac-m1.log"
           cargo test -p orcel-lifecycle --test macos_install --test macos_emergency_revoke -- --nocapture --test-threads=1 2>&1 | tee "$log"
-          for line in "MAC-M1-03-EVIDENCE install root=" "MAC-M1-03-EVIDENCE uninstall removed=" "MAC-M1-03-EVIDENCE refused tampered=true" "MAC-M1-03-EVIDENCE refused symlink=true" "MAC-M1-03-EVIDENCE refused group_writable_file=true" "MAC-M1-03-EVIDENCE refused admin_writable_ancestor=true" "MAC-M1-07-EVIDENCE agent loaded=true" "MAC-M1-07-EVIDENCE bootout loaded=false" "MAC-M1-07-EVIDENCE unmovable_log install=ok noted=true answered=true" "MAC-M1-07-EVIDENCE reload reloads=2 answered_after=true open_connection=true" "MAC-M1-08-EVIDENCE preactivation sibling_orceld_present=true refused=true" "MAC-M1-08-EVIDENCE installed_orceld code=APPROVAL_"; do
+          for line in "MAC-M1-03-EVIDENCE install root=" "MAC-M1-03-EVIDENCE uninstall removed=" "MAC-M1-03-EVIDENCE refused tampered=true" "MAC-M1-03-EVIDENCE refused symlink=true" "MAC-M1-03-EVIDENCE refused group_writable_file=true" "MAC-M1-03-EVIDENCE refused admin_writable_ancestor=true" "MAC-M1-07-EVIDENCE agent loaded=true" "MAC-M1-07-EVIDENCE bootout loaded=false" "MAC-M1-07-EVIDENCE unmovable_log install=ok noted=true answered=true" "MAC-M1-07-EVIDENCE reload reloads=2 answered_after=3 orceld_running_at_reload=true" "MAC-M1-07-EVIDENCE config_reload added_in_plist=true served_after_add=true removed_from_plist=true refused_after_remove=true code=WORKSPACE_DENIED served_after_remove=true loaded=true" "MAC-M1-07-EVIDENCE refresh_kind loaded_before=restarted not_loaded_before=loaded answered=true non_utf8_folder_refused=true agent_still_loaded=true plist_unchanged=true" "MAC-M1-08-EVIDENCE no_install sibling_orceld_present=true refused=true reason=not_installed orceld_launched=false" "MAC-M1-08-EVIDENCE cli_strong_path orcel=installed_bin orceld=installed_verified prompt_line=true code=APPROVAL_[A-Z_]* revoked=false audited=[1-9][0-9]* bypass_env_ignored=true tampered_refused=true agent_unloaded=true seconds=" "MAC-M1-08-EVIDENCE installed_orceld code=APPROVAL_" "MAC-M1-08-EVIDENCE strong_path orceld=installed_verified sibling_used=false code=APPROVAL_"; do
             grep -q "$line" "$log" || { echo "::error::missing $line" >&2; exit 1; }
+          done
+      # The real `orcel` and `orcel-mcp-host` on macOS (tests/per_os_cli.rs):
+      # every command outside the SG-000136 allowlist, `browser` and the tunnel
+      # host among them, refuses before it reads or creates anything, and an
+      # allowlisted command answers instead of refusing. Each line is
+      # required whole: after an optional libtest prefix, the full evidence
+      # line to its end.
+      - name: macOS CLI refusals outside the activation (per_os_cli)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/mac-cli.log"
+          cargo test -p orcel-lifecycle --test per_os_cli -- --nocapture --test-threads=1 2>&1 | tee "$log"
+          for line in \
+            "MACOS-CLI-EVIDENCE refused=start,stop,status,supervise,tunnel,app exit=8 home_untouched=true" \
+            "MACOS-CLI-EVIDENCE refused=remote,exec,search,full-control,authority,audit,state,browser exit=8 home_untouched=true" \
+            "MACOS-CLI-EVIDENCE mcp_host refused=true exit=8 stdout_empty=true home_untouched=true" \
+            "MACOS-CLI-EVIDENCE activated self_check=not_installed not_activated=false"; do
+            grep -qE "(^|\.\.\. )${line}\$" "$log" || { echo "::error::missing $line" >&2; exit 1; }
           done
       - name: Live clipboard roundtrip (macOS)
         if: runner.os == 'macOS'
@@ -1205,6 +1235,62 @@ jobs:
         run: npm ci --ignore-scripts
       - name: Typecheck
         run: npm run typecheck
+      # #438: an experiment until 2026-12-22, not a fix. In the 4 failed Windows Node jobs with a
+      # navigation timeout since 2026-11-07 that were read (130363381074, 132123559852, 133550823480,
+      # 134012982232), the first timeout was logged 41 to 59 s after the sampler first saw VSSVC,
+      # itself 10:44 to 11:32 after Defender started. Two later ones in 132123559852 came about 2.5
+      # and 3.5 minutes after it. VSSVC also came in 134367767651, with no navigation timeout, and in
+      # 131216628299, where a navigation failed otherwise (ActionFailed) 59 s after it: weak evidence
+      # either way. The sampler then measured CPU, never disk. In #652's loop no navigation timed
+      # out; its slow round was missing in 2 runs with StorSvc stopped, and a third said nothing.
+      # StorSvc and VSS are not told apart, and a link to #438 is not shown.
+      #
+      # Runs with an odd run number are the control and leave the service alone. From the end date on
+      # every run does, and says control=ended: in neither arm. A re-run before then stays in its arm.
+      # Compare only runs whose two STORSVC lines, here and after the tests, agree and can be read:
+      # mitigated=true control=false, or mitigated=false control=true with the service not stopped.
+      # A failed navigation that is no timeout counts as no outcome, but is named in the result.
+      # On the end date, write the result on #438 and remove this step
+      # (remove it sooner if a mitigated run times out). Timeouts are rare: too few may come to tell
+      # the arms apart, and then the result is that.
+      #
+      # Only on a GitHub-hosted runner, a VM thrown away after the job: never on a person's or a
+      # self-hosted machine. It is not a check: when the service cannot be stopped, or only partly
+      # (Disabled but still running or stopping), the step warns, the run is in neither arm, and the
+      # job goes on.
+      - name: Stop the Storage Service in half the runs (GitHub-hosted Windows runner only)
+        id: storsvc
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        shell: pwsh
+        run: |
+          function Get-State {
+            try { $s = Get-Service StorSvc -ErrorAction Stop; "$($s.Status)/$($s.StartType)" } catch { "unreadable" }
+          }
+          $before = Get-State
+          $why = "none"
+          $ended = [DateTime]::UtcNow -ge [DateTime]"2026-12-22"
+          $control = $ended -or $env:GITHUB_RUN_NUMBER -notmatch "[02468]$"
+          if ($control) {
+            $why = "a control run, nothing was changed"
+          } elseif ($env:RUNNER_ENVIRONMENT -ne "github-hosted" -or $env:GITHUB_ACTIONS -ne "true") {
+            $why = "not a GitHub-hosted runner, nothing was changed"
+          } else {
+            # -NoWait, since the cmdlet's own wait has no limit. The loop below sleeps at most 30 times
+            # for 1 s; reading the state comes on top, and it and the two changes have no limit of
+            # their own.
+            try {
+              Set-Service StorSvc -StartupType Disabled -ErrorAction Stop
+              Stop-Service StorSvc -Force -NoWait -ErrorAction Stop
+              for ($n = 0; $n -lt 30 -and (Get-State) -ne "Stopped/Disabled"; $n++) { Start-Sleep -Seconds 1 }
+            } catch { $why = "$($_.Exception.Message)" -replace "\s+", " " }
+          }
+          $after = Get-State
+          $mitigated = (-not $control -and $after -eq "Stopped/Disabled").ToString().ToLower()
+          $arm = if ($ended) { "ended" } else { $control.ToString().ToLower() }
+          "STORSVC $((Get-Date).ToUniversalTime().ToString('HH:mm:ss')) before=$before after=$after mitigated=$mitigated control=$arm"
+          if (-not $control -and $mitigated -ne "true") { "::warning title=StorSvc not stopped::STORSVC before=$before after=$after mitigated=false control=false error: $why" }
+          try { "control=$arm" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8 -ErrorAction Stop } catch {}
+          exit 0
       - name: Test
         env:
           # M-BR-01 and M-BR-02: a scripted plan on the controlled site, Windows only.
@@ -1215,9 +1301,17 @@ jobs:
         if: always() && runner.os == 'Windows'
         continue-on-error: true
         shell: pwsh
+        env:
+          # Empty when the step above did not run: neither arm.
+          STORSVC_CONTROL: ${{ steps.storsvc.outputs.control }}
         run: |
           $log = Join-Path $env:RUNNER_TEMP "machine-sampler.log"
           if (Test-Path $log) { Get-Content $log | ForEach-Object { "MACHINE $_" } }
+          # The Storage Service after the tests (read only).
+          $state = "unreadable"
+          try { $s = Get-Service StorSvc -ErrorAction Stop; $state = "$($s.Status)/$($s.StartType)" } catch {}
+          $arm = if ($env:STORSVC_CONTROL) { $env:STORSVC_CONTROL } else { "unknown" }
+          "STORSVC end=$state mitigated=$(($arm -eq 'false' -and $state -eq 'Stopped/Disabled').ToString().ToLower()) control=$arm"
           $since = (Get-Date).AddHours(-2)
           foreach ($filter in @(
             @{ LogName = "Application"; ProviderName = "VSS"; StartTime = $since },
@@ -2088,10 +2182,21 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  # The macOS dev tarball is an installable release folder (the manifest the
+  # Windows release has). Besides the checks of the folder run without an
+  # install, macos_package.rs drives the per-user install from that tarball
+  # through the real `orcel` binaries (the macOS M1 activation, SG-000136):
+  # install, verify, `orcel mcp stdio` answering, doctor, a refused tampered
+  # update, an update whose new self-check fails and is restored (the agent
+  # pointed back), a successful update and rollback, uninstall and purge.
   macos-dev-package:
-    name: macOS dev package / macos-latest
-    runs-on: macos-latest
-    timeout-minutes: 40
+    name: macOS dev package / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     env:
       DIST: ${{ github.workspace }}/macos-dist
     steps:
@@ -2109,40 +2214,46 @@ jobs:
           set -euo pipefail
           echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
           os=$(sw_vers -productVersion)
-          echo "MACOS-EVIDENCE job=macos-dev-package runner=macos-latest os=$os build=$(sw_vers -buildVersion) arch=$(uname -m) deployment_target=15.0"
+          echo "MACOS-EVIDENCE job=macos-dev-package runner=${{ matrix.os }} os=$os build=$(sw_vers -buildVersion) arch=$(uname -m) deployment_target=15.0"
+          if [ "${{ matrix.os }}" = macos-15 ] && [ "${os%%.*}" != 15 ]; then
+            echo "::error::the macos-15 leg runs macOS $os" >&2
+            exit 1
+          fi
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24.19.0"
-      - name: Build orceld (release, locked)
-        run: cargo build --release --locked -p orceld
-      # MAC-M1-01: fails unless release orceld was built for macOS with minos 15.0.
-      - name: macOS deployment target is applied (release orceld LC_BUILD_VERSION)
+      - name: Build orceld, orcel and orcel-mcp-host (release, locked)
+        run: cargo build --release --locked -p orceld -p orcel-lifecycle
+      # MAC-M1-01: fails unless each release binary was built for macOS with minos 15.0.
+      - name: macOS deployment target is applied (release LC_BUILD_VERSION)
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
-          bin=target/release/orceld
-          test -f "$bin"
-          show=$(xcrun vtool -show-build "$bin")
-          echo "$show"
-          platform=$(awk '$1 == "platform" { print $2; exit }' <<<"$show")
-          minos=$(awk '$1 == "minos" { print $2; exit }' <<<"$show")
-          echo "MACOS-EVIDENCE job=macos-dev-package runner=macos-latest binary=$bin platform=$platform minos=$minos"
-          if [ "$platform" != MACOS ] || [ "$minos" != 15.0 ]; then
-            echo "::error::$bin has platform=$platform minos=$minos; MACOSX_DEPLOYMENT_TARGET=15.0 was not applied" >&2
-            exit 1
-          fi
+          for bin in target/release/orceld target/release/orcel target/release/orcel-mcp-host; do
+            test -f "$bin"
+            show=$(xcrun vtool -show-build "$bin")
+            echo "$show"
+            platform=$(awk '$1 == "platform" { print $2; exit }' <<<"$show")
+            minos=$(awk '$1 == "minos" { print $2; exit }' <<<"$show")
+            echo "MACOS-EVIDENCE job=macos-dev-package runner=${{ matrix.os }} binary=$bin platform=$platform minos=$minos"
+            if [ "$platform" != MACOS ] || [ "$minos" != 15.0 ]; then
+              echo "::error::$bin has platform=$platform minos=$minos; MACOSX_DEPLOYMENT_TARGET=15.0 was not applied" >&2
+              exit 1
+            fi
+          done
       - name: Build the orcel-contain helper (release, locked, its own workspace)
         run: cargo build --release --locked --manifest-path apps/orcel-contain/Cargo.toml --bin orcel-contain
       - name: Build the MCP edge
         run: |
           npm ci --ignore-scripts
           npm run build --workspace apps/orcel-mcp
-      - name: Build the tarball
+      - name: The release manifest both release scripts write
+        run: node --test scripts/release-manifest.test.mjs
+      - name: Build the tarball (an installable release folder)
         shell: bash
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          bash distribution/macos/package-dev.sh "$version" target/release/orceld apps/orcel-contain/target/release/orcel-contain "$DIST"
+          bash distribution/macos/package-dev.sh target/release apps/orcel-contain/target/release "$DIST"
           ls -l "$DIST"
       - name: Contents, modes, pin, and that orceld answers
         shell: bash
@@ -2155,30 +2266,63 @@ jobs:
           tar -xzf "$tarball" --strip-components=1 -C "$home"
           actual=$(cd "$home" && find . -type f -not -path './app/*' | sort)
           expected=$(sort <<'LIST'
-          ./bin/orcel-contain
-          ./bin/orcel-contain.sha256
+          ./LICENSE
+          ./README.md
+          ./THIRD_PARTY_NOTICES.txt
           ./bin/orcel-mcp
-          ./bin/orceld
-          ./doc/LICENSE
-          ./doc/README.md
-          ./doc/THIRD_PARTY_NOTICES.txt
+          ./manifest.json
+          ./orcel
+          ./orcel-contain
+          ./orcel-contain.sha256
+          ./orcel-mcp-host
+          ./orceld
           LIST
           )
           expected=$(echo "$expected" | sed 's/^ *//' | sort)
           diff <(echo "$expected") <(echo "$actual")
-          test -x "$home/bin/orceld"
-          test -x "$home/bin/orcel-contain"
-          test "$(cat "$home/bin/orcel-contain.sha256")" = "$(shasum -a 256 "$home/bin/orcel-contain" | cut -d ' ' -f 1)"
+          for bin in orcel orcel-mcp-host orceld orcel-contain bin/orcel-mcp; do test -x "$home/$bin"; done
+          test "$(cat "$home/orcel-contain.sha256")" = "$(shasum -a 256 "$home/orcel-contain" | cut -d ' ' -f 1)"
           # No setuid, setgid or sticky bit.
           if find "$home" -perm -1000 -o -perm -2000 -o -perm -4000 | grep .; then exit 1; fi
           mkdir -p "$RUNNER_TEMP/ws"
-          ORCEL_WORKSPACES_JSON="[{\"id\":\"ci\",\"root\":\"$RUNNER_TEMP/ws\"}]" python3 scripts/linux-orceld-probe.py exec "$home/bin/orceld" ci
+          ORCEL_WORKSPACES_JSON="[{\"id\":\"ci\",\"root\":\"$RUNNER_TEMP/ws\"}]" python3 scripts/linux-orceld-probe.py exec "$home/orceld" ci
       - name: A local client through the tarball's MCP server (a test client; no approval is given)
         shell: bash
         run: |
           test -f "$RUNNER_TEMP/orcel-dev/app/orcel-mcp/dist/index.js"
           if find "$RUNNER_TEMP/orcel-dev/app" -name '*.test.js' | grep .; then exit 1; fi
           python3 scripts/dev-build-mcp-check.py "$RUNNER_TEMP/orcel-dev"
+      # Activation checklist item 4 with the switch (SG-000136)
+      # (crates/orcel-lifecycle/tests/macos_package.rs). Each line below is
+      # printed only after its assertions; a skipped test prints none. Each
+      # pattern is a whole evidence line, prefix included, so no fragment can
+      # be matched from another line.
+      - name: The per-user install from the tarball through the orcel commands (SG-000136)
+        shell: bash
+        env:
+          ORCEL_REQUIRE_MACOS_PACKAGE: "1"
+        run: |
+          set -euo pipefail
+          tarball=$(ls "$DIST"/*.tar.gz)
+          export ORCEL_MACOS_PACKAGE_TARBALL="$tarball"
+          node --version
+          log="$RUNNER_TEMP/mac-pkg.log"
+          cargo test --locked -p orcel-lifecycle --test macos_package -- --nocapture --test-threads=1 2>&1 | tee "$log"
+          for line in \
+            "MAC-PKG-EVIDENCE host_platform activated=true os=macos" \
+            "MAC-PKG-EVIDENCE tarball name=orcel-[^ ]+ version=[^ ]+ files=[0-9]+ required=[0-9]+ contain_pin=match no_exe=true" \
+            "MAC-PKG-EVIDENCE install cli=orcel version=[^ ]+ self_check=ok verified=true files=[0-9]+ root_mode=700 agent_loaded=true agent_version=[^ ]+" \
+            "MAC-PKG-EVIDENCE mcp_stdio cli=installed_orcel initialize=ok tools=[0-9]+ system_status_os=macos exit=0" \
+            "MAC-PKG-EVIDENCE mcp_stdio full_user_session=none session_recorded=false fc_fs_write=AUTHORITY_UNAVAILABLE audited=[1-9][0-9]* succeeded=false" \
+            "MAC-PKG-EVIDENCE doctor cli=installed_orcel platform=pass elevation=pass install_integrity=pass version_consistency=pass node_runtime=pass workspaces=pass ipc=pass mcp_stdio_entrypoint=pass update_state=pass healthy=" \
+            "MAC-PKG-EVIDENCE update_refused tampered=true active=[^ ]+ staged_left=false" \
+            "MAC-PKG-EVIDENCE update_failed_self_check to=[^ ]+ outcome=failed_closed reason=self_check_failed marker_reason=self_check_failed restored=[^ ]+ marker=failed staged_left=false cli_restored=true agent_loaded=true agent_version=[^ ]+ plist_replaced=true agent_answered=true" \
+            "MAC-PKG-EVIDENCE update cli=installed_orcel outcome=updated from=[^ ]+ to=[^ ]+ self_check=ok previous=[^ ]+ agent_loaded=true agent_version=[^ ]+ agent_answered=true" \
+            "MAC-PKG-EVIDENCE rollback cli=installed_orcel outcome=rolled_back from=[^ ]+ to=[^ ]+ self_check=ok agent_loaded=true agent_version=[^ ]+ agent_answered=true" \
+            "MAC-PKG-EVIDENCE uninstall cli=installed_orcel removed=[0-9]+ retained=[0-9]+ residual=0 payload_left=false agent_loaded=false plist_left=false config_kept=true" \
+            "MAC-PKG-EVIDENCE purge cli=orcel purged=[0-9]+ residual=0 left_under_root=0 lock_kept=true root_left=true refused_without_yes=true"; do
+            grep -qE "$line" "$log" || { echo "::error::missing $line" >&2; exit 1; }
+          done
       - name: A tampered download fails its checksum
         shell: bash
         run: |
@@ -2193,7 +2337,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: github.event_name == 'workflow_dispatch'
         with:
-          name: orcel-macos-unsigned-dev-${{ github.event.pull_request.head.sha || github.sha }}
+          name: orcel-macos-unsigned-dev-${{ matrix.os }}-${{ github.event.pull_request.head.sha || github.sha }}
           path: ${{ env.DIST }}/
           retention-days: 3
 
@@ -2310,6 +2454,9 @@ jobs:
           node scripts/check-lopdf-advisories.mjs
       - name: Provenance requires the .NET SDK version
         run: node --test scripts/provenance.test.mjs
+      # The manifest code the Windows and macOS release scripts share.
+      - name: The release manifest both release scripts write
+        run: node --test scripts/release-manifest.test.mjs
       # Text and logic only: the linux-packages job runs the real programs.
       - name: The Linux package builds keep their runner and their glibc floor check
         run: node --test scripts/check-linux-glibc-floor.test.mjs
