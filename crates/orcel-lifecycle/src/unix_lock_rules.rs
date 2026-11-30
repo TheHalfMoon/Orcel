@@ -19,8 +19,9 @@
 //!     root a root-owned 0777 one, is refused, because there any user could
 //!     remove a folder the lock just made and put a link in its place. A
 //!     folder only its group can also write (0775, as Fedora's umask 002
-//!     makes `~/.local/state`) is accepted: a member of that group can then
-//!     interfere there, as with any group-writable home folder.
+//!     makes `~/.local/state`) is accepted, for a person in their own folder
+//!     and for root in a root-owned one alike: a member of that group can
+//!     then interfere there, as with any group-writable home folder.
 //! - **The folders the lock makes** below that folder, the root among them,
 //!   are made one level at a time, each by its name in the folder opened
 //!   before it (`mkdirat`, then `openat` without following a link), starting

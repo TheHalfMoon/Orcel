@@ -9,8 +9,9 @@
 //!   waits.
 //! - **A holder that dies.** The kernel releases the lock. The file stays and
 //!   means nothing by itself.
-//! - **Child processes.** The descriptor is close-on-exec (as every file std
-//!   opens), so no program that a command starts keeps the lock. A normal
+//! - **Child processes.** The descriptor is close-on-exec: the file is opened
+//!   with `openat` and `O_CLOEXEC` set on that call (`open_at`), so no
+//!   program that a command starts keeps the lock. A normal
 //!   release unlocks the open file itself, so a process that forked and has
 //!   not called `exec` yet does not keep it either.
 //! - **The file.** It is opened without following a link and without waiting
@@ -28,8 +29,9 @@
 //!   `XDG_STATE_HOME=/tmp/x` works as XP-01 allows it; and the owner's own
 //!   folder (root's, for root) must be sticky if others (o+w) can write it.
 //!   A folder only its group can also write is accepted (Fedora's umask 002
-//!   makes `~/.local/state` 0775): a member of that group can then interfere
-//!   there, as with any group-writable home folder. A link above that
+//!   makes `~/.local/state` 0775), for a person in their own folder and for
+//!   root in a root-owned one alike: a member of that group can then
+//!   interfere there, as with any group-writable home folder. A link above that
 //!   leads nowhere is refused. The missing folders are made one level at a
 //!   time, and each, whoever made it, must be a folder of this user's. The
 //!   rest of the root's permissions are the commands' own checks, because an
@@ -45,8 +47,9 @@
 //!   renamed, after it was judged or made is never followed. On Linux these
 //!   folders are opened with `O_PATH`, so a folder this user can write and
 //!   search but not read (0300, or a 1733 shared one) still works; on macOS
-//!   it is opened for reading, and one this user cannot read fails with a
-//!   message that names it and the missing read permission.
+//!   it is opened for reading, and one that cannot be opened for lack of
+//!   permission fails with a message that names it and both possible causes:
+//!   read permission on it, or search permission on a folder above it.
 //!   A root this user cannot write (0500) and that has no lock file yet is not
 //!   repaired: the command fails with the error of opening the file, where an
 //!   install without this lock would have made it 0700 first.
@@ -280,7 +283,8 @@ fn open_root(root: &Path, uid: u32, between: &mut dyn FnMut(Step)) -> Result<Fil
 /// and `fstatat` take such a handle (`fstat` too, since Linux 3.6), so a
 /// folder this user can write and search but not read (0300, or a 1733
 /// shared folder) still works. Elsewhere (macOS) the folder is opened for
-/// reading, which needs read permission; [`open_error`] says so.
+/// reading, which needs read permission on it as well as search permission
+/// on the folders above it; [`open_error`] names both.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const DIR_HANDLE: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -294,7 +298,7 @@ fn open_error(folder: &Path, error: std::io::Error) -> LifecycleError {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let why = "this user lacks search permission on it or on a folder above it";
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let why = "this user lacks read permission on it, which the lifecycle lock needs to open a folder here";
+    let why = "this user lacks read permission on it, or search permission on a folder above it; the lifecycle lock needs both to open a folder here";
     LifecycleError::io(
         format!(
             "open the folder {} ({why}), so nothing was created in it",
@@ -416,7 +420,7 @@ fn open_judged(root: &Path, judged: &Judged, uid: u32) -> Result<File, Lifecycle
         return Err(refused_below(
             root,
             &judged.path,
-            "was replaced while the folders below it were made".into(),
+            "was replaced after it was judged".into(),
         ));
     }
     crate::unix_lock_rules::judge_above(root, &judged.path, now.uid(), now.mode() & 0o7777, uid)
@@ -1194,12 +1198,141 @@ mod tests {
                 assert_eq!(error.kind, Kind::Io, "{}", error.message);
                 assert!(
                     error.message.contains("lacks read permission")
+                        && error
+                            .message
+                            .contains("search permission on a folder above it")
                         && error.message.contains(&folder.display().to_string()),
                     "{}",
                     error.message
                 );
             }
         }
+    }
+
+    /// An existing root under a folder this user cannot search (0600): the
+    /// root cannot be opened, and on every Unix the message names the root
+    /// and search permission on a folder above it as a cause.
+    #[test]
+    fn a_root_under_a_folder_this_user_cannot_search_names_that_cause() {
+        // Root searches anywhere, so this says nothing for it.
+        if uid() == 0 {
+            return;
+        }
+        let base = layout("lock-unsearchable")
+            .root
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let closed = base.join("closed");
+        let existing = Layout::new(closed.join("orcel"));
+        fs::create_dir_all(&existing.root).unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o600)).unwrap();
+        let result = LifecycleLock::acquire(&existing, LONG).map(drop);
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+        let inside = fs::read_dir(&existing.root).map(|entries| entries.count());
+        let _ = fs::remove_dir_all(&base);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, Kind::Io, "{}", error.message);
+        assert!(
+            error.message.contains("search permission")
+                && error.message.contains("folder above it")
+                && error.message.contains(&existing.root.display().to_string()),
+            "{}",
+            error.message
+        );
+        assert_eq!(inside.unwrap(), 0, "nothing was created in the root");
+    }
+
+    /// A base with a judged folder (`judged`, 0755) above a missing root
+    /// two levels below it, for the tests that change the judged folder
+    /// while the lock works.
+    fn judged_base(label: &str) -> (PathBuf, PathBuf, Layout) {
+        let base = layout(label).root.parent().unwrap().to_path_buf();
+        let judged = base.join("judged");
+        fs::create_dir(&judged).unwrap();
+        fs::set_permissions(&judged, fs::Permissions::from_mode(0o755)).unwrap();
+        let layout = Layout::new(judged.join("x").join("orcel"));
+        (base, judged, layout)
+    }
+
+    /// The judged folder replaced by another folder of the same name between
+    /// the judgement and its open: the open folder is not the one judged
+    /// (device and inode), so the lock is refused and nothing is made in
+    /// either folder.
+    #[test]
+    fn a_judged_folder_replaced_before_it_is_opened_is_refused() {
+        let (base, judged, layout) = judged_base("lock-judged-replaced");
+        let moved = base.join("judged-before");
+        let mut replaced = false;
+        let result = LifecycleLock::acquire_as(&layout, SHORT, uid(), &mut |step| {
+            if step == Step::BeforeCreate && !replaced {
+                replaced = true;
+                fs::rename(&judged, &moved).unwrap();
+                fs::create_dir(&judged).unwrap();
+                fs::set_permissions(&judged, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        })
+        .map(drop);
+        let counts = [&judged, &moved]
+            .map(|folder| fs::read_dir(folder).map(|entries| entries.count()).ok());
+        let _ = fs::remove_dir_all(&base);
+        let error = result.unwrap_err();
+        assert!(replaced);
+        assert_eq!(error.kind, Kind::State, "{}", error.message);
+        assert!(
+            error.message.contains("was replaced after it was judged")
+                && error.message.contains(&judged.display().to_string())
+                && error.message.contains("nothing more was created"),
+            "{}",
+            error.message
+        );
+        assert_eq!(counts, [Some(0), Some(0)], "nothing was made in either");
+    }
+
+    /// The judged folder, still the same one, made writable by others
+    /// between the judgement and its open: it is judged again on the open
+    /// folder and refused, with nothing made in it.
+    #[test]
+    fn a_judged_folder_opened_others_can_write_is_refused() {
+        let (base, judged, layout) = judged_base("lock-judged-opened");
+        let mut widened = false;
+        let result = LifecycleLock::acquire_as(&layout, SHORT, uid(), &mut |step| {
+            if step == Step::BeforeCreate && !widened {
+                widened = true;
+                fs::set_permissions(&judged, fs::Permissions::from_mode(0o777)).unwrap();
+            }
+        })
+        .map(drop);
+        let inside = fs::read_dir(&judged).map(|entries| entries.count()).ok();
+        let _ = fs::remove_dir_all(&base);
+        let error = result.unwrap_err();
+        assert!(widened);
+        assert_eq!(error.kind, Kind::State, "{}", error.message);
+        assert!(error.message.contains("not sticky"), "{}", error.message);
+        assert_eq!(inside, Some(0), "nothing was made in it");
+    }
+
+    /// The judged folder made writable by others while the folders below it
+    /// are made: it is judged once more on the open folder after the last
+    /// level, and the lock is refused before any lock file is made.
+    #[test]
+    fn a_judged_folder_others_can_write_after_the_levels_are_made_is_refused() {
+        let (base, judged, layout) = judged_base("lock-judged-after");
+        let mut widened = false;
+        let result = LifecycleLock::acquire_as(&layout, SHORT, uid(), &mut |step| {
+            if step == Step::LevelMade && !widened {
+                widened = true;
+                fs::set_permissions(&judged, fs::Permissions::from_mode(0o777)).unwrap();
+            }
+        })
+        .map(drop);
+        let lock_made = fs::symlink_metadata(layout.lifecycle_lock()).is_ok();
+        let _ = fs::remove_dir_all(&base);
+        let error = result.unwrap_err();
+        assert!(widened);
+        assert_eq!(error.kind, Kind::State, "{}", error.message);
+        assert!(error.message.contains("not sticky"), "{}", error.message);
+        assert!(!lock_made, "no lock file was made");
     }
 
     /// The judged folder is this user's own and only its group can also write

@@ -244,8 +244,9 @@ impl Drop for AgentGuard {
 
 /// The agent serves: a `system.status` request through its socket (in the
 /// per-user runtime directory) is answered by an `orceld` on macOS, and,
-/// while that connection is still open, the `orceld` launchd started for it
-/// is the one at `orceld`, the expected version's.
+/// while that connection is still open, the process that answered (the
+/// answer's `result.pid`) runs the executable at `orceld`, the expected
+/// version's.
 fn agent_answers_from(orceld: &Path) {
     let runtime = orcel_platform::paths::macos_per_user_runtime_dir()
         .expect("the per-user runtime directory");
@@ -273,18 +274,45 @@ fn agent_answers_from(orceld: &Path) {
         serde_json::from_str(&answer).unwrap_or_else(|error| panic!("{error}: {answer:?}"));
     assert_eq!(response["ok"], json!(true), "{response}");
     assert_eq!(response["result"]["os"], json!("macos"), "{response}");
-    // The connection is still open, so its orceld is still running.
-    let running = Command::new("/usr/bin/pgrep")
-        .args(["-f", orceld.to_str().unwrap()])
-        .stdin(Stdio::null())
-        .output()
-        .expect("run pgrep");
-    assert!(
-        running.status.success(),
-        "no running orceld at {}",
-        orceld.display()
+    // The connection is still open, so the orceld that answered still runs.
+    // The socket's peer pid (`LOCAL_PEERPID`) is not used: launchd makes the
+    // listening socket for the agent (`Sockets` in the plist), and the peer
+    // credentials of a connection come from whoever listened.
+    let pid = response["result"]["pid"]
+        .as_u64()
+        .and_then(|pid| libc::c_int::try_from(pid).ok())
+        .filter(|pid| *pid > 0)
+        .unwrap_or_else(|| panic!("the answer names its pid: {response}"));
+    let running = executable_of(pid)
+        .unwrap_or_else(|| panic!("the orceld that answered (pid {pid}) is not running"));
+    let expected =
+        fs::canonicalize(orceld).unwrap_or_else(|error| panic!("{}: {error}", orceld.display()));
+    let running = fs::canonicalize(&running).unwrap_or(running);
+    assert_eq!(
+        running, expected,
+        "the orceld that answered (pid {pid}) is not the expected version's"
     );
     drop(stream);
+}
+
+/// The executable a running process was started from (`proc_pidpath`), or
+/// `None` when there is no such process.
+fn executable_of(pid: libc::c_int) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: `buffer` is writable for the length passed, and the call writes
+    // at most that many bytes.
+    let length = unsafe {
+        libc::proc_pidpath(
+            pid,
+            buffer.as_mut_ptr().cast::<libc::c_void>(),
+            buffer.len() as u32,
+        )
+    };
+    let length = usize::try_from(length).ok().filter(|length| *length > 0)?;
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(
+        &buffer[..length],
+    )))
 }
 
 /// The `orceld` the agent's plist starts.

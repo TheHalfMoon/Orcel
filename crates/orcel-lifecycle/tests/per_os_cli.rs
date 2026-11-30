@@ -218,9 +218,28 @@ fn macos_refuses_the_commands_outside_the_activation_before_touching_state() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_refuses_the_tunnel_host_before_touching_state() {
-    let home =
-        std::env::temp_dir().join(format!("orcel-per-os-cli-mcp-host-{}", std::process::id()));
-    std::fs::create_dir_all(&home).unwrap();
+    /// Removes the scratch `HOME` also when an assertion fails.
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    // Unique per run: the pid, the time and a counter, and made fresh
+    // (`create_dir` fails on a folder that is already there).
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_nanos())
+        .unwrap_or_default();
+    let home = std::env::temp_dir().join(format!(
+        "orcel-per-os-cli-mcp-host-{}-{nanos}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&home).unwrap();
+    let scratch = Scratch(home.clone());
     for args in [&[][..], &["--launch-pin", "x"][..]] {
         let output = Command::new(env!("CARGO_BIN_EXE_orcel-mcp-host"))
             .args(args)
@@ -247,7 +266,8 @@ fn macos_refuses_the_tunnel_host_before_touching_state() {
             "{args:?} created something in HOME"
         );
     }
-    std::fs::remove_dir_all(&home).unwrap();
+    drop(scratch);
+    assert!(!home.exists(), "the scratch HOME was removed");
     println!(
         "MACOS-CLI-EVIDENCE mcp_host refused=true exit=8 stdout_empty=true home_untouched=true"
     );
