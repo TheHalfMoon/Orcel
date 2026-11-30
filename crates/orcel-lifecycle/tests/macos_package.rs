@@ -18,7 +18,9 @@
 //!   (`AUTHORITY_UNAVAILABLE`), audited, and writes nothing;
 //! - `orcel doctor`'s install checks pass;
 //! - `orcel update` refuses a build whose `orceld` does not match its
-//!   manifest, then updates to a second build (its self-check runs the new
+//!   manifest; to a build whose own `orcel self-check` fails, it fails
+//!   closed, restores the first version and points the agent back at it;
+//!   then it updates to a second build (its self-check runs the new
 //!   `orcel` with the caller's `HOME`) and rewrites the agent for it;
 //!   `orcel rollback` goes back to the first;
 //! - `orcel uninstall` unloads and removes the agent and the payload and
@@ -136,6 +138,32 @@ fn second_build(release: &Path, version: &str) -> PathBuf {
     manifest.version = version.to_owned();
     fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
     dir
+}
+
+/// A second build whose `orcel` is a script that exits 1, listed in its
+/// manifest with its own size and hash: the build verifies and installs,
+/// but its own `orcel self-check` fails.
+fn failing_self_check_build(release: &Path, version: &str) -> PathBuf {
+    let dir = second_build(release, version);
+    let script = b"#!/bin/sh\nexit 1\n";
+    fs::write(dir.join("orcel"), script).unwrap();
+    fs::set_permissions(dir.join("orcel"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = dir.join(MANIFEST_FILE);
+    let mut manifest: Manifest = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let entry = manifest
+        .files
+        .iter_mut()
+        .find(|file| file.path == "orcel")
+        .expect("the manifest lists orcel");
+    entry.size = script.len() as u64;
+    entry.sha256 = sha256_bytes(script);
+    fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+    dir
+}
+
+fn inode(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).unwrap().ino()
 }
 
 fn next_patch(version: &str) -> String {
@@ -613,6 +641,55 @@ fn the_dev_tarball_installs_serves_mcp_updates_rolls_back_and_uninstalls() {
     assert_eq!(agent_orceld(&plist), version);
     println!("MAC-PKG-EVIDENCE update_refused tampered=true active={version} staged_left=false");
 
+    // `orcel update` to a build that verifies and is activated, but whose
+    // own `orcel self-check` fails: the update fails closed, restores the
+    // first version (its bin/orcel and its current.json) and points the
+    // agent back at that version's orceld.
+    let failing = failing_self_check_build(&release, &next);
+    manifest::verify_release(&failing).expect("the failing build is a release");
+    let plist_before = inode(&plist);
+    let (updated, stdout, stderr) = orcel(
+        &cli,
+        &home,
+        &["update", "--source", failing.to_str().unwrap()],
+    );
+    assert!(!updated, "the new self-check fails: {stdout}{stderr}");
+    assert!(stderr.contains("self-check"), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "the update to {next} failed and Orcel {version} was restored"
+        )),
+        "{stderr}"
+    );
+    let marker = update::read_marker(&layout)
+        .expect("read the update marker")
+        .expect("a failed update leaves its marker");
+    assert_eq!(marker.state, UpdateState::Failed);
+    assert_eq!(marker.to, next);
+    assert!(
+        !root.join("versions").join(&next).exists(),
+        "the staged version is gone"
+    );
+    assert_eq!(
+        fs::read(&cli).unwrap(),
+        fs::read(version_dir.join("orcel")).unwrap(),
+        "bin/orcel is the first version's again"
+    );
+    assert_eq!(self_check(&cli, &home), version);
+    let state = installer.verify().expect("the first version verifies");
+    assert_eq!(state.active.version, version);
+    assert_eq!(state.record.previous, None);
+    assert!(agent_loaded(), "the agent is loaded after the restore");
+    assert_eq!(agent_orceld(&plist), version);
+    assert_ne!(
+        inode(&plist),
+        plist_before,
+        "the agent's plist was rewritten"
+    );
+    println!(
+        "MAC-PKG-EVIDENCE update_failed_self_check to={next} outcome=failed_closed reason=self_check_failed restored={version} marker=failed staged_left=false cli_restored=true agent_loaded=true agent_version={version} agent_rewritten=true"
+    );
+
     // `orcel update` to a second build. Its last step runs the new
     // version's `orcel self-check` with the caller's HOME, which now
     // verifies; the agent is rewritten for the new orceld.
@@ -719,4 +796,5 @@ fn the_dev_tarball_installs_serves_mcp_updates_rolls_back_and_uninstalls() {
     let _ = fs::remove_dir_all(release.parent().unwrap());
     let _ = fs::remove_dir_all(second.parent().unwrap());
     let _ = fs::remove_dir_all(tampered.parent().unwrap());
+    let _ = fs::remove_dir_all(failing.parent().unwrap());
 }

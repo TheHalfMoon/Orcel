@@ -131,15 +131,12 @@ impl Os {
                 "the ChatGPT tunnel and its supervised client run on Windows only for now"
             }
             "app" => "the Orcel desktop app is on Windows only for now",
-            "remote" => {
-                "remote sessions through a relay are not part of the macOS install \
-                 (SG-000136) yet"
-            }
+            "remote" => "remote sessions through a relay are not part of the macOS install yet",
             "full-control" | "authority" | "browser" => {
                 "Full User desktop control and the Orcel authority service that grants its \
                  leases are Windows only for now"
             }
-            _ => "it is not part of the macOS install (SG-000136) yet",
+            _ => "it is not part of the macOS install yet",
         };
         Some(format!(
             "macOS doesn't support `orcel {command}` yet: {what}. Local MCP clients use \
@@ -297,7 +294,8 @@ mod tests {
     }
 
     /// macOS runs only the SG-000136 allowlist and refuses everything else,
-    /// and says so; no other OS refuses anything here.
+    /// and says so without naming an internal grain id; no other OS refuses
+    /// anything here.
     #[test]
     fn macos_refuses_every_command_outside_the_activation() {
         for command in [
@@ -323,6 +321,7 @@ mod tests {
                 "{refusal}"
             );
             assert!(refusal.contains("orcel mcp stdio"), "{refusal}");
+            assert!(!refusal.contains("SG-"), "{refusal}");
             for os in [Os::Windows, Os::Linux, Os::Other] {
                 assert_eq!(os.unsupported_command(command), None, "{os:?} {command}");
             }

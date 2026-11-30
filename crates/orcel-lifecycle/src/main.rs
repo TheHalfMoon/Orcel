@@ -182,6 +182,11 @@ Install and maintenance:
       A purge removes everything Orcel keeps in ~/Library/Application Support/Orcel except
       that folder and its lifecycle.lock, which you can delete when no Orcel command runs.
       Workspaces are never touched.
+  orcel self-check
+      Verify the install: every payload file against its manifest, the version pointer,
+      the bin/orcel copy and the folder's owner-only permissions. Exits non-zero when
+      anything fails. `orcel update` runs it with the new version and restores the
+      earlier version if it fails.
   orcel version
       Show this CLI version and the installed and previous versions.
 
@@ -902,6 +907,7 @@ mod tests {
             "Not supported on macOS yet",
             "orcel start, stop, status, supervise and tunnel refuse",
             "orcel app refuses",
+            "orcel self-check",
         ] {
             assert!(help.contains(macos), "{macos}");
         }

@@ -345,6 +345,26 @@ jobs:
           for line in "MAC-M1-03-EVIDENCE install root=" "MAC-M1-03-EVIDENCE uninstall removed=" "MAC-M1-03-EVIDENCE refused tampered=true" "MAC-M1-03-EVIDENCE refused symlink=true" "MAC-M1-03-EVIDENCE refused group_writable_file=true" "MAC-M1-03-EVIDENCE refused admin_writable_ancestor=true" "MAC-M1-07-EVIDENCE agent loaded=true" "MAC-M1-07-EVIDENCE bootout loaded=false" "MAC-M1-07-EVIDENCE unmovable_log install=ok noted=true answered=true" "MAC-M1-07-EVIDENCE reload reloads=2 answered_after=3 orceld_running_at_reload=true" "MAC-M1-07-EVIDENCE config_reload added_in_plist=true served_after_add=true removed_from_plist=true refused_after_remove=true code=WORKSPACE_DENIED served_after_remove=true loaded=true" "MAC-M1-08-EVIDENCE no_install sibling_orceld_present=true refused=true reason=not_installed orceld_launched=false" "MAC-M1-08-EVIDENCE cli_strong_path orcel=installed_bin orceld=installed_verified prompt_line=true code=APPROVAL_[A-Z_]* revoked=false audited=[1-9][0-9]* bypass_env_ignored=true tampered_refused=true agent_unloaded=true seconds=" "MAC-M1-08-EVIDENCE installed_orceld code=APPROVAL_" "MAC-M1-08-EVIDENCE strong_path orceld=installed_verified sibling_used=false code=APPROVAL_"; do
             grep -q "$line" "$log" || { echo "::error::missing $line" >&2; exit 1; }
           done
+      # The real `orcel` and `orcel-mcp-host` on macOS (tests/per_os_cli.rs):
+      # every command outside the SG-000136 allowlist, `browser` and the tunnel
+      # host among them, refuses before it reads or creates anything, and an
+      # allowlisted command answers instead of refusing. Each line is
+      # required whole: after an optional libtest prefix, the full evidence
+      # line to its end.
+      - name: macOS CLI refusals outside the activation (per_os_cli)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/mac-cli.log"
+          cargo test -p orcel-lifecycle --test per_os_cli -- --nocapture --test-threads=1 2>&1 | tee "$log"
+          for line in \
+            "MACOS-CLI-EVIDENCE refused=start,stop,status,supervise,tunnel,app exit=8 home_untouched=true" \
+            "MACOS-CLI-EVIDENCE refused=remote,exec,search,full-control,authority,audit,state,browser exit=8 home_untouched=true" \
+            "MACOS-CLI-EVIDENCE mcp_host refused=true exit=8 stdout_empty=true home_untouched=true" \
+            "MACOS-CLI-EVIDENCE activated self_check=not_installed not_activated=false"; do
+            grep -qE "(^|\.\.\. )${line}\$" "$log" || { echo "::error::missing $line" >&2; exit 1; }
+          done
       - name: Live clipboard roundtrip (macOS)
         if: runner.os == 'macOS'
         env:
@@ -2167,7 +2187,8 @@ jobs:
   # install, macos_package.rs drives the per-user install from that tarball
   # through the real `orcel` binaries (the macOS M1 activation, SG-000136):
   # install, verify, `orcel mcp stdio` answering, doctor, a refused tampered
-  # update, a successful update and rollback, uninstall and purge.
+  # update, an update whose new self-check fails and is restored (the agent
+  # pointed back), a successful update and rollback, uninstall and purge.
   macos-dev-package:
     name: macOS dev package / ${{ matrix.os }}
     strategy:
@@ -2295,6 +2316,7 @@ jobs:
             "MAC-PKG-EVIDENCE mcp_stdio full_user_session=none session_recorded=false fc_fs_write=AUTHORITY_UNAVAILABLE audited=[1-9][0-9]* succeeded=false" \
             "MAC-PKG-EVIDENCE doctor cli=installed_orcel platform=pass elevation=pass install_integrity=pass version_consistency=pass node_runtime=pass workspaces=pass ipc=pass mcp_stdio_entrypoint=pass update_state=pass healthy=" \
             "MAC-PKG-EVIDENCE update_refused tampered=true active=[^ ]+ staged_left=false" \
+            "MAC-PKG-EVIDENCE update_failed_self_check to=[^ ]+ outcome=failed_closed reason=self_check_failed restored=[^ ]+ marker=failed staged_left=false cli_restored=true agent_loaded=true agent_version=[^ ]+ agent_rewritten=true" \
             "MAC-PKG-EVIDENCE update cli=installed_orcel outcome=updated from=[^ ]+ to=[^ ]+ self_check=ok previous=[^ ]+ agent_loaded=true agent_version=[^ ]+" \
             "MAC-PKG-EVIDENCE rollback cli=installed_orcel outcome=rolled_back from=[^ ]+ to=[^ ]+ self_check=ok agent_loaded=true agent_version=[^ ]+" \
             "MAC-PKG-EVIDENCE uninstall cli=installed_orcel removed=[0-9]+ retained=[0-9]+ residual=0 payload_left=false agent_loaded=false plist_left=false config_kept=true" \
