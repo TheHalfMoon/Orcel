@@ -242,6 +242,51 @@ impl Drop for AgentGuard {
     }
 }
 
+/// The agent serves: a `system.status` request through its socket (in the
+/// per-user runtime directory) is answered by an `orceld` on macOS, and,
+/// while that connection is still open, the `orceld` launchd started for it
+/// is the one at `orceld`, the expected version's.
+fn agent_answers_from(orceld: &Path) {
+    let runtime = orcel_platform::paths::macos_per_user_runtime_dir()
+        .expect("the per-user runtime directory");
+    let socket = launchd::socket_path(&runtime);
+    let stream = std::os::unix::net::UnixStream::connect(&socket).expect("connect to the agent");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    let request = json!({
+        "version": 1,
+        "request_id": "mac-pkg-agent",
+        "client_session_id": "mac-pkg-agent",
+        "workspace_id": "ci",
+        "capability": "system.status",
+        "operation": "get",
+        "target": null,
+        "arguments": {},
+    });
+    let mut line = request.to_string();
+    line.push('\n');
+    (&stream).write_all(line.as_bytes()).unwrap();
+    let mut answer = String::new();
+    BufReader::new(&stream).read_line(&mut answer).unwrap();
+    let response: Value =
+        serde_json::from_str(&answer).unwrap_or_else(|error| panic!("{error}: {answer:?}"));
+    assert_eq!(response["ok"], json!(true), "{response}");
+    assert_eq!(response["result"]["os"], json!("macos"), "{response}");
+    // The connection is still open, so its orceld is still running.
+    let running = Command::new("/usr/bin/pgrep")
+        .args(["-f", orceld.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run pgrep");
+    assert!(
+        running.status.success(),
+        "no running orceld at {}",
+        orceld.display()
+    );
+    drop(stream);
+}
+
 /// The `orceld` the agent's plist starts.
 fn agent_orceld(plist: &Path) -> String {
     let text = fs::read_to_string(plist).expect("the agent's plist");
@@ -654,7 +699,10 @@ fn the_dev_tarball_installs_serves_mcp_updates_rolls_back_and_uninstalls() {
         &["update", "--source", failing.to_str().unwrap()],
     );
     assert!(!updated, "the new self-check fails: {stdout}{stderr}");
-    assert!(stderr.contains("self-check"), "{stderr}");
+    assert!(
+        stderr.contains("the new version's self-check failed"),
+        "the self-check ran and failed, not timed out: {stderr}"
+    );
     assert!(
         stderr.contains(&format!(
             "the update to {next} failed and Orcel {version} was restored"
@@ -666,6 +714,14 @@ fn the_dev_tarball_installs_serves_mcp_updates_rolls_back_and_uninstalls() {
         .expect("a failed update leaves its marker");
     assert_eq!(marker.state, UpdateState::Failed);
     assert_eq!(marker.to, next);
+    assert!(
+        marker
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("the new version's self-check failed")),
+        "the marker records why: {:?}",
+        marker.reason
+    );
     assert!(
         !root.join("versions").join(&next).exists(),
         "the staged version is gone"
@@ -684,10 +740,11 @@ fn the_dev_tarball_installs_serves_mcp_updates_rolls_back_and_uninstalls() {
     assert_ne!(
         inode(&plist),
         plist_before,
-        "the agent's plist was rewritten"
+        "the agent's plist was replaced"
     );
+    agent_answers_from(&version_dir.join("orceld"));
     println!(
-        "MAC-PKG-EVIDENCE update_failed_self_check to={next} outcome=failed_closed reason=self_check_failed restored={version} marker=failed staged_left=false cli_restored=true agent_loaded=true agent_version={version} agent_rewritten=true"
+        "MAC-PKG-EVIDENCE update_failed_self_check to={next} outcome=failed_closed reason=self_check_failed marker_reason=self_check_failed restored={version} marker=failed staged_left=false cli_restored=true agent_loaded=true agent_version={version} plist_replaced=true agent_answered=true"
     );
 
     // `orcel update` to a second build. Its last step runs the new
@@ -716,8 +773,9 @@ fn the_dev_tarball_installs_serves_mcp_updates_rolls_back_and_uninstalls() {
     );
     assert!(agent_loaded(), "the agent is loaded after the update");
     assert_eq!(agent_orceld(&plist), next);
+    agent_answers_from(&root.join("versions").join(&next).join("orceld"));
     println!(
-        "MAC-PKG-EVIDENCE update cli=installed_orcel outcome=updated from={version} to={next} self_check=ok previous={version} agent_loaded=true agent_version={next}"
+        "MAC-PKG-EVIDENCE update cli=installed_orcel outcome=updated from={version} to={next} self_check=ok previous={version} agent_loaded=true agent_version={next} agent_answered=true"
     );
 
     // `orcel rollback` goes back to the first version.
@@ -730,8 +788,9 @@ fn the_dev_tarball_installs_serves_mcp_updates_rolls_back_and_uninstalls() {
     assert_eq!(installer.verify().expect("verify").active.version, version);
     assert!(agent_loaded(), "the agent is loaded after the rollback");
     assert_eq!(agent_orceld(&plist), version);
+    agent_answers_from(&version_dir.join("orceld"));
     println!(
-        "MAC-PKG-EVIDENCE rollback cli=installed_orcel outcome=rolled_back from={next} to={version} self_check=ok agent_loaded=true agent_version={version}"
+        "MAC-PKG-EVIDENCE rollback cli=installed_orcel outcome=rolled_back from={next} to={version} self_check=ok agent_loaded=true agent_version={version} agent_answered=true"
     );
 
     // `orcel uninstall` through the installed `bin/orcel` removes the agent

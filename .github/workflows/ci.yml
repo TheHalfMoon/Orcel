@@ -2316,9 +2316,9 @@ jobs:
             "MAC-PKG-EVIDENCE mcp_stdio full_user_session=none session_recorded=false fc_fs_write=AUTHORITY_UNAVAILABLE audited=[1-9][0-9]* succeeded=false" \
             "MAC-PKG-EVIDENCE doctor cli=installed_orcel platform=pass elevation=pass install_integrity=pass version_consistency=pass node_runtime=pass workspaces=pass ipc=pass mcp_stdio_entrypoint=pass update_state=pass healthy=" \
             "MAC-PKG-EVIDENCE update_refused tampered=true active=[^ ]+ staged_left=false" \
-            "MAC-PKG-EVIDENCE update_failed_self_check to=[^ ]+ outcome=failed_closed reason=self_check_failed restored=[^ ]+ marker=failed staged_left=false cli_restored=true agent_loaded=true agent_version=[^ ]+ agent_rewritten=true" \
-            "MAC-PKG-EVIDENCE update cli=installed_orcel outcome=updated from=[^ ]+ to=[^ ]+ self_check=ok previous=[^ ]+ agent_loaded=true agent_version=[^ ]+" \
-            "MAC-PKG-EVIDENCE rollback cli=installed_orcel outcome=rolled_back from=[^ ]+ to=[^ ]+ self_check=ok agent_loaded=true agent_version=[^ ]+" \
+            "MAC-PKG-EVIDENCE update_failed_self_check to=[^ ]+ outcome=failed_closed reason=self_check_failed marker_reason=self_check_failed restored=[^ ]+ marker=failed staged_left=false cli_restored=true agent_loaded=true agent_version=[^ ]+ plist_replaced=true agent_answered=true" \
+            "MAC-PKG-EVIDENCE update cli=installed_orcel outcome=updated from=[^ ]+ to=[^ ]+ self_check=ok previous=[^ ]+ agent_loaded=true agent_version=[^ ]+ agent_answered=true" \
+            "MAC-PKG-EVIDENCE rollback cli=installed_orcel outcome=rolled_back from=[^ ]+ to=[^ ]+ self_check=ok agent_loaded=true agent_version=[^ ]+ agent_answered=true" \
             "MAC-PKG-EVIDENCE uninstall cli=installed_orcel removed=[0-9]+ retained=[0-9]+ residual=0 payload_left=false agent_loaded=false plist_left=false config_kept=true" \
             "MAC-PKG-EVIDENCE purge cli=orcel purged=[0-9]+ residual=0 left_under_root=0 lock_kept=true root_left=true refused_without_yes=true"; do
             grep -qE "$line" "$log" || { echo "::error::missing $line" >&2; exit 1; }
