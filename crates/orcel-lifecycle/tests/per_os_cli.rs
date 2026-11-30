@@ -156,7 +156,7 @@ fn linux_still_refuses_the_install() {
 fn macos_refuses_the_commands_outside_the_activation_before_touching_state() {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let cases: [&[&str]; 16] = [
+    let cases: [&[&str]; 18] = [
         &["remote", "enable", "--relay", "https://relay.orcel.test"],
         &["remote", "pair"],
         &["remote", "connect"],
@@ -173,6 +173,8 @@ fn macos_refuses_the_commands_outside_the_activation_before_touching_state() {
         &["authority", "status"],
         &["audit", "verify"],
         &["state"],
+        &["browser", "status"],
+        &["browser", "grant"],
     ];
     for args in cases {
         let home = std::env::temp_dir().join(format!(
@@ -207,5 +209,46 @@ fn macos_refuses_the_commands_outside_the_activation_before_touching_state() {
         );
         std::fs::remove_dir_all(&home).unwrap();
     }
-    println!("MACOS-CLI-EVIDENCE refused=remote,exec,search,full-control,authority,audit,state exit=8 home_untouched=true");
+    println!("MACOS-CLI-EVIDENCE refused=remote,exec,search,full-control,authority,audit,state,browser exit=8 home_untouched=true");
+}
+
+/// The tunnel host `orcel-mcp-host` is not part of the macOS install: run
+/// as a tunnel client would start it, it refuses before it reads, records
+/// or creates anything.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_refuses_the_tunnel_host_before_touching_state() {
+    let home =
+        std::env::temp_dir().join(format!("orcel-per-os-cli-mcp-host-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    for args in [&[][..], &["--launch-pin", "x"][..]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_orcel-mcp-host"))
+            .args(args)
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run orcel-mcp-host");
+        assert_eq!(output.status.code(), Some(8), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.starts_with("orcel-mcp-host: macOS doesn't support `orcel tunnel` yet"),
+            "{args:?}: {stderr}"
+        );
+        assert!(!stderr.contains("SG-"), "{stderr}");
+        assert!(
+            output.stdout.is_empty(),
+            "stdout is the MCP channel: {args:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&home).unwrap().count(),
+            0,
+            "{args:?} created something in HOME"
+        );
+    }
+    std::fs::remove_dir_all(&home).unwrap();
+    println!(
+        "MACOS-CLI-EVIDENCE mcp_host refused=true exit=8 stdout_empty=true home_untouched=true"
+    );
 }
