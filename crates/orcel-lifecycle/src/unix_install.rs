@@ -495,10 +495,11 @@ mod macos {
     /// Unloads the agent and waits until it is: `launchctl bootout` can
     /// answer before launchd is done, and a new agent of the same label
     /// cannot be loaded until then. The wait outlasts the plist's
-    /// `ExitTimeOut` ([`launchd::UNLOAD_WAIT`]).
-    fn bootout(label: &str) -> Result<(), LifecycleError> {
+    /// `ExitTimeOut` ([`launchd::UNLOAD_WAIT`]). Returns whether it was
+    /// loaded: `false` when there was nothing to unload.
+    fn bootout(label: &str) -> Result<bool, LifecycleError> {
         if !loaded(label)? {
-            return Ok(());
+            return Ok(false);
         }
         let output = launchctl(&["bootout", &format!("{}/{label}", domain()?)])?;
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -523,7 +524,7 @@ mod macos {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Removes a leftover socket of this user; anything else there is an
@@ -547,9 +548,10 @@ mod macos {
     impl Platform for MacosPlatform {
         /// Writes the agent for the `orceld` of the active version, with the
         /// configured workspaces, and loads it in place of an earlier one.
-        fn refresh_service(&self, layout: &Layout, orceld: &Path) -> Result<(), LifecycleError> {
+        /// Returns whether an earlier agent was loaded, and so restarted.
+        fn refresh_service(&self, layout: &Layout, orceld: &Path) -> Result<bool, LifecycleError> {
             let Some((plist_dir, label, socket, extra)) = self.agent()? else {
-                return Ok(());
+                return Ok(false);
             };
             let config = crate::config::Config::load(layout)?;
             let stderr_log = super::move_agent_log_aside(layout);
@@ -563,6 +565,17 @@ mod macos {
                 environment,
             };
             let text = launchd::plist(&spec)?;
+            let plist_path = plist_dir.join(spec.plist_file_name());
+            // `launchctl bootstrap` takes the plist's path as text. Checked
+            // before anything is changed, so this refusal never unloads the agent.
+            let plist_text = plist_path
+                .to_str()
+                .ok_or_else(|| {
+                    LifecycleError::state(
+                        "the launchd agent's folder is not valid UTF-8; the agent was not unloaded",
+                    )
+                })?
+                .to_owned();
             let socket_dir = socket.parent().ok_or_else(|| {
                 LifecycleError::state("the orceld socket path has no parent folder")
             })?;
@@ -572,9 +585,8 @@ mod macos {
             std::fs::create_dir_all(&plist_dir).map_err(|error| {
                 LifecycleError::io(format!("create {}", plist_dir.display()), error)
             })?;
-            let plist_path = plist_dir.join(spec.plist_file_name());
             // Until the unload, a failure leaves the earlier agent loaded as it was.
-            bootout(&label).map_err(|error| {
+            let was_loaded = bootout(&label).map_err(|error| {
                 LifecycleError::new(
                     error.kind,
                     format!(
@@ -600,14 +612,8 @@ mod macos {
                     LifecycleError::io(format!("write {}", plist_path.display()), error)
                 })
                 .map_err(|error| unloaded("writing the new plist", error))?;
-            let plist_text = plist_path
-                .to_str()
-                .ok_or_else(|| {
-                    LifecycleError::state("the launchd agent's folder is not valid UTF-8")
-                })
-                .map_err(|error| unloaded("naming the new plist", error))?;
             let domain = domain().map_err(|error| unloaded("loading the new plist", error))?;
-            let output = launchctl(&["bootstrap", &domain, plist_text])
+            let output = launchctl(&["bootstrap", &domain, &plist_text])
                 .map_err(|error| unloaded("loading the new plist", error))?;
             if !output.status.success() {
                 return Err(LifecycleError::platform(format!(
@@ -616,7 +622,7 @@ mod macos {
                     String::from_utf8_lossy(&output.stderr).trim()
                 )));
             }
-            Ok(())
+            Ok(was_loaded)
         }
 
         /// The agent's plist carries the configured workspaces and previews.

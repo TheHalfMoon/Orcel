@@ -296,6 +296,9 @@ pub(crate) mod test_support {
         /// (the macOS launchd agent), and the `orceld` paths it was pointed at.
         pub service: bool,
         pub refreshed: RefCell<Vec<PathBuf>>,
+        /// Whether that service is loaded: every refresh loads it, and a test
+        /// clears it to stand for an agent that was not loaded.
+        pub service_loaded: std::cell::Cell<bool>,
         /// What `begin_runtime_session` returns instead of the real (Windows)
         /// session: `None` keeps the trait's default.
         pub runtime_session: Option<Option<crate::full_control::RuntimeSessionRecord>>,
@@ -316,6 +319,7 @@ pub(crate) mod test_support {
                 macos_version: "15.8.2".into(),
                 service: false,
                 refreshed: RefCell::new(Vec::new()),
+                service_loaded: std::cell::Cell::new(false),
                 runtime_session: None,
             }
         }
@@ -408,9 +412,9 @@ pub(crate) mod test_support {
             &self,
             _layout: &crate::layout::Layout,
             orceld: &Path,
-        ) -> Result<(), LifecycleError> {
+        ) -> Result<bool, LifecycleError> {
             self.refreshed.borrow_mut().push(orceld.to_path_buf());
-            Ok(())
+            Ok(self.service_loaded.replace(true))
         }
         fn os_version(&self) -> Result<crate::platform::OsVersion, LifecycleError> {
             use crate::platform::OsVersion;
