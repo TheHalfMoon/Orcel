@@ -207,9 +207,35 @@ test("SG-000094 and SG-000095 are closed and SG-000096 and SG-000097 are the onl
   // session with no tracking issue. SG-000135 (ORCEL-BROWSER, the Orcel
   // Browser Session Broker, browser-full profile and Full Access browser
   // leases) runs beside them by founder decision of 2026-11-17, given in the
-  // same way; no other grain may be open, and SG-000101 and SG-000102 stay
-  // reserved.
-  assert.deepEqual(open.sort(), ["SG-000096", "SG-000097", "SG-000127", "SG-000128", "SG-000131", "SG-000132", "SG-000133", "SG-000134", "SG-000135"]);
+  // same way. SG-000136 (ORCEL-MACOS, the macOS M1 activation) runs beside
+  // them by founder approval of 2026-11-23, given in the same way; no other
+  // grain may be open, and SG-000101 and SG-000102 stay reserved.
+  assert.deepEqual(open.sort(), ["SG-000096", "SG-000097", "SG-000127", "SG-000128", "SG-000131", "SG-000132", "SG-000133", "SG-000134", "SG-000135", "SG-000136"]);
+  // The SG-000136 activation carries the switch itself: a GRAIN with no
+  // tracking issue whose activation delta is the orcel lifecycle and MCP
+  // commands on macOS, with no Full User or distribution widening, the
+  // founder's approval quoted verbatim and the hardware left UNVERIFIED.
+  const sg136 = readJson<{
+    program: string;
+    state: string;
+    base: string;
+    planning_issue: number | null;
+    authority_delta: Record<string, string>;
+    decisions: { status: string; decision: string }[];
+    unverified: string[];
+    activation_note: string;
+  }>(".specgrain/specs/SG-000136.json");
+  assert.equal(sg136.program, "ORCEL-MACOS");
+  assert.equal(sg136.state, "GRAIN");
+  assert.equal(sg136.base, "f5a1db3240fd1b20833b112f6ea250d6ff832726");
+  assert.equal(sg136.planning_issue, null);
+  assert.match(sg136.authority_delta.activation ?? "", /^The `orcel` lifecycle and MCP commands on macOS \(MAC-M1-03 onward\)/);
+  assert.match(sg136.authority_delta.full_user ?? "", /^None\. /);
+  assert.match(sg136.authority_delta.distribution ?? "", /^None\. The build is unsigned and not notarized/);
+  assert.ok(sg136.decisions.some((entry) => entry.status === "DECIDED (founder, 2026-11-23)" && entry.decision.includes('"Yes, after fixes merge"')));
+  assert.equal(sg136.unverified.length, 7);
+  assert.match(sg136.authority_delta.remote ?? "", /^None\. `orcel remote` refuses on macOS/);
+  assert.match(sg136.activation_note, /founder's approval 1 of 2026-11-23/);
   // The SG-000135 activation grants nothing: a GRAIN with no tracking issue,
   // its activation delta "None." and its release delta starting "None.".
   const sg135 = readJson<{

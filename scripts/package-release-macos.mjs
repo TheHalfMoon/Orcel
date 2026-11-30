@@ -7,8 +7,8 @@
 // It is an UNSIGNED development build, not a release: signing, notarization
 // and an app bundle are XP-16, which waits on FD-05. The binaries carry only
 // the ad-hoc signature the linker gives them on Apple Silicon. The per-user
-// install that reads this layout is not activated on macOS yet
-// (`host_platform()`); see distribution/macos/README.md.
+// install that reads this layout is activated on macOS (SG-000136); see
+// distribution/macos/README.md.
 //
 // Usage (on macOS):
 //   node scripts/package-release-macos.mjs --out <empty-or-new-dir> --arch <aarch64|x86_64>

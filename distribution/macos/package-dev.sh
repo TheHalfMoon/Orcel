@@ -3,7 +3,7 @@
 # SHA256SUMS-macos.txt over it. Its top folder is an installable release
 # folder: scripts/package-release-macos.mjs lays it out with the same
 # manifest.json as the Windows release, which the lifecycle installer
-# verifies. The per-user install is not activated on macOS yet, so for now
+# verifies. `orcel install` installs it per user on macOS (SG-000136), and
 # the folder also runs without an install (bin/orcel-mcp).
 #
 # This is not a release. Signing, notarization and the app bundle are XP-16,

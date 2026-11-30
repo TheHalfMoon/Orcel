@@ -1,0 +1,98 @@
+{
+  "id": "SG-000136",
+  "title": "macOS M1 activation: the unsigned developer per-user install and the orcel lifecycle and MCP commands on macOS",
+  "program": "ORCEL-MACOS",
+  "state": "GRAIN",
+  "risk": "high",
+  "created": "2026-11-30",
+  "base": "f5a1db3240fd1b20833b112f6ea250d6ff832726",
+  "planning_issue": null,
+  "dependencies": [],
+  "dependency_notes": {
+    "macos_m1_slices": "No earlier grain is a dependency: the macOS M1 slices merged as inert engineering without a grain, each with exact-head CI on Windows, macOS and Linux (docs/orcel/implementation-readiness/prep/MACOS_M0_READINESS.md section 10): MAC-M1-01 and MAC-M1-02 (#834), MAC-M1-03 (#835), MAC-M1-04 and MAC-M1-09 (#784), MAC-M1-05 (#782), MAC-M1-06 (#779), MAC-M1-07 and MAC-M1-08 (#839, follow-ups #840), the activation preparation (#841), and the fixes the founder's approval waited for: launchd, the lifecycle lock and the state root (#852, #864, #866), doctor, launchd refresh and per-OS messages (#867), the installable package and its end-to-end runner test (#868), and MCP without a Full User session with emergency revoke's STRONG path (#869)."
+  },
+  "objective": "Turn on the macOS per-user install that MAC-M1-03 onward built and left inert: `host_platform()` in crates/orcel-lifecycle returns `unix_install::MacosPlatform` on macOS, so the `orcel` lifecycle and MCP commands run on macOS from the unsigned development tarball, under `~/Library/Application Support/Orcel`, with the per-user launchd agent `ai.orcel.orceld`. Only the commands this grain names run on macOS, by an explicit allowlist (`per_os::MACOS_COMMANDS`): `install`, `uninstall` (with `--purge-data --yes`), `update`, `rollback`, `self-check` (verify), `doctor`, `mcp stdio`, `mcp serve`, `workspace`, `approvals`, `emergency-revoke`, `help` and `version`. Every other command refuses on macOS before it reads or creates anything, saying macOS doesn't support it yet: `remote` (enable, pair, connect, allow, revoke, status, migrate-secrets), `exec`, `search`, `full-control`, `authority`, `audit`, `browser`, `state`, `start`, `stop`, `status`, `supervise`, `tunnel`, `app`, any command added later, and the tunnel host `orcel-mcp-host`. Linux keeps the unsupported platform and Windows is unchanged. Spec: MACOS_M0_READINESS.md section 8 (founder approval 1), section 10 item 7 and its activation checklist (items 1 to 6), and the MAC-M1-08 notes.",
+  "scope": {
+    "include": [
+      "The switch: `host_platform()` returns `MacosPlatform::default()` on macOS only, behind an explicit macOS command allowlist (`per_os::MACOS_COMMANDS`: `install`, `uninstall` (with `--purge-data --yes`), `update`, `rollback`, `self-check` (verify), `doctor`, `mcp stdio`, `mcp serve`, `workspace`, `approvals`, `emergency-revoke`, `help` and `version`); every other `orcel` command, and `orcel-mcp-host`, refuses on macOS before it reads or creates anything. The not-activated refusals and the help note that said so are removed, and the doc comments that described the inert state are corrected. Linux's refusal now says installation is supported on Windows and macOS only.",
+      "Tests that expected the not-activated refusal on macOS now expect success (checklist item 4 (d)): crates/orcel-lifecycle/tests/macos_package.rs drives the dev tarball through the real `orcel` binaries (install, self-check, `mcp stdio`, doctor, a refused tampered update, a successful update and rollback, uninstall, purge), macos_emergency_revoke.rs runs `orcel emergency-revoke` from the verified install, per_os_cli.rs checks the help and the not-installed answer, and the ci.yml evidence lists follow.",
+      "This activation record, and the readiness packet, the macOS README, the completion ledger, CURRENT.md and the open-grain pins updated to list it."
+    ],
+    "exclude": [
+      "Any change to Windows behaviour, the Windows help (pinned by its SHA-256) or the Windows messages.",
+      "Every `orcel` command outside the allowlist on macOS, which refuses: remote sessions (`remote enable`, `pair`, `connect`, `allow`, `revoke`, `status`, `migrate-secrets`; remote actions keep asking, by founder decision of 2026-11-23), protected executables (`exec`), web search keys (`search`), `audit`, `state`, and the tunnel host `orcel-mcp-host`.",
+      "Linux installation: Linux keeps `UnsupportedPlatform` and its tarball and package flows.",
+      "The macOS Full User lease (MAC-M2-01) and every Full User tool, desktop action and shell on macOS: they refuse.",
+      "`orcel start`, `stop`, `status`, `supervise`, `tunnel` and `app` on macOS: they still refuse before reading or creating anything.",
+      "Signing, notarization, an app bundle, a Homebrew tap, a macOS release asset, SBOM or provenance (XP-16, MAC-M5-03, MAC-M5-04).",
+      "Any in-app approval: approvals stay in the operating system's dialogs (LocalAuthentication for STRONG, CFUserNotification for SOFT).",
+      "Replacing the `xattr` quarantine instruction in distribution/macos/README.md: founder approval 4 is not recorded."
+    ]
+  },
+  "authority_delta": {
+    "activation": "The `orcel` lifecycle and MCP commands on macOS (MAC-M1-03 onward), and only those: `install`, `uninstall` (with `--purge-data --yes`), `update`, `rollback`, `self-check` (verify), `doctor`, `mcp stdio`, `mcp serve`, `workspace`, `approvals`, `emergency-revoke`, `help` and `version`, from the unsigned development tarball, for the user who runs them. `orcel install`, `update` and `rollback` refuse to run as root and on macOS older than 15; no command needs administrator rights. Every other command refuses on macOS: `remote` (enable, pair, connect, allow, revoke, status, migrate-secrets), `exec`, `search`, `full-control`, `authority`, `audit`, `browser`, `state`, `start`, `stop`, `status`, `supervise`, `tunnel`, `app`, any command added later, and the tunnel host `orcel-mcp-host`.",
+    "lifecycle": "`orcel install`, `self-check`, `update`, `rollback` and `uninstall` (with `--purge-data --yes`) write, verify and remove the per-user install under `~/Library/Application Support/Orcel` (owner-only 0700 root, hash-checked payload, XP-01 ancestor rule). Orcel never edits the shell's PATH and creates no login item.",
+    "launchd": "The per-user launchd agent `ai.orcel.orceld` (`~/Library/LaunchAgents`, plist 0600) is written and loaded in `gui/<uid>` whenever the active version or the configured workspaces change, and unloaded and removed on uninstall. It listens on a 0600 socket in a 0700 folder under the per-user temporary directory and starts one `orceld` per connection; no RunAtLoad, KeepAlive or network keys.",
+    "mcp": "`orcel mcp stdio` runs the installed MCP app against the installed `orceld`, with no Full User runtime session; orceld stays the sole authority and asks through the operating system's dialogs. `orcel mcp serve` (loopback Streamable HTTP, 127.0.0.1 only, a token of at least 32 characters) is reachable too, but has no macOS CI evidence: UNVERIFIED.",
+    "emergency_revoke": "`orcel emergency-revoke` runs the verified install's `orceld` (never a binary beside `orcel`), which asks for STRONG presence (Touch ID or the password, through LocalAuthentication) before it revokes; headless it fails closed with an `APPROVAL_` code, revokes nothing and audits the refusal. Revoking stays possible; nothing in this grain can turn it off.",
+    "full_user": "None. The macOS Full User lease (MAC-M2-01) does not exist, so every Full User tool refuses with its typed error (`fc_fs_write` gets `AUTHORITY_UNAVAILABLE` from orceld, audited).",
+    "distribution": "None. The build is unsigned and not notarized, and must never be called notarized. It is a CI artifact kept only on a manual run, never released or offered as a product.",
+    "remote": "None. `orcel remote` refuses on macOS; remote actions keep asking (founder decision of 2026-11-23), and no remote session, relay enrolment, pairing or uplink is enabled on macOS by this grain."
+  },
+  "decisions": [
+    {
+      "question": "Founder approval 1: activate macOS stage 1 (the unsigned developer per-user install)?",
+      "status": "DECIDED (founder, 2026-11-23)",
+      "decision": "Asked in the Claude Code session on 2026-11-23 whether to activate macOS stage 1, the unsigned developer per-user install, the founder answered, verbatim: \"Yes, after fixes merge\". The fixes that answer waited for have all merged on main: #852, #864 and #866 (launchd, the lifecycle lock, the state root), #867 (doctor, launchd refresh, per-OS messages), #868 (the installable package and its runner end-to-end test) and #869 (MCP without a Full User session, emergency revoke's STRONG path). This grain is that activation; it records approval 1 only."
+    },
+    {
+      "question": "Founder approvals 2, 3 and 4 (the macOS 15 Apple Silicon floor, the zero-cost distribution model, replacing the xattr quarantine instruction)",
+      "status": "OPEN",
+      "decision": "Not recorded and not inferred from approval 1. The install keeps the macOS 15 floor MAC-M1-01 built in; nothing here changes distribution, and distribution/macos/README.md keeps its existing quarantine paragraph until approval 4 is given."
+    }
+  ],
+  "invariants": [
+    "Windows behaviour is unchanged: `host_platform()` on Windows, the Windows help (SHA-256 pinned) and the Windows messages are untouched, pinned by the existing tests.",
+    "Linux keeps `UnsupportedPlatform`: its install refuses.",
+    "On macOS only the allowlisted commands run (`per_os::MACOS_COMMANDS`); every other `orcel` command, and `orcel-mcp-host`, refuses before it reads, locks or creates anything, so a command added later is refused there until a grain names it.",
+    "Fail-closed authorization: orceld stays the sole authority; a command that needs a verified install refuses when the install is missing or tampered with, before any prompt and without running any `orceld`.",
+    "Revoking stays possible: `orcel emergency-revoke` reaches orceld's STRONG path from the verified install, and a refusal revokes nothing and is audited.",
+    "No in-app approval anywhere: approvals stay in the operating system's dialogs.",
+    "The build is unsigned and not notarized and is never called notarized; no text tells a user to disable Gatekeeper, and no TCC, SIP or Gatekeeper setting is changed.",
+    "`orcel uninstall --purge-data --yes` removes everything Orcel keeps under `~/Library/Application Support/Orcel` except that folder itself and `lifecycle.lock` in it, which stay (the uninstall holds the lock on that file); a person can delete the folder when no Orcel command runs.",
+    "No Full User authority on macOS: the Full User lease (MAC-M2-01) is not there, so Full User tools refuse."
+  ],
+  "acceptance": [
+    "On the macos-15 and macos-latest runners, through the real `orcel` binaries of the dev tarball and of the install, with required MAC-PKG-EVIDENCE lines printed only after their assertions: install (agent loaded for the active version), self-check, `orcel mcp stdio` (initialize, tools/list, system_status from the installed orceld, `fc_fs_write` refused with AUTHORITY_UNAVAILABLE and audited, no runtime session recorded), doctor's install checks, a tampered update refused with nothing staged, a successful update (its self-check runs the new `orcel` with the caller's HOME) and rollback with the agent rewritten each time, uninstall (agent unloaded, plist and payload gone, data kept), a purge refused without --yes and done with it, leaving only the root folder and lifecycle.lock.",
+    "On the macOS legs of the rust job, with required MAC-M1-08-EVIDENCE lines: `orcel install` then the installed `orcel emergency-revoke` prints the LocalAuthentication prompt line, fails closed headless with an APPROVAL_ code, revokes nothing and audits the refusal, ignoring the donor's bypass variables; a tampered install asks for nothing and runs no orceld; without an install the command refuses before any prompt and never runs the orceld beside it.",
+    "The negative tests that still apply pass: the tampered, unlisted, linked, hard-linked, group-writable, readable-root and admin-writable-ancestor install refusals (macos_install.rs); `start`, `stop`, `status`, `supervise`, `tunnel` and `app`, and `remote` (enable, pair, connect, allow, revoke, status, migrate-secrets), `exec`, `search`, `full-control`, `authority`, `audit` and `state`, refusing on macOS before touching HOME (per_os_cli.rs); and Linux refusing the install.",
+    "Windows, Ubuntu, macos-15 and macos-latest CI legs are green on the exact head, with the Windows help and messages unchanged."
+  ],
+  "unverified": [
+    "A real Mac: every result above comes from GitHub-hosted macOS runners only.",
+    "Touch ID approve and cancel: a person approving and cancelling emergency revoke (the MAC-M1-08 hardware run) on a real Mac.",
+    "The launchd socket surviving a reboot (the per-user temporary folder is cleaned by the system).",
+    "Gatekeeper on a downloaded artifact: how an unsigned, quarantined download behaves on a real Mac.",
+    "TCC naming: which binary name macOS shows when Accessibility or Screen Recording is asked for or listed.",
+    "Intel Macs: no x86_64 build or test exists; Apple Silicon only.",
+    "`orcel mcp serve` on macOS: no CI test drives it there."
+  ],
+  "review": {
+    "independent_code_review": "required on each exact head, by a reviewer who did not write the change; recorded on the pull request (docs/governance/DIFFCIPLINE.md section 10); a process rule, not a GitHub check",
+    "adversarial_tests": "negative and adversarial regression tests for every changed boundary",
+    "rust_and_platform_tests": true,
+    "zero_unresolved_blocking_findings": true,
+    "post_merge_verification": true,
+    "alibaba_open_code_review": "delegation mode per standing founder decision (2026-10-10) with manual review of excluded files",
+    "security_review": "fresh-context security review of the activation PR's exact head (the switch, the launchd agent it now loads and the emergency-revoke path); d1-local advisory only and never clears a gate",
+    "exact_head_ci": true,
+    "cross_platform_ci": "Windows, macOS (macos-15 and macos-latest) and Linux legs"
+  },
+  "successor_requirements": {
+    "MAC-M2-01": "The macOS Full User lease needs its own founder activation (approval 7); until then Full User tools refuse on macOS.",
+    "hardware": "The UNVERIFIED items above need founder-present sessions on a real Mac (approval 5).",
+    "distribution": "Signing, notarization, the Homebrew tap and macOS release assets need approvals 3 and 13 and FD-05; nothing may call this build notarized."
+  },
+  "activation_note": "Activated by the founder's approval 1 of 2026-11-23 (\"Yes, after fixes merge\"), given in the Claude Code session; the fixes it waited for merged as #852, #864, #866, #867, #868 and #869. No tracking issue was opened, so planning_issue stays null. Unlike an activation packet that grants nothing, this grain's activation PR carries the switch itself, so its authority delta is real from its merge: the `orcel` lifecycle and MCP commands on macOS. The build stays unsigned and not notarized, and the macOS Full User lease is not part of it.",
+  "done_when": "The activation PR merges with exact-head CI green on Windows, Ubuntu, macos-15 and macos-latest and independent review, post-merge CI is green, and the canonical record names this grain CLOSED; the UNVERIFIED hardware items stay listed as UNVERIFIED until a founder-present run on a real Mac."
+}

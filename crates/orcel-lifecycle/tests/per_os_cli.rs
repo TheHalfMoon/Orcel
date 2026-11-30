@@ -5,6 +5,11 @@
 //! desktop app) refuse with a message that says so, before they read or
 //! create anything: each run gets its own empty `HOME`, which stays empty.
 //! Those commands are not run on Windows or Linux, where they would act.
+//!
+//! Since the macOS M1 activation (SG-000136) the per-user install is on in
+//! macOS: the help carries no "not activated" note, and a command that needs
+//! an install says there is none instead of refusing. Linux still refuses
+//! the install.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -33,6 +38,7 @@ fn help_is_this_oss_help() {
         assert!(!help.contains("Windows Hello"), "{help}");
         assert!(!help.contains("orcel.exe"), "{help}");
         assert!(!help.contains("Start Menu"), "{help}");
+        assert!(!help.contains("not activated"), "{help}");
     } else {
         assert!(help.contains("Windows Hello"), "{help}");
         assert!(help.contains("orcel.exe"), "{help}");
@@ -101,4 +107,105 @@ fn macos_refuses_the_tunnel_commands_and_the_app_before_touching_state() {
         std::fs::remove_dir_all(&home).unwrap();
     }
     println!("MACOS-CLI-EVIDENCE refused=start,stop,status,supervise,tunnel,app exit=8 home_untouched=true");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_install_commands_run_since_the_activation() {
+    let home =
+        std::env::temp_dir().join(format!("orcel-per-os-cli-activated-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let output = orcel(&["self-check", "--json"], Some(&home));
+    assert_eq!(output.status.code(), Some(5), "not installed");
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(answer["error"]["kind"], "not_installed", "{answer}");
+    let message = answer["error"]["message"].as_str().unwrap_or("");
+    assert!(!message.contains("not activated"), "{answer}");
+    std::fs::remove_dir_all(&home).unwrap();
+    println!("MACOS-CLI-EVIDENCE activated self_check=not_installed not_activated=false");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_still_refuses_the_install() {
+    let home = std::env::temp_dir().join(format!("orcel-per-os-cli-linux-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let missing = home.join("no-release");
+    let output = orcel(
+        &["install", "--source", missing.to_str().unwrap(), "--json"],
+        Some(&home),
+    );
+    assert_eq!(output.status.code(), Some(3), "a prerequisite refusal");
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(answer["error"]["kind"], "prerequisite", "{answer}");
+    assert!(
+        answer["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("supported on Windows and macOS only")),
+        "{answer}"
+    );
+    assert!(!missing.exists());
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+/// SG-000136 names only the lifecycle and MCP commands. On macOS every other
+/// command, remote sessions, protected executables and web search keys
+/// among them, refuses before it reads, locks or creates anything.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_refuses_the_commands_outside_the_activation_before_touching_state() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let cases: [&[&str]; 16] = [
+        &["remote", "enable", "--relay", "https://relay.orcel.test"],
+        &["remote", "pair"],
+        &["remote", "connect"],
+        &["remote", "allow", "--connection", "rc-x"],
+        &["remote", "revoke"],
+        &["remote", "status"],
+        &["remote", "migrate-secrets"],
+        &["exec", "add", "x", "/bin/echo"],
+        &["exec", "remove", "x"],
+        &["exec", "list"],
+        &["search", "set-key", "brave"],
+        &["search", "status"],
+        &["full-control", "status"],
+        &["authority", "status"],
+        &["audit", "verify"],
+        &["state"],
+    ];
+    for args in cases {
+        let home = std::env::temp_dir().join(format!(
+            "orcel-per-os-cli-outside-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let command = args[0];
+        let output = orcel(args, Some(&home));
+        assert_eq!(output.status.code(), Some(8), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.starts_with(&format!(
+                "orcel: macOS doesn't support `orcel {command}` yet"
+            )),
+            "{args:?}: {stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let mut with_json = args.to_vec();
+        with_json.push("--json");
+        let json = orcel(&with_json, Some(&home));
+        assert_eq!(json.status.code(), Some(8), "{args:?}");
+        let answer: serde_json::Value = serde_json::from_slice(&json.stdout).expect("JSON");
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert_eq!(answer["error"]["kind"], "platform", "{answer}");
+        // Refused before anything was read, locked or created.
+        assert_eq!(
+            std::fs::read_dir(&home).unwrap().count(),
+            0,
+            "{args:?} created something in HOME"
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+    println!("MACOS-CLI-EVIDENCE refused=remote,exec,search,full-control,authority,audit,state exit=8 home_untouched=true");
 }

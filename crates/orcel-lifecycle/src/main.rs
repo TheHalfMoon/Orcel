@@ -164,11 +164,10 @@ Optional web search (off until a provider is enabled in ORCEL_SEARCH_PROVIDERS_J
 Every command accepts --json for machine-readable output.
 ";
 
-/// The help on macOS: the commands as they are there. `{activation}` is the
-/// refusal the install gives while it isn't activated on macOS, or nothing.
+/// The help on macOS: the commands as they are there.
 const MACOS_HELP: &str = "\
 Orcel - Computer Orchestration & Trusted Runtime Access
-{activation}
+
 Install and maintenance:
   orcel install [--source <release-dir>] [--node <node>]
       Install or repair the per-user install under ~/Library/Application Support/Orcel.
@@ -229,44 +228,15 @@ Approvals (STRONG ones use Touch ID or your password, through LocalAuthenticatio
   orcel emergency-revoke                  Invalidate all pending approvals and every
       remote session lease (Touch ID or your password).
 
-Protected executables (process_spawn never runs shells or interpreters):
-  orcel exec add <id> <path> [--subcommands a,b] [--deny-args x,y] [--max-args N]
-      Register one native executable outside every workspace (Touch ID or your
-      password). Its path, size, and SHA-256 are pinned and re-verified before every
-      launch.
-  orcel exec remove <id>                  Remove a registered executable.
-  orcel exec list                         Show registered executables.
-
-Remote sessions (outbound-only; no inbound port is opened):
-  orcel remote enable --relay <origin> [--workspace <id>]
-      Create this device's key and register it with a relay (Touch ID or your password).
-  orcel remote pair                       Pair an AI client that asks for a pairing code
-      (Touch ID or your password, then confirm the exact client and scopes on this console).
-  orcel remote connect                    Run the device uplink to the paired relay.
-  orcel remote allow --connection <rc-id> [--workspaces <id,...>] [--scopes <s,...>]
-      [--minutes <1-15>] [--read-mode session|per_request|disabled]
-      Allow one paired remote connection for at most 15 minutes (Touch ID or your
-      password). Without an active lease every remote request fails with
-      REMOTE_SESSION_INACTIVE.
-  orcel remote revoke [--connection <rc-id>]  End one or every remote session lease.
-  orcel remote status                     Show remote session leases.
-  orcel remote migrate-secrets            Move a device key written by an earlier version
-      from a plaintext file into the OS secret store, then remove the plaintext.
-
-Optional web search (off until a provider is enabled in ORCEL_SEARCH_PROVIDERS_JSON):
-  orcel search status                     Show each provider's readiness; never shows a key.
-  orcel search set-key <brave|tavily|exa|serper> [--key-file <path> [--delete-key-file]]
-      Store your own provider API key in the OS secret store (input hidden).
-      A key file stays plaintext on disk: delete it, or pass --delete-key-file.
-  orcel search delete-key <provider>      Delete a stored provider API key.
-
-Not supported on macOS yet:
+Not supported on macOS yet (these refuse before they read or create anything):
   orcel start, stop, status, supervise and tunnel refuse: the ChatGPT tunnel and its
       supervised client run on Windows only for now.
   orcel app refuses: the Orcel desktop app is on Windows only for now.
-  orcel full-control, authority, audit reset-anchor and browser: Full User desktop
-      control and the Orcel authority service that grants its leases are Windows only
-      for now.
+  orcel remote refuses: remote sessions through a relay are not part of the macOS
+      install yet.
+  orcel exec, search, audit and state refuse: they are not part of the macOS install yet.
+  orcel full-control, authority and browser refuse: Full User desktop control and the
+      Orcel authority service that grants its leases are Windows only for now.
 
 Every command accepts --json for machine-readable output.
 ";
@@ -425,26 +395,16 @@ pub(crate) struct Output {
     pub(crate) json: serde_json::Value,
 }
 
-/// The help text, with this OS's words where they differ. On macOS it also
-/// says why the install refuses while it isn't activated there.
+/// The help text, with this OS's words where they differ.
 fn help() -> String {
-    let os = orcel_lifecycle::per_os::Os::CURRENT;
-    let activation = (os == orcel_lifecycle::per_os::Os::MacOs)
-        .then(|| host_platform().check_lifecycle_supported().err())
-        .flatten()
-        .map(|error| error.message);
-    help_for(os, activation.as_deref())
+    help_for(orcel_lifecycle::per_os::Os::CURRENT)
 }
 
 /// The help on `os`: macOS has its own, every other OS the Windows text with
-/// that OS's tunnel words (unchanged). `activation` is a note for the top of
-/// the macOS help.
-fn help_for(os: orcel_lifecycle::per_os::Os, activation: Option<&str>) -> String {
+/// that OS's tunnel words (unchanged).
+fn help_for(os: orcel_lifecycle::per_os::Os) -> String {
     if os == orcel_lifecycle::per_os::Os::MacOs {
-        let note = activation
-            .map(|note| format!("\nNote: {note}.\n"))
-            .unwrap_or_default();
-        return MACOS_HELP.replace("{activation}", &note);
+        return MACOS_HELP.to_owned();
     }
     HELP.replace("{setup_while_running}", os.setup_while_running())
 }
@@ -913,13 +873,13 @@ mod tests {
     #[test]
     fn the_windows_help_is_unchanged() {
         use orcel_lifecycle::per_os::Os;
-        let windows = super::help_for(Os::Windows, Some("ignored off macOS"));
+        let windows = super::help_for(Os::Windows);
         assert_eq!(
             orcel_lifecycle::manifest::sha256_bytes(windows.as_bytes()),
             "22a4f4d7a25273fbeeca55df128628daf090a14b9f350347def70151d0d83510"
         );
         assert_eq!(
-            super::help_for(Os::Linux, None),
+            super::help_for(Os::Linux),
             super::HELP.replace("{setup_while_running}", Os::Linux.setup_while_running())
         );
         if cfg!(windows) {
@@ -932,7 +892,7 @@ mod tests {
     #[test]
     fn the_macos_help_has_macos_words_only() {
         use orcel_lifecycle::per_os::Os;
-        let help = super::help_for(Os::MacOs, None);
+        let help = super::help_for(Os::MacOs);
         for macos in [
             "~/Library/Application Support/Orcel",
             "never edits your shell's PATH",
@@ -960,16 +920,12 @@ mod tests {
         ] {
             assert!(!help.contains(windows_only), "{windows_only}");
         }
+        // Since the macOS M1 activation (SG-000136) the install is on: no
+        // note says it refuses.
         assert!(!help.contains("Note:"));
-        let noted = super::help_for(Os::MacOs, Some("the install is not activated"));
-        assert!(
-            noted.contains("\nNote: the install is not activated.\n"),
-            "{noted}"
-        );
-        // On a Mac, before activation, the help says why the install refuses.
+        assert!(!help.contains("not activated"));
         if cfg!(target_os = "macos") {
-            assert!(super::help().contains("Note: "), "{}", super::help());
-            assert!(super::help().contains("not activated"), "{}", super::help());
+            assert_eq!(super::help(), help);
         }
     }
 
