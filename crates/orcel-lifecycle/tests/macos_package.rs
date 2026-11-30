@@ -275,6 +275,9 @@ fn agent_answers_from(orceld: &Path) {
     assert_eq!(response["ok"], json!(true), "{response}");
     assert_eq!(response["result"]["os"], json!("macos"), "{response}");
     // The connection is still open, so the orceld that answered still runs.
+    // The socket's peer pid (`LOCAL_PEERPID`) is not used: launchd makes the
+    // listening socket for the agent (`Sockets` in the plist), and the peer
+    // credentials of a connection come from whoever listened.
     let pid = response["result"]["pid"]
         .as_u64()
         .and_then(|pid| libc::c_int::try_from(pid).ok())

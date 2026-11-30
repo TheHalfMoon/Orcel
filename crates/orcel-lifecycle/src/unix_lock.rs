@@ -30,10 +30,8 @@
 //!   folder (root's, for root) must be sticky if others (o+w) can write it.
 //!   A folder only its group can also write is accepted (Fedora's umask 002
 //!   makes `~/.local/state` 0775), for a person in their own folder and for
-//!   root in a root-owned one alike: a member of that group can then only
-//!   keep the command from running there, because each level made below it
-//!   must be a folder of this user's and is never followed as a link, as
-//!   with any group-writable home folder. A link above that
+//!   root in a root-owned one alike: a member of that group can then
+//!   interfere there, as with any group-writable home folder. A link above that
 //!   leads nowhere is refused. The missing folders are made one level at a
 //!   time, and each, whoever made it, must be a folder of this user's. The
 //!   rest of the root's permissions are the commands' own checks, because an
@@ -422,7 +420,7 @@ fn open_judged(root: &Path, judged: &Judged, uid: u32) -> Result<File, Lifecycle
         return Err(refused_below(
             root,
             &judged.path,
-            "was replaced while the folders below it were made".into(),
+            "was replaced after it was judged".into(),
         ));
     }
     crate::unix_lock_rules::judge_above(root, &judged.path, now.uid(), now.mode() & 0o7777, uid)
@@ -1282,7 +1280,7 @@ mod tests {
         assert!(replaced);
         assert_eq!(error.kind, Kind::State, "{}", error.message);
         assert!(
-            error.message.contains("was replaced")
+            error.message.contains("was replaced after it was judged")
                 && error.message.contains(&judged.display().to_string())
                 && error.message.contains("nothing more was created"),
             "{}",

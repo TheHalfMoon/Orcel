@@ -21,9 +21,7 @@
 //!     folder only its group can also write (0775, as Fedora's umask 002
 //!     makes `~/.local/state`) is accepted, for a person in their own folder
 //!     and for root in a root-owned one alike: a member of that group can
-//!     then only keep the command from running there, because each folder
-//!     the lock makes below it must be the user's own and is never followed
-//!     as a link (see below), as with any group-writable home folder.
+//!     then interfere there, as with any group-writable home folder.
 //! - **The folders the lock makes** below that folder, the root among them,
 //!   are made one level at a time, each by its name in the folder opened
 //!   before it (`mkdirat`, then `openat` without following a link), starting
