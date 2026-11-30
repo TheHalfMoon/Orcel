@@ -240,7 +240,6 @@ pub fn call_with_env(
     })
 }
 
-/// Returns the `result` of a successful response or the typed error.
 /// `orcel emergency-revoke`'s request: `trust.revoke_emergency` to a fresh
 /// `orceld` for the default workspace, which asks for STRONG presence (the
 /// OS's own prompt: Windows Hello, or Touch ID or the password through
@@ -261,6 +260,8 @@ pub fn emergency_revoke(
     expect_ok(&response).cloned()
 }
 
+/// Returns the `result` of a successful response, or orceld's typed error
+/// (`orceld <code>: <message>`) for any other.
 pub fn expect_ok(response: &Value) -> Result<&Value, LifecycleError> {
     if response.get("ok").and_then(Value::as_bool) == Some(true) {
         return response

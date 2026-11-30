@@ -99,14 +99,16 @@ pub trait Platform {
             .map(|build| OsVersion::Windows { build })
     }
     /// Points the per-user service that starts `orceld` on demand at
-    /// `orceld`, the active version's, and loads it. The default is none
-    /// (Windows); macOS writes its launchd agent (MAC-M1-07).
+    /// `orceld`, the active version's, and loads it. Returns whether an
+    /// earlier service was loaded, and so was unloaded first (a restart),
+    /// rather than loaded where none was. The default is none (Windows), and
+    /// returns `false`; macOS writes its launchd agent (MAC-M1-07).
     fn refresh_service(
         &self,
         _layout: &crate::layout::Layout,
         _orceld: &Path,
-    ) -> Result<(), LifecycleError> {
-        Ok(())
+    ) -> Result<bool, LifecycleError> {
+        Ok(false)
     }
     /// Unloads and removes that service; returns the files it removed.
     fn remove_service(&self) -> Result<Vec<std::path::PathBuf>, LifecycleError> {

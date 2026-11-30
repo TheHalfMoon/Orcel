@@ -559,7 +559,7 @@ fn a_workspace_change_rewrites_the_agent_and_loads_it_again() {
     );
     assert_eq!(
         installer.refresh_service_for_config().expect("refresh"),
-        ServiceRefresh::Reloaded
+        ServiceRefresh::Restarted
     );
     let text = fs::read_to_string(&plist).unwrap();
     assert!(text.contains(&added), "{text}");
@@ -581,7 +581,7 @@ fn a_workspace_change_rewrites_the_agent_and_loads_it_again() {
     config.save(&layout).unwrap();
     assert_eq!(
         installer.refresh_service_for_config().expect("refresh"),
-        ServiceRefresh::Reloaded
+        ServiceRefresh::Restarted
     );
     assert!(!fs::read_to_string(&plist).unwrap().contains(&added));
     assert!(agent_loaded(&label));
@@ -604,6 +604,121 @@ fn a_workspace_change_rewrites_the_agent_and_loads_it_again() {
         .expect("uninstall");
     assert!(report.residual.is_empty(), "{:?}", report.residual);
     assert!(!agent_loaded(&label));
+}
+
+/// A configuration change says what it did to the agent: an agent that was
+/// loaded is restarted, one that was not (booted out by hand) is loaded, and
+/// nothing claims a restart then. A plist folder whose path is not valid UTF-8
+/// is refused before the unload, so the loaded agent and its plist are left
+/// as they were. With the real `launchctl`, under this test's own label.
+#[test]
+fn a_refresh_says_loaded_or_restarted_and_a_bad_folder_unloads_nothing() {
+    use orcel_lifecycle::install::ServiceRefresh;
+    use std::os::unix::ffi::OsStrExt;
+    let Some(node) = node() else { return };
+    if std::env::var_os("ORCEL_MACOS_ORCELD").is_none() {
+        assert!(!required(), "ORCEL_MACOS_ORCELD must name the built orceld");
+        eprintln!("MAC-M1-07 skipped: needs the real orceld");
+        return;
+    }
+    let (home, root) = home_and_root("refresh-kind");
+    let layout = Layout::new(&root);
+    let workspace = home.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    orcel_lifecycle::config::Config {
+        workspaces: vec![orcel_lifecycle::config::WorkspaceEntry {
+            id: "ci".into(),
+            root: workspace,
+        }],
+        ..orcel_lifecycle::config::Config::default()
+    }
+    .save(&layout)
+    .unwrap();
+    let label = format!("ai.orcel.orceld.kind{}", std::process::id());
+    let _guard = Bootout(label.clone());
+    let plist_dir = home.join("Library").join("LaunchAgents");
+    let socket = unique("k").join("orcel").join("orceld.sock");
+    let extra_environment =
+        std::collections::BTreeMap::from([("HOME".to_owned(), home.to_str().unwrap().to_owned())]);
+    let platform = MacosPlatform {
+        agent: AgentTarget::Custom {
+            plist_dir: plist_dir.clone(),
+            label: label.clone(),
+            socket: socket.clone(),
+            extra_environment: extra_environment.clone(),
+        },
+    };
+    let installer = Installer::new(layout.clone(), &platform);
+    installer
+        .install(&release("refresh-kind"), &options(node))
+        .expect("install");
+    let plist = plist_dir.join(format!("{label}.plist"));
+    let plist_before = fs::read(&plist).unwrap();
+    assert!(agent_loaded(&label));
+
+    // The same agent, its plist folder named with a byte that is not UTF-8.
+    let bad_dir = home.join(std::ffi::OsStr::from_bytes(b"LaunchAgents-\xff"));
+    let bad = MacosPlatform {
+        agent: AgentTarget::Custom {
+            plist_dir: bad_dir.clone(),
+            label: label.clone(),
+            socket: socket.clone(),
+            extra_environment,
+        },
+    };
+    let error = Installer::new(layout.clone(), &bad)
+        .refresh_service_for_config()
+        .expect_err("a folder that is not UTF-8 is refused");
+    assert!(
+        error.message.contains("not valid UTF-8"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("the agent was not unloaded"),
+        "{}",
+        error.message
+    );
+    assert!(agent_loaded(&label), "the refusal unloaded the agent");
+    assert_eq!(fs::read(&plist).unwrap(), plist_before, "the plist changed");
+    assert!(
+        fs::symlink_metadata(&bad_dir).is_err(),
+        "the folder was made"
+    );
+
+    // Restarted while loaded.
+    assert_eq!(
+        installer.refresh_service_for_config().expect("refresh"),
+        ServiceRefresh::Restarted
+    );
+    assert!(agent_loaded(&label));
+
+    // Booted out by hand, then loaded, not restarted.
+    let uid = orcel_platform::session::effective_uid().unwrap();
+    let _ = std::process::Command::new("/bin/launchctl")
+        .args(["bootout", &format!("gui/{uid}/{label}")])
+        .output()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while agent_loaded(&label) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(!agent_loaded(&label), "the agent did not unload");
+    assert_eq!(
+        installer.refresh_service_for_config().expect("refresh"),
+        ServiceRefresh::Loaded
+    );
+    assert!(agent_loaded(&label), "the agent was not loaded");
+    assert_eq!(system_status(&socket)["ok"], true);
+
+    let report = installer
+        .uninstall(&UninstallOptions::default())
+        .expect("uninstall");
+    assert!(report.residual.is_empty(), "{:?}", report.residual);
+    assert!(!agent_loaded(&label));
+    println!(
+        "MAC-M1-07-EVIDENCE refresh_kind loaded_before=restarted not_loaded_before=loaded answered=true non_utf8_folder_refused=true agent_still_loaded=true plist_unchanged=true"
+    );
 }
 
 /// MAC-M1-08: the path emergency revoke takes on macOS since activation: the

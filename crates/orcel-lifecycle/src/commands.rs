@@ -48,10 +48,15 @@ fn refresh_service_after(layout: &Layout, saved: &str) -> Result<ServiceRefresh,
 }
 
 /// What a configuration change says of the service: nothing where there is
-/// none (Windows) or nothing is installed yet.
+/// none (Windows) or nothing is installed yet; a restart only where an agent
+/// was loaded and so restarted.
 fn service_line(refresh: ServiceRefresh) -> &'static str {
     match refresh {
-        ServiceRefresh::Reloaded => {
+        ServiceRefresh::Loaded => {
+            "The launchd agent was rewritten and loaded: an orceld it starts from now on has \
+             this configuration. It was not loaded before, so nothing was restarted.\n"
+        }
+        ServiceRefresh::Restarted => {
             "The launchd agent was rewritten and restarted: an orceld it starts from now on has \
              this configuration. Restarting it ended any connection it was serving; a client \
              connected through it must connect again.\n"
@@ -1860,14 +1865,19 @@ pub fn self_check(args: &mut Args) -> Result<Output, LifecycleError> {
 mod tests {
     use super::*;
 
-    /// A reload of the launchd agent says it restarted the agent and ended its connections;
-    /// where there is no service (Windows) or nothing installed, nothing is added, and the JSON
-    /// gains no field without a service.
+    /// A reload of a loaded launchd agent says it restarted the agent and ended its connections;
+    /// one that was not loaded says it was loaded, and claims no restart. Where there is no
+    /// service (Windows) or nothing installed, nothing is added, and the JSON gains no field
+    /// without a service.
     #[test]
-    fn a_service_reload_says_it_restarted_the_agent() {
-        let reloaded = service_line(ServiceRefresh::Reloaded);
-        assert!(reloaded.contains("restarted"), "{reloaded}");
-        assert!(reloaded.contains("ended any connection"), "{reloaded}");
+    fn a_service_reload_says_whether_it_restarted_the_agent() {
+        let restarted = service_line(ServiceRefresh::Restarted);
+        assert!(restarted.contains("rewritten and restarted"), "{restarted}");
+        assert!(restarted.contains("ended any connection"), "{restarted}");
+        let loaded = service_line(ServiceRefresh::Loaded);
+        assert!(loaded.contains("rewritten and loaded"), "{loaded}");
+        assert!(loaded.contains("nothing was restarted"), "{loaded}");
+        assert!(!loaded.contains("ended any connection"), "{loaded}");
         assert_eq!(service_line(ServiceRefresh::NoService), "");
         assert_eq!(service_line(ServiceRefresh::NotInstalled), "");
         assert_eq!(
@@ -1875,8 +1885,12 @@ mod tests {
             json!({"ok": true})
         );
         assert_eq!(
-            with_service(json!({"ok": true}), ServiceRefresh::Reloaded),
-            json!({"ok": true, "service": "reloaded"})
+            with_service(json!({"ok": true}), ServiceRefresh::Restarted),
+            json!({"ok": true, "service": "restarted"})
+        );
+        assert_eq!(
+            with_service(json!({"ok": true}), ServiceRefresh::Loaded),
+            json!({"ok": true, "service": "loaded"})
         );
     }
 

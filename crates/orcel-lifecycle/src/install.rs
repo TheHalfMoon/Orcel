@@ -42,8 +42,12 @@ pub enum ServiceRefresh {
     NoService,
     /// Orcel is not installed, so there is no service yet.
     NotInstalled,
-    /// The service was written for the active version and loaded again.
-    Reloaded,
+    /// The service was written for the active version and loaded; none was
+    /// loaded before, so nothing was restarted.
+    Loaded,
+    /// The service was written for the active version, and the one that was
+    /// loaded was unloaded and loaded again: a restart.
+    Restarted,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -321,7 +325,8 @@ impl<'a> Installer<'a> {
 
     /// Points the on-demand `orceld` service (the launchd agent on macOS,
     /// none on Windows) at the `orceld` in `version_dir`, the active version.
-    pub(crate) fn refresh_service(&self, version_dir: &Path) -> Result<(), LifecycleError> {
+    /// Returns whether an earlier service was loaded and so restarted.
+    pub(crate) fn refresh_service(&self, version_dir: &Path) -> Result<bool, LifecycleError> {
         self.platform.refresh_service(
             &self.layout,
             &version_dir.join(crate::per_os::orceld_file_name()),
@@ -352,15 +357,20 @@ impl<'a> Installer<'a> {
             }
             Err(error) => return Err(error),
         };
-        self.refresh_service(&self.layout.version_dir(&state.active.version))?;
+        let restarted = self.refresh_service(&self.layout.version_dir(&state.active.version))?;
         crate::logs::transcript(
             &self.layout,
             &format!(
-                "service rewritten for a configuration change ({})",
+                "service rewritten and {} for a configuration change ({})",
+                if restarted { "restarted" } else { "loaded" },
                 state.active.version
             ),
         );
-        Ok(ServiceRefresh::Reloaded)
+        Ok(if restarted {
+            ServiceRefresh::Restarted
+        } else {
+            ServiceRefresh::Loaded
+        })
     }
 
     /// Replaces `bin\orcel.exe` (`bin/orcel` off Windows), renaming a possibly
@@ -791,9 +801,10 @@ mod tests {
         assert!(mac.refreshed.borrow().is_empty());
         installer.install(&source, &options()).unwrap();
         mac.refreshed.borrow_mut().clear();
+        // The install loaded the agent, so the refresh restarts it.
         assert_eq!(
             installer.refresh_service_for_config().unwrap(),
-            ServiceRefresh::Reloaded
+            ServiceRefresh::Restarted
         );
         assert_eq!(
             *mac.refreshed.borrow(),
@@ -801,6 +812,17 @@ mod tests {
                 .join("versions")
                 .join("0.2.0")
                 .join(crate::per_os::orceld_file_name())]
+        );
+        // An agent that was not loaded (booted out by hand, say) is loaded,
+        // not restarted, and the next refresh restarts it.
+        mac.service_loaded.set(false);
+        assert_eq!(
+            installer.refresh_service_for_config().unwrap(),
+            ServiceRefresh::Loaded
+        );
+        assert_eq!(
+            installer.refresh_service_for_config().unwrap(),
+            ServiceRefresh::Restarted
         );
         // An install that fails verification is not written for.
         fs::write(

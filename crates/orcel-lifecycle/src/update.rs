@@ -784,9 +784,9 @@ mod tests {
         fn node_version(&self, node: &Path) -> Result<Version, LifecycleError> {
             self.0.node_version(node)
         }
-        fn refresh_service(&self, layout: &Layout, _orceld: &Path) -> Result<(), LifecycleError> {
+        fn refresh_service(&self, layout: &Layout, _orceld: &Path) -> Result<bool, LifecycleError> {
             crate::unix_install::move_agent_log_aside(layout);
-            Ok(())
+            Ok(false)
         }
     }
 
