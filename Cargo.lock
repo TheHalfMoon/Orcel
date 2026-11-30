@@ -1058,6 +1058,7 @@ name = "orcel-platform"
 version = "0.2.0"
 dependencies = [
  "libc",
+ "sha2 0.10.9",
  "windows 0.58.0",
 ]
 

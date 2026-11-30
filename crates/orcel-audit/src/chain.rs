@@ -34,10 +34,14 @@
 //! Only a regular file is replaced. A link at the chain's path, which a
 //! writer does follow, is refused by both operations, and so is, on Windows,
 //! any other reparse point there, a path with a link, junction, substituted
-//! or mapped drive on it, a name that is not a plain file name, and a file
-//! that cannot be opened to be flushed (a read-only one, or one that another
-//! program has open without sharing it for writing). [`check_replaceable`]
-//! says so beforehand. A link at the lock's path is refused by writers too.
+//! or mapped drive on it, a name that is not a plain file name or not the
+//! file's own (a short 8.3 name, whose lock would be another file), and a
+//! file that cannot be opened to be flushed and replaced (a read-only one, or
+//! one that another program has open without sharing it for writing and
+//! deletion). [`prepare_reset`] does every step of a reset but writing the
+//! new file's opening record and the rename, so that what would fail fails
+//! before the reset is asked for. A link at the lock's path is refused by
+//! writers too.
 //!
 //! Appending takes an OS lock on `<chain>.lock` (several orcelds append to
 //! one file), brings this writer's view up to the file's end (verifying
@@ -82,7 +86,7 @@ use orcel_contracts::job::ExecutionState;
 use orcel_contracts::lease::DispatchAuthority;
 use orcel_contracts::Contract;
 use orcel_platform::files::{sync_parent_dir, unique_token};
-use orcel_platform::swap::{open_itself, Kept, Place, SwapError};
+use orcel_platform::swap::{open_itself, Kept, Place, Staged, SwapError};
 use serde_json::{json, Value};
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -1052,47 +1056,86 @@ fn open_old(place: &Place) -> Result<Option<File>, ChainError> {
         .map_err(|error| io_error("open the chain", error))
 }
 
-/// Whether [`move_aside`] or [`open_after_reset`] could replace what is at
-/// `path` now (nothing there can be replaced too): what they refuse is refused
-/// here, before anything is done that cannot be taken back. They check again.
-pub fn check_replaceable(path: &Path) -> Result<(), ChainError> {
-    let (place, _lock) = lock_place(path)?;
-    open_old(&place).map(drop)
-}
-
-/// How [`replace_file`] opens the new file.
+/// How [`finish`] opens the new file.
 struct Opening<'a> {
     log: &'a str,
     link: Option<&'a ChainLink>,
     reset: Option<Value>,
 }
 
-/// Puts a new file with its opening record at `path`, under the chain's lock:
-/// keeps the old file, if any, under a fresh name, writes the new one whole
-/// beside it, and swaps it in with one rename. On an error before the rename
-/// everything is as it was (where the filesystem has no hard links, a whole
-/// copy of the old file stays). Returns the kept name and the new file's id.
-fn replace_file(
+/// What [`prepare`] made ready under the chain's lock: the old file, if any,
+/// kept under a fresh name too, and an empty new file beside it. Dropped
+/// unused, both names are taken away again (where the filesystem has no hard
+/// links, a whole copy of the old file stays).
+struct Ready {
+    /// The old file, open to be replaced.
+    old: Option<File>,
+    kept: Option<(String, Kept)>,
+    staged: Option<Staged>,
+    /// The opening record's `moved_aside`.
+    moved: Option<Value>,
+}
+
+impl Ready {
+    /// The rename was made: neither name is spare any longer.
+    fn landed(&mut self) -> Option<String> {
+        self.staged = None;
+        self.kept.take().map(|(name, _)| name)
+    }
+}
+
+impl Drop for Ready {
+    fn drop(&mut self) {
+        if let Some(staged) = self.staged.take() {
+            staged.discard();
+        }
+        if let Some((_, kept)) = self.kept.take() {
+            kept.remove_spare();
+        }
+    }
+}
+
+/// Every step of putting a new file at `path` but the rename, each of which
+/// can be taken back: keeps the old file, if any, under a fresh name (it was
+/// opened to be replaced, which shows that it may be) and creates the new
+/// file beside it, empty. On an error nothing is kept (or, where the
+/// filesystem has no hard links, at most a whole copy).
+fn prepare(place: &Place, path: &Path, old: Option<Old>) -> Result<Ready, ChainError> {
+    const ACTION: &str = "open the new chain file";
+    let mut ready = Ready {
+        old: None,
+        kept: None,
+        staged: None,
+        moved: None,
+    };
+    if let Some(old) = old {
+        let keep = |to: &Path| place.keep(&old.file, to);
+        let (name, kept) = keep_aside(path, old.what, old.action, keep)?;
+        ready.moved = Some(json!({"file": &name, "stopped": old.stopped}));
+        ready.kept = Some((name, kept));
+        ready.old = Some(old.file);
+    }
+    step("kept").map_err(|error| io_error(ACTION, error))?;
+    let (_, staged) = keep_aside(path, "recovering-", ACTION, |to| place.stage(to))?;
+    ready.staged = Some(staged);
+    Ok(ready)
+}
+
+/// Writes the new file's opening record into what [`prepare`] made ready and
+/// swaps it in with one rename. On an error before the rename everything is
+/// as it was (where the filesystem has no hard links, a whole copy of the
+/// old file stays). Returns the kept name and the new file's id.
+fn finish(
     place: &Place,
     path: &Path,
-    old: Option<Old>,
+    mut ready: Ready,
     opening: Opening<'_>,
 ) -> Result<(Option<String>, String), ChainError> {
-    let (kept, moved, old) = match old {
-        Some(old) => {
-            let keep = |to: &Path| place.keep(&old.file, to);
-            let (name, kept) = keep_aside(path, old.what, old.action, keep)?;
-            let moved = json!({"file": &name, "stopped": old.stopped});
-            (Some((name, kept)), Some(moved), Some(old.file))
-        }
-        None => (None, None, None),
-    };
-    let (name, kept): (_, Option<Kept>) = kept.unzip();
     const IN_PLACE: &str = "the new chain file was put in place, but";
     const NEXT: &str = "run `orceld audit-verify` before another try";
-    let old = old.zip(kept.as_ref());
-    match write_and_swap(place, path, old, opening, moved) {
+    match write_and_swap(place, &mut ready, opening) {
         Ok(file_id) => {
+            let name = ready.landed();
             step("swapped")
                 .and_then(|()| sync_parent_dir(path))
                 .map_err(|error| {
@@ -1100,34 +1143,33 @@ fn replace_file(
                 })?;
             Ok((name, file_id))
         }
-        Err((error, true)) => Err(ChainError::Io(format!(
-            "{IN_PLACE} is not there now ({error}); {NEXT}"
-        ))),
-        Err((error, false)) => {
-            if let Some(kept) = kept {
-                kept.remove_spare();
-            }
-            Err(error)
+        Err((error, true)) => {
+            ready.landed();
+            Err(ChainError::Io(format!(
+                "{IN_PLACE} is not there now ({error}); {NEXT}"
+            )))
         }
+        // Dropping `ready` takes its names away.
+        Err((error, false)) => Err(error),
     }
 }
 
 /// The new file's id, or an error and whether the rename was made.
 fn write_and_swap(
     place: &Place,
-    path: &Path,
-    old: Option<(File, &Kept)>,
+    ready: &mut Ready,
     opening: Opening<'_>,
-    moved: Option<Value>,
 ) -> Result<String, (ChainError, bool)> {
     const ACTION: &str = "open the new chain file";
     let Opening { log, link, reset } = opening;
     let head = link.map_or(GENESIS_PREV_DIGEST, |link| &link.previous_head_digest);
-    let draft = opening_draft(log, link, moved, reset);
-    step("kept").map_err(|error| (io_error(ACTION, error), false))?;
+    let draft = opening_draft(log, link, ready.moved.clone(), reset);
     let (event, line) = event_line(draft, 0, head).map_err(|error| (error, false))?;
-    let (_, mut staged) = keep_aside(path, "recovering-", ACTION, |to| place.stage(to))
-        .map_err(|error| (error, false))?;
+    let old = ready.old.take();
+    let kept = ready.kept.as_ref().map(|(_, kept)| kept);
+    let Some(staged) = ready.staged.as_mut() else {
+        return Err((io_error(ACTION, io::ErrorKind::NotFound.into()), false));
+    };
     let swapped = staged
         .write(&line)
         .and_then(|()| step("staged"))
@@ -1135,16 +1177,23 @@ fn write_and_swap(
             error,
             landed: false,
         })
-        .and_then(|()| place.swap(&staged, old));
+        .and_then(|()| place.swap(staged, old.zip(kept)));
     match swapped {
         Ok(()) => Ok(event.digest),
-        Err(SwapError { error, landed }) => {
-            if !landed {
-                staged.discard();
-            }
-            Err((io_error(ACTION, error), landed))
-        }
+        Err(SwapError { error, landed }) => Err((io_error(ACTION, error), landed)),
     }
+}
+
+/// Puts a new file with its opening record at `path`, under the chain's lock:
+/// [`prepare`], then [`finish`].
+fn replace_file(
+    place: &Place,
+    path: &Path,
+    old: Option<Old>,
+    opening: Opening<'_>,
+) -> Result<(Option<String>, String), ChainError> {
+    let ready = prepare(place, path, old)?;
+    finish(place, path, ready, opening)
 }
 
 impl ChainWriter {
@@ -1866,22 +1915,81 @@ pub struct ResetOpened {
 /// if any, as `<chain>.quarantine-reset-<ms>-<pid>-<token>` and opens a new
 /// first file whose opening record names the reset (`anchor_reset`: the holder's
 /// reset record digest and seq). The verifier reports such a file as
-/// `reset_by_owner`, never silently intact.
+/// `reset_by_owner`, never silently intact. [`prepare_reset`], then
+/// [`ResetReady::open`].
 pub fn open_after_reset(path: &Path, log: &str, reset: Value) -> Result<ResetOpened, ChainError> {
-    let (place, _lock) = lock_place(path)?;
+    prepare_reset(path, log)?.open(reset)
+}
+
+/// [`open_after_reset`] up to its last step, for a reset that is yet to be
+/// asked for and cannot be taken back: under the chain's lock, which it
+/// holds until it is opened or dropped, the current file, if any, is opened
+/// to be replaced and kept under its `quarantine-reset-` name, and the new
+/// file is created beside it, empty. What would make the replacement fail
+/// fails here (a file another program has open without sharing it for
+/// writing and deletion, a folder that takes no new names, a name too long
+/// for either new name, and whatever [`move_aside`] refuses). Only writing
+/// the opening record and one rename are left. Dropped unopened, the two
+/// names are taken away again (where the filesystem has no hard links, a
+/// whole copy of the old file stays).
+pub fn prepare_reset(path: &Path, log: &str) -> Result<ResetReady, ChainError> {
+    let (place, lock) = lock_place(path)?;
     let old = open_old(&place)?.map(|file| Old {
         file,
         what: "quarantine-reset-",
         action: "move the abandoned chain aside",
         stopped: "abandoned by an owner anchor reset".to_owned(),
     });
-    let opening = Opening {
-        log,
-        link: None,
-        reset: Some(reset),
-    };
-    let (moved_to, file_id) = replace_file(&place, path, old, opening)?;
-    Ok(ResetOpened { moved_to, file_id })
+    let ready = prepare(&place, path, old)?;
+    Ok(ResetReady {
+        ready,
+        _lock: lock,
+        place,
+        path: path.to_path_buf(),
+        log: log.to_owned(),
+    })
+}
+
+/// A reset [`prepare_reset`] made ready. Dropped in field order: what was
+/// made ready is taken away under the lock, in the held folder.
+#[must_use]
+pub struct ResetReady {
+    ready: Ready,
+    _lock: Held,
+    place: Place,
+    path: PathBuf,
+    log: String,
+}
+
+impl fmt::Debug for ResetReady {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResetReady")
+            .field("path", &self.path)
+            .field("log", &self.log)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ResetReady {
+    /// Opens the new first file, naming `reset` (the holder's reset record),
+    /// and puts it at the chain's path with one rename.
+    pub fn open(self, reset: Value) -> Result<ResetOpened, ChainError> {
+        // The lock is let go before the folder.
+        let Self {
+            ready,
+            place,
+            _lock,
+            path,
+            log,
+        } = self;
+        let opening = Opening {
+            log: &log,
+            link: None,
+            reset: Some(reset),
+        };
+        let (moved_to, file_id) = finish(&place, &path, ready, opening)?;
+        Ok(ResetOpened { moved_to, file_id })
+    }
 }
 
 /// Digests `event` and encodes it as one JSON line (without its line end).

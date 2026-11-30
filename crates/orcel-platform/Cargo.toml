@@ -7,6 +7,9 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+# The copy of a file kept where there are no hard links is compared by
+# content before it is replaced.
+sha2.workspace = true
 
 # XP-03: process start generation, session identity and socket peer
 # credentials. libc (MIT OR Apache-2.0) supplies proc_pidinfo, getpeereid,

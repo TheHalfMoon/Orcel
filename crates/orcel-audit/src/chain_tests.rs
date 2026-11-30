@@ -2385,7 +2385,7 @@ fn all_files(dir: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     Ok(files)
 }
 
-/// What replacing a chain refuses, the check before it refuses, and neither
+/// What replacing a chain refuses, a reset made ready refuses, and neither
 /// changes anything.
 #[test]
 fn chain_what_cannot_be_replaced_is_found_out_before() -> TestResult {
@@ -2393,7 +2393,7 @@ fn chain_what_cannot_be_replaced_is_found_out_before() -> TestResult {
     let paths = unreplaceable(&dir)?;
     let before = all_files(&dir)?;
     for (what, path) in &paths {
-        let check = crate::check_replaceable(path);
+        let check = crate::prepare_reset(path, ORCELD_LOG).map(drop);
         assert!(check.is_err(), "{what}");
         for (mover, run) in MOVERS {
             assert!(run(path).is_err(), "{what}, {mover}");
@@ -2409,15 +2409,17 @@ fn chain_what_cannot_be_replaced_is_found_out_before() -> TestResult {
         permissions.set_readonly(what.is_empty());
         std::fs::set_permissions(path, permissions).map_err(|e| e.to_string())?;
     }
-    // What can be replaced is left as it is by the check; so is nothing.
+    // A reset made ready and dropped leaves what can be replaced as it is;
+    // so is nothing.
     let path = dir.join("audit-chain.jsonl");
-    assert_eq!(crate::check_replaceable(&path), Ok(()));
+    assert_eq!(crate::prepare_reset(&path, ORCELD_LOG).map(drop), Ok(()));
     assert!(!path.exists());
     write(&path, 2)?;
     let whole = std::fs::read(&path).map_err(|e| e.to_string())?;
-    assert_eq!(crate::check_replaceable(&path), Ok(()));
+    assert_eq!(crate::prepare_reset(&path, ORCELD_LOG).map(drop), Ok(()));
     assert_eq!(std::fs::read(&path).map_err(|e| e.to_string())?, whole);
     assert_eq!(kept_files(&dir)?, Vec::<String>::new());
+    assert_eq!(staged_files(&dir)?, 0);
     let _ = std::fs::remove_dir_all(dir);
     Ok(())
 }
@@ -3276,5 +3278,396 @@ fn chain_records_read_before_are_compared_before_a_tail_is_cut() -> TestResult {
     refuses(&writer, &path, "not the ones this writer read")?;
     assert_eq!(kept_files(&dir)?, Vec::<String>::new());
     let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+/// The chain at `path` is byte for byte `before`, verifies intact, and has
+/// nothing beside it.
+fn untouched(dir: &Path, path: &Path, before: &[u8], case: &str) -> TestResult {
+    assert_eq!(
+        std::fs::read(path).map_err(|e| e.to_string())?,
+        before,
+        "{case}: bytes"
+    );
+    let verdict = verify_file(path).map_err(|e| e.to_string())?.verdict;
+    assert_eq!(verdict, Verdict::Intact, "{case}: verdict");
+    assert_eq!(kept_files(dir)?, Vec::<String>::new(), "{case}: kept");
+    assert_eq!(staged_files(dir)?, 0, "{case}: staged");
+    Ok(())
+}
+
+/// Opens the chain at `path` without sharing it for deletion, as another
+/// program may.
+#[cfg(windows)]
+fn open_without_sharing_deletion(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const READ_AND_WRITE: u32 = 0x1 | 0x2;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(READ_AND_WRITE)
+        .open(path)
+        .map_err(|e| e.to_string())
+}
+
+/// A chain that another program has open without sharing it for deletion
+/// is neither moved aside nor reset, and stays as it was; once that program
+/// closes it, both work.
+#[cfg(windows)]
+#[test]
+fn chain_open_without_sharing_deletion_is_left_intact() -> TestResult {
+    for (what, run) in MOVERS {
+        let dir = sandbox("no-share-delete")?;
+        let path = dir.join("audit-chain.jsonl");
+        write(&path, 3)?;
+        let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let holder = open_without_sharing_deletion(&path)?;
+        assert!(run(&path).is_err(), "{what}");
+        untouched(&dir, &path, &before, what)?;
+        drop(holder);
+        run(&path).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    Ok(())
+}
+
+/// A reset made ready and dropped leaves the chain as it was; opened, it
+/// puts the new file in place. A step that fails while it is made ready
+/// leaves nothing either.
+#[test]
+fn chain_a_reset_made_ready_is_taken_back_or_opened() -> TestResult {
+    let dir = sandbox("reset-ready")?;
+    let path = dir.join("audit-chain.jsonl");
+    write(&path, 3)?;
+    let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let ready = crate::prepare_reset(&path, ORCELD_LOG).map_err(|e| e.to_string())?;
+    assert_eq!(kept_files(&dir)?.len(), 1);
+    assert_eq!(staged_files(&dir)?, 1);
+    drop(ready);
+    untouched(&dir, &path, &before, "dropped")?;
+    let fault = Fault::at("kept", false);
+    assert!(crate::prepare_reset(&path, ORCELD_LOG).is_err());
+    drop(fault);
+    untouched(&dir, &path, &before, "failed")?;
+    let ready = crate::prepare_reset(&path, ORCELD_LOG).map_err(|e| e.to_string())?;
+    let reset = json!({"event_digest": "c".repeat(64), "authority_seq": 9});
+    let opened = ready.open(reset).map_err(|e| e.to_string())?;
+    let kept = opened.moved_to.ok_or("the old file is kept")?;
+    assert_eq!(
+        std::fs::read(dir.join(kept)).map_err(|e| e.to_string())?,
+        before
+    );
+    assert_eq!(staged_files(&dir)?, 0);
+    let verdict = verify_file(&path).map_err(|e| e.to_string())?.verdict;
+    assert_eq!(verdict, Verdict::ResetByOwner);
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+/// A reset is refused while it is made ready, and the chain stays as it
+/// was, when the replacement could not be made: the file is open elsewhere
+/// without sharing deletion, the chain's name is too long for the kept and
+/// new names, or the folder takes no new names (an access rule on the
+/// test's own folder only).
+#[test]
+fn chain_a_reset_that_could_not_be_completed_is_refused_while_made_ready() -> TestResult {
+    let long = sandbox("ready-long-name")?;
+    let path = long.join(format!("{}.jsonl", "a".repeat(190)));
+    write(&path, 2)?;
+    let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+    assert!(
+        crate::prepare_reset(&path, ORCELD_LOG).is_err(),
+        "long name"
+    );
+    untouched(&long, &path, &before, "long name")?;
+    let _ = std::fs::remove_dir_all(&long);
+    #[cfg(windows)]
+    {
+        let shared = sandbox("ready-no-share-delete")?;
+        let path = shared.join("audit-chain.jsonl");
+        write(&path, 2)?;
+        let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let holder = open_without_sharing_deletion(&path)?;
+        let ready = crate::prepare_reset(&path, ORCELD_LOG);
+        drop(holder);
+        assert!(ready.is_err(), "open without sharing deletion");
+        untouched(&shared, &path, &before, "no share delete")?;
+        let _ = std::fs::remove_dir_all(&shared);
+
+        let closed = sandbox("ready-no-new-names")?;
+        let path = closed.join("audit-chain.jsonl");
+        write(&path, 2)?;
+        let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let icacls = |args: &[&str]| {
+            std::process::Command::new("icacls")
+                .arg(&closed)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .map_err(|e| e.to_string())
+        };
+        // Everyone may not add files to this folder.
+        assert!(icacls(&["/deny", "*S-1-1-0:(WD)"])?.success());
+        let ready = crate::prepare_reset(&path, ORCELD_LOG);
+        assert!(icacls(&["/remove:d", "*S-1-1-0"])?.success());
+        assert!(ready.is_err(), "no new names");
+        untouched(&closed, &path, &before, "no new names")?;
+        let _ = std::fs::remove_dir_all(&closed);
+    }
+    Ok(())
+}
+
+/// A read-only lock file, and a chain open elsewhere without sharing it for
+/// writing, are refused while a reset is made ready.
+#[cfg(windows)]
+#[test]
+fn chain_a_read_only_lock_or_an_unshared_chain_refuses_a_reset() -> TestResult {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const READ: u32 = 0x1;
+    let dir = sandbox("ready-refuses")?;
+    let path = dir.join("audit-chain.jsonl");
+    write(&path, 2)?;
+    let lock = dir.join("audit-chain.jsonl.lock");
+    let writable = std::fs::metadata(&lock)
+        .map_err(|e| e.to_string())?
+        .permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&lock, read_only).map_err(|e| e.to_string())?;
+    let read_only_lock = crate::prepare_reset(&path, ORCELD_LOG).map(drop);
+    std::fs::set_permissions(&lock, writable).map_err(|e| e.to_string())?;
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(READ)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    let unshared = crate::prepare_reset(&path, ORCELD_LOG).map(drop);
+    drop(holder);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(read_only_lock.is_err(), "a read-only lock");
+    assert!(unshared.is_err(), "a chain open without sharing writing");
+    Ok(())
+}
+
+/// Resets of one chain under different spellings of its path, at once,
+/// run one after the other and lose nothing.
+#[test]
+fn chain_resets_under_several_spellings_run_one_after_another() -> TestResult {
+    let dir = sandbox("spellings")?;
+    let path = dir.join("audit-chain.jsonl");
+    write(&path, 3)?;
+    let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let upper = PathBuf::from(path.to_string_lossy().to_uppercase());
+    let dotted = dir.join(".").join("audit-chain.jsonl");
+    let spellings = [path.clone(), upper, dotted];
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = spellings
+            .iter()
+            .map(|spelling| {
+                scope.spawn(move || {
+                    let reset = json!({"event_digest": "c".repeat(64), "authority_seq": 9});
+                    crate::open_after_reset(spelling, ORCELD_LOG, reset)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|it| it.join()).collect()
+    });
+    for result in &results {
+        let result = result.as_ref().map_err(|_| "a reset panicked")?;
+        result.as_ref().map_err(|e| e.to_string())?;
+    }
+    let kept = kept_files(&dir)?;
+    assert_eq!(kept.len(), 3);
+    // The original bytes are kept under exactly one name.
+    let mut originals = 0;
+    for name in &kept {
+        if std::fs::read(dir.join(name)).map_err(|e| e.to_string())? == before {
+            originals += 1;
+        }
+    }
+    assert_eq!(originals, 1);
+    assert_eq!(staged_files(&dir)?, 0);
+    let verdict = verify_file(&path).map_err(|e| e.to_string())?.verdict;
+    assert_eq!(verdict, Verdict::ResetByOwner);
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+/// The 8.3 spelling of `path` (as cmd's `%~s` gives it), or `path` itself.
+#[cfg(windows)]
+fn short_path(path: &Path) -> PathBuf {
+    use std::os::windows::process::CommandExt as _;
+    let out = std::process::Command::new("cmd")
+        .raw_arg(format!(
+            "/C for %I in (\"{}\") do @echo %~sI",
+            path.display()
+        ))
+        .output();
+    let text = out
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .unwrap_or_default();
+    if text.is_empty() {
+        path.to_path_buf()
+    } else {
+        PathBuf::from(text)
+    }
+}
+
+/// A chain given by its short (8.3) name, whose lock would be another file
+/// than the writers', is neither reset nor moved aside, and no lock is made
+/// for that name.
+#[cfg(windows)]
+#[test]
+fn chain_a_short_name_is_refused() -> TestResult {
+    let dir = sandbox("short-name")?;
+    let path = dir.join("audit-chain.jsonl");
+    write(&path, 3)?;
+    let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let short = short_path(&path);
+    if short.file_name() == path.file_name() {
+        // This volume makes no short names.
+        let _ = std::fs::remove_dir_all(dir);
+        return Ok(());
+    }
+    for (what, run) in MOVERS {
+        assert!(run(&short).is_err(), "{what}");
+    }
+    untouched(&dir, &path, &before, "short name")?;
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["audit-chain.jsonl", "audit-chain.jsonl.lock"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// A hard link at the lock's path to a file in another folder: that file is
+/// left as it was.
+#[cfg(windows)]
+#[test]
+fn chain_a_hard_linked_lock_leaves_the_other_file_unchanged() -> TestResult {
+    let dir = sandbox("lock-hard-link")?;
+    let other = sandbox("lock-hard-link-other")?;
+    let path = dir.join("audit-chain.jsonl");
+    write(&path, 2)?;
+    let lock = dir.join("audit-chain.jsonl.lock");
+    std::fs::remove_file(&lock).map_err(|e| e.to_string())?;
+    std::fs::write(other.join("elsewhere"), b"").map_err(|e| e.to_string())?;
+    std::fs::hard_link(other.join("elsewhere"), &lock).map_err(|e| e.to_string())?;
+    let _ = crate::prepare_reset(&path, ORCELD_LOG).map(drop);
+    let reset = json!({"event_digest": "c".repeat(64), "authority_seq": 9});
+    let _ = crate::open_after_reset(&path, ORCELD_LOG, reset);
+    assert_eq!(
+        std::fs::read(other.join("elsewhere")).map_err(|e| e.to_string())?,
+        b""
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(other);
+    Ok(())
+}
+
+/// A symbolic link at the lock's path refuses a reset, where this account
+/// may make one.
+#[cfg(windows)]
+#[test]
+fn chain_a_symbolic_link_at_the_lock_refuses_a_reset() -> TestResult {
+    let dir = sandbox("lock-symlink")?;
+    let path = dir.join("audit-chain.jsonl");
+    write(&path, 2)?;
+    let lock = dir.join("audit-chain.jsonl.lock");
+    std::fs::remove_file(&lock).map_err(|e| e.to_string())?;
+    let target = dir.join("target");
+    std::fs::write(&target, b"").map_err(|e| e.to_string())?;
+    if std::os::windows::fs::symlink_file(&target, &lock).is_err() {
+        // Making one needs a privilege this account lacks.
+        let _ = std::fs::remove_dir_all(dir);
+        return Ok(());
+    }
+    let ready = crate::prepare_reset(&path, ORCELD_LOG).map(drop);
+    let reset = json!({"event_digest": "c".repeat(64), "authority_seq": 9});
+    let opened = crate::open_after_reset(&path, ORCELD_LOG, reset);
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(ready.is_err(), "made ready");
+    assert!(opened.is_err(), "opened");
+    Ok(())
+}
+
+/// A chain with a torn last record is left byte for byte by a replacement
+/// that fails at any step, and a later one keeps all of it.
+#[test]
+fn chain_a_torn_tail_survives_a_failed_replacement() -> TestResult {
+    for (what, run) in MOVERS {
+        for step in ["kept", "staged"] {
+            let dir = sandbox("torn-kept")?;
+            let path = dir.join("audit-chain.jsonl");
+            write(&path, 3)?;
+            {
+                use std::io::Write as _;
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .map_err(|e| e.to_string())?;
+                file.write_all(b"{\"contract\":\"torn")
+                    .map_err(|e| e.to_string())?;
+            }
+            let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+            let fault = Fault::at(step, false);
+            assert!(run(&path).is_err(), "{what} {step}");
+            drop(fault);
+            assert_eq!(std::fs::read(&path).map_err(|e| e.to_string())?, before);
+            assert_eq!(kept_files(&dir)?, Vec::<String>::new());
+            assert_eq!(staged_files(&dir)?, 0);
+            let (kept, _) = run(&path).map_err(|e| e.to_string())?;
+            assert_eq!(
+                std::fs::read(dir.join(kept)).map_err(|e| e.to_string())?,
+                before
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+    Ok(())
+}
+
+/// While a replacement runs, the chain's folder and the one above it can
+/// be neither renamed nor deleted.
+#[cfg(windows)]
+#[test]
+fn chain_its_folder_stays_during_a_replacement() -> TestResult {
+    let top = sandbox("folder-stays")?;
+    let dir = top.join("audit");
+    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("audit-chain.jsonl");
+    write(&path, 2)?;
+    let moved = Arc::new(std::sync::Mutex::new(Vec::new()));
+    for step in ["kept", "staged"] {
+        let (record, dir, top) = (moved.clone(), dir.clone(), top.clone());
+        let fault = Fault::run(step, move || {
+            for (what, from) in [("audit", &dir), ("top", &top)] {
+                if std::fs::rename(from, from.with_extension("moved")).is_ok() {
+                    let _ = std::fs::rename(from.with_extension("moved"), from);
+                    record
+                        .lock()
+                        .map_err(|_| std::io::Error::other("poisoned"))?
+                        .push(what);
+                }
+                if std::fs::remove_dir(from).is_ok() {
+                    record
+                        .lock()
+                        .map_err(|_| std::io::Error::other("poisoned"))?
+                        .push(what);
+                }
+            }
+            Ok(())
+        });
+        for (_, run) in MOVERS {
+            run(&path).map_err(|e| e.to_string())?;
+        }
+        drop(fault);
+    }
+    let moved = moved.lock().map_err(|_| "poisoned")?.clone();
+    let _ = std::fs::remove_dir_all(&top);
+    assert_eq!(moved, Vec::<&str>::new());
     Ok(())
 }

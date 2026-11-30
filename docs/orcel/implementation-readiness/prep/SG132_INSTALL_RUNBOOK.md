@@ -381,8 +381,14 @@ First try to keep the trail:
    Both this and the reset below refuse a chain path that is a link or another reparse point (an online-only
    or deduplicated file), or that has a junction or a substituted or mapped drive on it (use the real path), a
    read-only file (clear the attribute), a file that another program has open without sharing it for writing
-   (close that program), and a file with as many hard links as NTFS allows (1024; see the names `fsutil
-   hardlink list` shows). The reset checks all but the last before it asks the service. If either says the new
+   or deletion (close that program), a file given by its short 8.3 name (use its full name), a folder in which
+   no new names can be made, a chain name too long for the names it would be kept and staged under, and a file
+   with as many hard links as NTFS allows (1024; see the names `fsutil hardlink list` shows). Before it asks
+   the service, the reset does every step except the last, under the chain's lock: it opens the old file to be
+   replaced, keeps it under its `quarantine-reset-*` name and creates the new file beside it. So each of these
+   is found before the service is asked. If that fails, or the service refuses, those names are removed again
+   (on a volume without hard links a whole copy of the old file stays) and nothing is reset. Once the service
+   has answered, only writing the new file's first record and one rename are left. If either operation says the new
    file was put in place but something failed after that, run `orceld audit-verify` before another try.
 2. If the original file still exists somewhere, restore it instead, with every client stopped. It can be a
    backup, or a whole chain file kept beside the chain as `audit-chain.jsonl.quarantine-moved-*` or

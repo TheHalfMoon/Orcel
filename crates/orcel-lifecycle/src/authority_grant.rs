@@ -561,18 +561,23 @@ pub fn opening_anchor(opened: &Value) -> Result<orcel_contracts::event::AnchorRe
     })
 }
 
-/// The reset and the file it opens: `reset` asks the service (or finds that
-/// it did reset already) only once the chain at `chain` can be replaced, as
-/// the service's reset cannot be taken back. Opening the file checks again.
+/// The reset and the file it opens. As the service's reset cannot be taken
+/// back, every step of replacing the chain at `chain` that can be is done
+/// first (`orcel_audit::prepare_reset`: the old file kept under its second
+/// name, the new one created beside it); `reset` asks the service (or finds
+/// that it did reset already) only once that worked. The chain's lock is
+/// held meanwhile, so writers that still run wait, then refuse. If `reset`
+/// fails, the prepared names are taken away again; if it answers, only
+/// writing the opening record and one rename are left.
 pub fn reset_chain(
     chain: &std::path::Path,
     reset: impl FnOnce() -> Result<Value, LifecycleError>,
 ) -> Result<(Value, Value), LifecycleError> {
-    orcel_audit::check_replaceable(chain).map_err(|error| {
+    let ready = orcel_audit::prepare_reset(chain, orcel_audit::ORCELD_LOG).map_err(|error| {
         LifecycleError::state(format!("nothing was reset or asked for: {error}"))
     })?;
     let status = reset()?;
-    let opened = open_reset_chain(chain, &status)?;
+    let opened = open_ready_chain(chain, ready, &status)?;
     Ok((status, opened))
 }
 
@@ -582,13 +587,31 @@ pub fn reset_chain(
 /// the chain path (an earlier run's file included) is moved aside and a
 /// fresh file opens, whose opening the CLI then anchors.
 pub fn open_reset_chain(chain: &std::path::Path, status: &Value) -> Result<Value, LifecycleError> {
+    reset_of(status)?;
+    let ready = orcel_audit::prepare_reset(chain, orcel_audit::ORCELD_LOG)
+        .map_err(|error| LifecycleError::state(error.to_string()))?;
+    open_ready_chain(chain, ready, status)
+}
+
+/// The reset record `status` reports.
+fn reset_of(status: &Value) -> Result<&Value, LifecycleError> {
     let reset = &status["reset"];
     if reset["event_digest"].as_str().is_none() {
         return Err(LifecycleError::state(
             "the authority service reports no anchor reset for this log",
         ));
     }
-    let opened = orcel_audit::open_after_reset(chain, orcel_audit::ORCELD_LOG, reset.clone())
+    Ok(reset)
+}
+
+fn open_ready_chain(
+    chain: &std::path::Path,
+    ready: orcel_audit::ResetReady,
+    status: &Value,
+) -> Result<Value, LifecycleError> {
+    let reset = reset_of(status)?;
+    let opened = ready
+        .open(reset.clone())
         .map_err(|error| LifecycleError::state(error.to_string()))?;
     Ok(serde_json::json!({
         "chain": chain.display().to_string(),
@@ -1018,5 +1041,170 @@ mod tests {
         let shown = fingerprint(spki);
         assert_eq!(shown.split(' ').count(), 16);
         assert_eq!(shown.replace(' ', ""), sha256_hex(spki));
+    }
+}
+
+/// `reset_chain` asks for the reset only when the chain can be replaced.
+/// The service is never called: these tests pass a stand-in for it.
+#[cfg(test)]
+mod reset_chain_tests {
+    use super::*;
+
+    fn sandbox(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "orcel-lifecycle-reset-{label}-{}-{}",
+            std::process::id(),
+            orcel_authority::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("sandbox");
+        dir
+    }
+
+    fn status() -> Value {
+        serde_json::json!({
+            "held": null,
+            "reset": {"event_digest": "e".repeat(64), "authority_seq": 12},
+        })
+    }
+
+    /// A chain file opened by a reset.
+    fn chain_in(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let chain = dir.join(name);
+        open_reset_chain(&chain, &status()).expect("first file");
+        chain
+    }
+
+    /// The names in `dir` but the chain's lock, sorted.
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.ends_with(".lock"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Runs `reset_chain` on `chain` with a stand-in for the service, which
+    /// answers `answer`. Returns whether it was asked, and the error.
+    fn reset_with(
+        chain: &std::path::Path,
+        answer: Result<Value, LifecycleError>,
+    ) -> (bool, Option<String>) {
+        let asked = std::cell::Cell::new(false);
+        let result = reset_chain(chain, || {
+            asked.set(true);
+            answer
+        });
+        (asked.get(), result.err().map(|e| e.to_string()))
+    }
+
+    /// Refused without asking, and the chain's folder is as it was.
+    fn refused_unasked(dir: &std::path::Path, chain: &std::path::Path, before: &[String]) {
+        let bytes = std::fs::read(chain).ok();
+        let (asked, failed) = reset_with(chain, Ok(status()));
+        assert!(!asked, "the reset was asked for: {failed:?}");
+        assert!(failed.is_some());
+        assert_eq!(names(dir), before);
+        assert_eq!(std::fs::read(chain).ok(), bytes);
+    }
+
+    /// Another program has the chain open without sharing it for deletion.
+    #[cfg(windows)]
+    #[test]
+    fn a_chain_open_without_sharing_deletion_is_found_before_the_reset() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const READ_AND_WRITE: u32 = 0x1 | 0x2;
+        let dir = sandbox("share");
+        let chain = chain_in(&dir, "audit-chain.jsonl");
+        let before = names(&dir);
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(READ_AND_WRITE)
+            .open(&chain)
+            .expect("holder");
+        refused_unasked(&dir, &chain, &before);
+        drop(holder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The chain's name is too long for the name it would be kept under.
+    #[test]
+    fn a_name_too_long_to_keep_is_found_before_the_reset() {
+        let dir = sandbox("long");
+        let chain = dir.join(format!("{}.jsonl", "a".repeat(190)));
+        std::fs::write(&chain, "{\"broken\":true}\n").expect("chain");
+        let before = names(&dir);
+        refused_unasked(&dir, &chain, &before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No new names can be made in the chain's folder (an access rule on the
+    /// test's own folder only, removed again).
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_takes_no_new_names_is_found_before_the_reset() {
+        let dir = sandbox("acl");
+        let chain = chain_in(&dir, "audit-chain.jsonl");
+        let before = names(&dir);
+        let icacls = |args: &[&str]| {
+            std::process::Command::new("icacls")
+                .arg(&dir)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .expect("icacls")
+                .success()
+        };
+        assert!(icacls(&["/deny", "*S-1-1-0:(WD)"]));
+        let bytes = std::fs::read(&chain).ok();
+        let (asked, failed) = reset_with(&chain, Ok(status()));
+        assert!(icacls(&["/remove:d", "*S-1-1-0"]));
+        assert!(!asked && failed.is_some(), "{asked} {failed:?}");
+        assert_eq!(names(&dir), before);
+        assert_eq!(std::fs::read(&chain).ok(), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A junction at the chain's path is found before the reset.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_at_the_chain_is_found_before_the_reset() {
+        let dir = sandbox("junction");
+        let target = dir.join("elsewhere");
+        std::fs::create_dir(&target).expect("target");
+        let chain = dir.join("audit-chain.jsonl");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([&chain, &target])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("mklink");
+        assert!(made.success());
+        let (asked, failed) = reset_with(&chain, Ok(status()));
+        let _ = std::fs::remove_dir(&chain);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!asked && failed.is_some(), "{asked} {failed:?}");
+    }
+
+    /// When the service refuses, or reports no reset, what was made ready
+    /// is taken away and the chain stays as it was.
+    #[test]
+    fn a_refused_reset_leaves_the_chain_as_it_was() {
+        let dir = sandbox("refused");
+        let chain = chain_in(&dir, "audit-chain.jsonl");
+        let before = names(&dir);
+        let bytes = std::fs::read(&chain).expect("chain");
+        for answer in [
+            Err(LifecycleError::state("refused")),
+            Ok(serde_json::json!({"held": null})),
+        ] {
+            let (asked, failed) = reset_with(&chain, answer);
+            assert!(asked && failed.is_some(), "{asked} {failed:?}");
+            assert_eq!(names(&dir), before);
+            assert_eq!(std::fs::read(&chain).expect("chain"), bytes);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

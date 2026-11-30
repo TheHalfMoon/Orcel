@@ -48,9 +48,20 @@ pub struct Kept {
     to: PathBuf,
     /// The file, if this is a hard link of it.
     linked: Option<Identity>,
-    /// What the file was when this copy of it was made.
-    copied: Option<Stamp>,
+    /// The copy, if this is a copy of the file.
+    copied: Option<Copied>,
 }
+
+/// A copy [`Place::keep`] made, and what it holds.
+#[derive(Debug, PartialEq, Eq)]
+struct Copied {
+    /// The copy itself.
+    file: Identity,
+    content: Content,
+}
+
+/// A file's length and the SHA-256 of its bytes.
+type Content = (u64, [u8; 32]);
 
 /// A file's length and last write.
 type Stamp = (u64, Option<std::time::SystemTime>);
@@ -58,6 +69,36 @@ type Stamp = (u64, Option<std::time::SystemTime>);
 fn stamp(file: &File) -> io::Result<Stamp> {
     let found = file.metadata()?;
     Ok((found.len(), found.modified().ok()))
+}
+
+/// What is in `file`, read from its start through the handle, a block at a
+/// time.
+fn content(mut file: &File) -> io::Result<Content> {
+    file.rewind()?;
+    let mut hasher = Hashing {
+        to: io::sink(),
+        hasher: sha2::Sha256::default(),
+    };
+    let length = io::copy(&mut file, &mut hasher)?;
+    Ok((length, sha2::Digest::finalize(hasher.hasher).into()))
+}
+
+/// Writes to `to` and hashes what was written.
+struct Hashing<W> {
+    to: W,
+    hasher: sha2::Sha256,
+}
+
+impl<W: io::Write> io::Write for Hashing<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.to.write(bytes)?;
+        sha2::Digest::update(&mut self.hasher, &bytes[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.to.flush()
+    }
 }
 
 /// Why [`Place::swap`] failed.
@@ -75,7 +116,8 @@ impl Place {
     /// Windows an error unless the system opens the directory at that very
     /// path: a link or junction on it (or a substituted or mapped drive) may
     /// lead elsewhere the next time. So is a name that Windows takes for
-    /// something else than a file of that name.
+    /// something else than a file of that name, and a name that is not its
+    /// file's own (a short 8.3 name), which a lock beside it would not share.
     pub fn hold(path: &Path) -> io::Result<Self> {
         #[cfg(windows)]
         {
@@ -91,6 +133,7 @@ impl Place {
                     String::from_utf16_lossy(&opened)
                 )));
             }
+            win::is_own_name(&path)?;
             let id = identity(&held)?;
             Ok(Self {
                 path,
@@ -109,7 +152,11 @@ impl Place {
     /// The regular file at the place, or `None` when nothing is there. A link
     /// there is refused, not followed, and so is anything else. Keeping the
     /// file flushes it, which on Windows needs a handle that may write: a
-    /// read-only file is refused there.
+    /// read-only file is refused there. On Windows the handle may also delete
+    /// the file, as replacing it needs: a file that another program has open
+    /// without sharing it for writing and deletion is refused, and while the
+    /// handle is open no program can open it so. So is a file whose own name
+    /// is not the place's (its short 8.3 name was given, say).
     pub fn open(&self) -> io::Result<Option<File>> {
         self.open_with(|| {})
     }
@@ -124,7 +171,19 @@ impl Place {
         inspected();
         let mut options = OpenOptions::new();
         options.read(true).write(cfg!(windows));
+        #[cfg(windows)]
+        win::to_replace(&mut options);
         let file = open_itself(&mut options, &self.path).map_err(|error| {
+            #[cfg(windows)]
+            if win::shared_badly(&error) {
+                return io::Error::new(
+                    error.kind(),
+                    format!(
+                        "another program has it open without sharing it for writing or \
+                         deletion: {error}; close that program"
+                    ),
+                );
+            }
             if error.kind() != io::ErrorKind::PermissionDenied {
                 return error;
             }
@@ -141,6 +200,8 @@ impl Place {
             )
         })?;
         self.contains(&file)?;
+        #[cfg(windows)]
+        win::has_own_name(&file, &self.path)?;
         Ok(Some(file))
     }
 
@@ -193,21 +254,30 @@ impl Place {
     /// Copies all of `source` to `to`, which must not exist yet, owner-only
     /// on Unix, and flushes it. A partial copy is removed, and so is one of a
     /// file that changed (`read` runs when the bytes have been read).
-    fn copy(&self, source: &File, to: &Path, read: impl FnOnce()) -> io::Result<Stamp> {
+    /// Returns the copy and what it holds.
+    fn copy(&self, source: &File, to: &Path, read: impl FnOnce()) -> io::Result<Copied> {
         let mut copy = self.stage(to)?;
         let mut source = source;
         let before = stamp(source)?;
         let mut fill = || {
             source.rewind()?;
-            io::copy(&mut source, &mut copy.file)
+            let mut hashing = Hashing {
+                to: &mut copy.file,
+                hasher: sha2::Sha256::default(),
+            };
+            let bytes = io::copy(&mut source, &mut hashing)?;
+            Ok::<_, io::Error>((bytes, sha2::Digest::finalize(hashing.hasher).into()))
         };
-        let filled = fill().and_then(|bytes| {
+        let filled = fill().and_then(|content| {
             read();
-            if bytes != before.0 || stamp(source)? != before {
+            if content.0 != before.0 || stamp(source)? != before {
                 return Err(io::Error::other("the file changed while it was copied"));
             }
             copy.file.sync_all()?;
-            Ok(before)
+            Ok(Copied {
+                file: identity(&copy.file)?,
+                content,
+            })
         });
         if filled.is_err() {
             copy.discard();
@@ -242,8 +312,9 @@ impl Place {
 
     /// Puts `staged` at the place with one rename: over the old file, which
     /// was kept, or where there is nothing. Fails before the rename when the
-    /// old file is not what is there any longer, or changed since it was
-    /// copied, and after it when `staged` is not. On Windows the rename
+    /// old file is not what is there any longer, when the kept name no longer
+    /// has it (or its copy), or when its bytes are not those copied, and
+    /// after it when `staged` is not. On Windows the rename
     /// is written through; on Unix the caller makes it durable with
     /// [`sync_parent_dir`].
     pub fn swap(&self, staged: &Staged, old: Option<(File, &Kept)>) -> Result<(), SwapError> {
@@ -269,20 +340,26 @@ impl Place {
 
     fn rename(&self, staged: &Staged, old: Option<(File, &Kept)>) -> io::Result<()> {
         let replace = old.is_some();
-        // Closed before it is replaced, as not every filesystem replaces an
-        // open file.
-        if let Some((old, kept)) = old {
-            is_at(&old, &self.path)?;
-            if kept.copied.is_some() && kept.copied != Some(stamp(&old)?) {
-                return Err(io::Error::other("the file changed since it was copied"));
+        let old = match old {
+            Some((old, kept)) => {
+                is_at(&old, &self.path)?;
+                kept.holds(&old)?;
+                Some(old)
             }
-        }
+            None => None,
+        };
         #[cfg(windows)]
         {
-            win::rename(&staged.file, &self.path, replace)
+            // The old file stays open (and, opened to be deleted, open to
+            // nobody who does not share it for deletion) while it is
+            // replaced, where the filesystem can do that.
+            win::rename(&staged.file, &self.path, replace, old)
         }
         #[cfg(not(windows))]
         {
+            // Closed before it is replaced, as not every filesystem replaces
+            // an open file.
+            drop(old);
             is_at(&staged.file, &staged.path)?;
             if replace {
                 std::fs::rename(&staged.path, &self.path)
@@ -324,6 +401,23 @@ impl Staged {
 }
 
 impl Kept {
+    /// An error unless the kept name still has `old` (the file at the place),
+    /// or, for a copy, the copy, and `old` holds what was copied.
+    fn holds(&self, old: &File) -> io::Result<()> {
+        let kept = self
+            .linked
+            .or(self.copied.as_ref().map(|copied| copied.file));
+        if kept.is_none() || identity_at(&self.to).ok() != kept {
+            return Err(io::Error::other("another file took the kept name"));
+        }
+        match &self.copied {
+            Some(copied) if self.linked.is_none() && content(old)? != copied.content => {
+                Err(io::Error::other("the file changed since it was copied"))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Takes the kept name away again, unless it may be the file's only one:
     /// it stays when the file is no longer at the place, and so does a copy,
     /// which cannot be told from the only one.
@@ -482,16 +576,16 @@ mod win {
     };
     use windows::Win32::Foundation::{
         RtlNtStatusToDosError, BOOLEAN, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
-        ERROR_NOT_SUPPORTED, HANDLE,
+        ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION, HANDLE,
     };
     use windows::Win32::Storage::FileSystem::{
         FileDispositionInfo, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
         GetFinalPathNameByHandleW, GetLongPathNameW, SetFileInformationByHandle,
         BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH,
-        FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GETFINALPATHNAMEBYHANDLE_FLAGS,
-        VOLUME_NAME_DOS,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_LIST_DIRECTORY,
+        FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        GETFINALPATHNAMEBYHANDLE_FLAGS, VOLUME_NAME_DOS,
     };
     use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -507,6 +601,53 @@ mod win {
         options
             .access_mode(FILE_GENERIC_WRITE.0 | FILE_READ_ATTRIBUTES.0 | DELETE.0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_WRITE_THROUGH.0);
+    }
+
+    /// For the old file: it is read, flushed and replaced (which deletes it).
+    pub(super) fn to_replace(options: &mut OpenOptions) {
+        options.access_mode(FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0 | DELETE.0);
+    }
+
+    /// Whether another handle of the file does not share what was asked for.
+    pub(super) fn shared_badly(error: &io::Error) -> bool {
+        error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32)
+    }
+
+    /// An error unless the last part of `path`, if something has that name,
+    /// is that file's own (long) name, letter case aside.
+    pub(super) fn is_own_name(path: &Path) -> io::Result<()> {
+        match long_path(path) {
+            Ok(long) => same_name(&long, path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// An error unless `file` was opened at its own name, the last part of
+    /// `path` (letter case aside).
+    pub(super) fn has_own_name(file: &File, path: &Path) -> io::Result<()> {
+        same_name(&final_path(file)?, path)
+    }
+
+    fn same_name(found: &[u16], path: &Path) -> io::Result<()> {
+        let found = PathBuf::from(OsString::from_wide(found));
+        let lower = |path: &Path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_lowercase())
+        };
+        if lower(&found).is_some() && lower(&found) == lower(path) {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "its name is not the file's own, {}: use that name",
+                found
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ),
+        ))
     }
 
     pub(super) fn open_to_compare(path: &Path, access: u32) -> io::Result<File> {
@@ -654,8 +795,15 @@ mod win {
         )
     }
 
-    /// Renames `file` to the name of `to` in its own directory.
-    pub(super) fn rename(file: &File, to: &Path, replace: bool) -> io::Result<()> {
+    /// Renames `file` to the name of `to` in its own directory. `old`, the
+    /// file at `to` if it is replaced, is closed only where the filesystem
+    /// cannot replace an open file.
+    pub(super) fn rename(
+        file: &File,
+        to: &Path,
+        replace: bool,
+        old: Option<File>,
+    ) -> io::Result<()> {
         let replace = if replace {
             FILE_RENAME_REPLACE_IF_EXISTS
         } else {
@@ -665,7 +813,10 @@ mod win {
         let flags = replace | FILE_RENAME_POSIX_SEMANTICS;
         match set_name(file, FileRenameInformationEx, flags, to) {
             // A filesystem without them.
-            Err(error) if unsupported(&error) => set_name(file, FileRenameInformation, replace, to),
+            Err(error) if unsupported(&error) => {
+                drop(old);
+                set_name(file, FileRenameInformation, replace, to)
+            }
             done => done,
         }
     }

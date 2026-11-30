@@ -767,3 +767,323 @@ fn the_plain_rename_replaces_only_when_told() {
     rename(1).expect("replaced");
     assert_eq!(dir.read("name"), b"new");
 }
+
+/// While files are kept, staged and swapped, the held folder and every
+/// folder above it stay where they are, also against another thread that
+/// keeps trying to move them.
+#[cfg(windows)]
+#[test]
+fn the_held_folder_and_those_above_it_stay_during_swaps() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let top = Dir::new("hold-above");
+    let a = top.at("a");
+    let b = a.join("b");
+    std::fs::create_dir_all(&b).expect("b");
+    std::fs::write(b.join("name"), b"one").expect("name");
+    let place = Place::hold(&b.join("name")).expect("place");
+    let file = place.open().expect("open").expect("file");
+    let kept = place.keep(&file, &b.join("kept")).expect("keep");
+    let mut staged = place.stage(&b.join("staged")).expect("stage");
+    staged.write(b"new").expect("write");
+    for (what, from) in [("b", &b), ("a", &a), ("top", &top.dir)] {
+        let to = from.with_extension("moved");
+        assert!(std::fs::rename(from, &to).is_err(), "renamed {what}");
+        assert!(std::fs::remove_dir(from).is_err(), "deleted {what}");
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let moved = Arc::new(AtomicUsize::new(0));
+    let racer = {
+        let (stop, moved, a, b) = (stop.clone(), moved.clone(), a.clone(), b.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                for from in [&b, &a] {
+                    if std::fs::rename(from, from.with_extension("raced")).is_ok() {
+                        moved.fetch_add(1, Ordering::Relaxed);
+                        let _ = std::fs::rename(from.with_extension("raced"), from);
+                    }
+                }
+            }
+        })
+    };
+    place.swap(&staged, Some((file, &kept))).expect("swap");
+    for round in 0..50 {
+        let file = place.open().expect("open").expect("file");
+        let kept = place
+            .keep(&file, &b.join(format!("kept-{round}")))
+            .expect("keep");
+        let mut staged = place.stage(&b.join("staged")).expect("stage");
+        staged.write(b"again").expect("write");
+        place.swap(&staged, Some((file, &kept))).expect("swap");
+    }
+    stop.store(true, Ordering::Relaxed);
+    racer.join().expect("racer");
+    assert_eq!(
+        moved.load(Ordering::Relaxed),
+        0,
+        "a folder moved while held"
+    );
+    drop(place);
+    std::fs::rename(&b, b.with_extension("moved")).expect("released");
+}
+
+/// Stream names and device paths are not held as a plain file, and a
+/// device-like name that is held is an ordinary file in the folder.
+#[cfg(windows)]
+#[test]
+fn stream_and_device_spellings_are_not_taken_for_a_plain_file() {
+    let dir = Dir::new("device-names");
+    for name in [
+        "CON",
+        "con",
+        "PRN",
+        "AUX",
+        "COM1",
+        "com9",
+        "LPT1",
+        "COM\u{b9}",
+        "COM\u{b2}",
+        "LPT\u{b3}",
+        "CONIN$",
+        "CONOUT$",
+        "CON.jsonl",
+        "nul.txt",
+        "NUL ",
+        "con.",
+        "name:$DATA",
+        "name::$DATA",
+        "name:s:$DATA",
+        "name:$I30:$INDEX_ALLOCATION",
+    ] {
+        if let Ok(place) = Place::hold(&dir.at(name)) {
+            let _ = place.open();
+        }
+    }
+    for path in [
+        r"\\.\CON".to_owned(),
+        r"\\.\pipe\x".to_owned(),
+        r"\\?\GLOBALROOT\Device\Null".to_owned(),
+        format!(r"\\.\{}", dir.at("name").display()),
+    ] {
+        assert!(Place::hold(Path::new(&path)).is_err(), "{path} was held");
+    }
+    assert_eq!(dir.names(), ["name"]);
+    for name in ["name:$DATA", "name::$DATA", "NUL "] {
+        assert!(Place::hold(&dir.at(name)).is_err(), "{name} was held");
+    }
+    // A device name that is held must be an ordinary file in the folder
+    // (Windows 11 no longer maps a full path's last part to a device): put a
+    // new file there and look for it.
+    for name in [
+        "CON",
+        "AUX",
+        "COM1",
+        "COM\u{b9}",
+        "CONIN$",
+        "CONOUT$",
+        "nul.txt",
+    ] {
+        let Ok(place) = Place::hold(&dir.at(name)) else {
+            continue;
+        };
+        let mut staged = place.stage(&dir.at("staged")).expect("stage");
+        staged.write(b"device?").expect("write");
+        let swapped = place.swap(&staged, None);
+        if swapped.is_ok() {
+            assert!(
+                dir.names().iter().any(|it| it == name),
+                "{name}: not in the folder"
+            );
+            assert_eq!(dir.read(name), b"device?", "{name}");
+        } else {
+            staged.discard();
+        }
+    }
+}
+
+/// A GLOBALROOT spelling of the held folder is refused.
+#[cfg(windows)]
+#[test]
+fn a_globalroot_spelling_of_the_folder_is_refused() {
+    let dir = Dir::new("globalroot");
+    let path = PathBuf::from(format!(r"\\?\GLOBALROOT\??\{}", dir.at("name").display()));
+    assert!(Place::hold(&path).is_err(), "a GLOBALROOT path was held");
+    assert_eq!(dir.names(), ["name"]);
+}
+
+/// A hard link at the place to a file in another folder is kept and replaced
+/// in the held folder only; the other folder's name stays as it was.
+#[cfg(windows)]
+#[test]
+fn a_hard_link_from_another_folder_is_kept_and_replaced_in_the_held_one() {
+    let dir = Dir::new("linked-in");
+    let other = Dir::new("linked-in-other");
+    std::fs::remove_file(dir.at("name")).expect("name");
+    std::fs::hard_link(other.at("name"), dir.at("name")).expect("hard link");
+    let place = dir.place();
+    let file = old(&place);
+    let kept = place.keep(&file, &dir.at("kept")).expect("keep");
+    let mut staged = place.stage(&dir.at("staged")).expect("stage");
+    staged.write(b"new").expect("write");
+    place.swap(&staged, Some((file, &kept))).expect("swap");
+    assert_eq!(dir.names(), ["kept", "name"]);
+    assert_eq!(other.names(), ["name"]);
+    assert_eq!(other.read("name"), b"one");
+    assert_eq!(dir.read("kept"), b"one");
+    assert_eq!(dir.read("name"), b"new");
+}
+
+/// A file is held and opened at its own name only: its short (8.3) name,
+/// which leads to the same file, is refused, and so is a file opened at it.
+/// Another letter case of the own name is the same name.
+#[cfg(windows)]
+#[test]
+fn a_short_name_of_the_file_is_refused() {
+    let dir = Dir::new("short-name");
+    let long = dir.at("audit-chain.jsonl");
+    std::fs::write(&long, b"one").expect("file");
+    let short = short_path(&long);
+    if short.file_name() == long.file_name() {
+        // This volume makes no short names.
+        return;
+    }
+    let error = Place::hold(&short).expect_err("a short name is held");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    let opened = File::open(&short).expect("open at the short name");
+    assert!(super::win::has_own_name(&opened, &short).is_err());
+    assert!(super::win::has_own_name(&opened, &long).is_ok());
+    let upper = dir.at("AUDIT-CHAIN.JSONL");
+    let place = Place::hold(&upper).expect("another letter case");
+    assert!(place.open().expect("open").is_some());
+    assert_eq!(dir.names(), ["audit-chain.jsonl", "name"]);
+    assert_eq!(dir.read("audit-chain.jsonl"), b"one");
+}
+
+/// The 8.3 spelling of `path` (as cmd's `%~s` gives it), or `path` itself.
+#[cfg(windows)]
+fn short_path(path: &Path) -> PathBuf {
+    use std::os::windows::process::CommandExt as _;
+    let out = std::process::Command::new("cmd")
+        .raw_arg(format!(
+            "/C for %I in (\"{}\") do @echo %~sI",
+            path.display()
+        ))
+        .output()
+        .expect("cmd");
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if text.is_empty() {
+        path.to_path_buf()
+    } else {
+        PathBuf::from(text)
+    }
+}
+
+/// A copy is compared by its bytes: a change of the same length whose last
+/// write time is set back is not replaced.
+#[test]
+fn a_copy_is_compared_by_content_not_by_length_and_time() {
+    let dir = Dir::new("copy-content");
+    let place = dir.place();
+    let file = old(&place);
+    let kept = keep_copy(&place, &file, &dir.at("kept")).expect("keep");
+    let staged = staged(&dir, &place);
+    let modified = file.metadata().expect("meta").modified().expect("modified");
+    {
+        let writer = OpenOptions::new()
+            .write(true)
+            .open(dir.at("name"))
+            .expect("writer");
+        (&writer).write_all(b"ONE").expect("same length");
+        writer.sync_all().expect("sync");
+        writer.set_modified(modified).expect("time set back");
+    }
+    let error = place
+        .swap(&staged, Some((file, &kept)))
+        .expect_err("changed");
+    assert!(!error.landed);
+    assert!(error.error.to_string().contains("since it was copied"));
+    staged.discard();
+    assert_eq!(dir.read("name"), b"ONE");
+    assert_eq!(dir.read("kept"), b"one");
+    assert_eq!(dir.names(), ["kept", "name"]);
+}
+
+/// A copy whose file is changed through a handle that stays open is not
+/// replaced either.
+#[test]
+fn a_copy_changed_through_an_open_handle_is_not_replaced() {
+    let dir = Dir::new("copy-open-writer");
+    let place = dir.place();
+    let file = old(&place);
+    let kept = keep_copy(&place, &file, &dir.at("kept")).expect("keep");
+    let staged = staged(&dir, &place);
+    let writer = OpenOptions::new()
+        .write(true)
+        .open(dir.at("name"))
+        .expect("writer");
+    (&writer).write_all(b"0N3").expect("same length");
+    let swapped = place.swap(&staged, Some((file, &kept)));
+    drop(writer);
+    assert!(!swapped.expect_err("changed").landed);
+    staged.discard();
+    assert_eq!(dir.read("name"), b"0N3");
+    assert_eq!(dir.read("kept"), b"one");
+}
+
+/// The swap checks that the kept name still has the old file (or its copy):
+/// when another file took that name, nothing is replaced.
+#[test]
+fn a_kept_name_that_another_file_took_stops_the_swap() {
+    for keep in KEEPERS {
+        let dir = Dir::new("kept-taken");
+        let place = dir.place();
+        let file = old(&place);
+        let kept = keep(&place, &file, &dir.at("kept")).expect("keep");
+        let staged = staged(&dir, &place);
+        dir.take("kept");
+        let error = place
+            .swap(&staged, Some((file, &kept)))
+            .expect_err("kept name taken");
+        assert!(!error.landed);
+        assert!(error.error.to_string().contains("kept name"));
+        staged.discard();
+        assert_eq!(dir.read("name"), b"one");
+        assert_eq!(dir.read("kept"), b"taken");
+        assert_eq!(dir.read("kept-away"), b"one");
+    }
+}
+
+/// The old file is opened to be replaced: one that another program has open
+/// without sharing it for deletion is refused when it is opened, before
+/// anything is kept or staged, and while it is open nobody can open it so.
+#[cfg(windows)]
+#[test]
+fn a_file_open_without_sharing_deletion_is_refused_when_opened() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const READ_AND_WRITE: u32 = 0x1 | 0x2;
+    let dir = Dir::new("no-share-delete");
+    let place = dir.place();
+    let holder = OpenOptions::new()
+        .read(true)
+        .share_mode(READ_AND_WRITE)
+        .open(dir.at("name"))
+        .expect("holder");
+    let error = place.open().expect_err("opened");
+    assert!(error
+        .to_string()
+        .contains("sharing it for writing or deletion"));
+    drop(holder);
+    assert_eq!(dir.names(), ["name"]);
+    let file = old(&place);
+    let late = OpenOptions::new()
+        .read(true)
+        .share_mode(READ_AND_WRITE)
+        .open(dir.at("name"));
+    assert!(late.is_err(), "opened without sharing deletion meanwhile");
+    // Replaced while it is open.
+    let kept = place.keep(&file, &dir.at("kept")).expect("keep");
+    let staged = staged(&dir, &place);
+    place.swap(&staged, Some((file, &kept))).expect("swap");
+    assert_eq!(dir.read("name"), b"new");
+    assert_eq!(dir.read("kept"), b"one");
+}
