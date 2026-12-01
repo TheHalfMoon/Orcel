@@ -7,6 +7,9 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+# The copy of a file kept where there are no hard links is compared by
+# content before it is replaced.
+sha2.workspace = true
 
 # XP-03: process start generation, session identity and socket peer
 # credentials. libc (MIT OR Apache-2.0) supplies proc_pidinfo, getpeereid,
@@ -20,8 +23,11 @@ libc = "0.2"
 # Security_WinTrust and Security_Cryptography(_Catalog, _Sip) check image
 # signatures for display on desktop prompts, and System_ProcessStatus finds the
 # file a process's image is mapped from, to compare with it (no new crates).
+# Wdk_Storage_FileSystem and Win32_System_IO rename and link a file through its
+# handle, in its own directory (no new crates).
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
@@ -31,6 +37,7 @@ windows = { version = "0.58", features = [
     "Win32_Security_WinTrust",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_IO",
     "Win32_System_ProcessStatus",
     "Win32_System_RemoteDesktop",
     "Win32_System_Threading",

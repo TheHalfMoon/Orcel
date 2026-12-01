@@ -13,10 +13,43 @@
 //! `previous_file_id: "none"` for a log's first file; its `prev_digest` is
 //! that head digest, or [`GENESIS_PREV_DIGEST`]. A file is replaced only by
 //! [`move_aside`], which keeps the old file and opens the new one linked to
-//! the old file's last verifiable record: never a clean slate.
+//! the old file's last verifiable record: never a clean slate. (After an
+//! owner reset, [`open_after_reset`] opens a first file that names it.) The
+//! old file gets its second name and the new one is whole on disk before one
+//! rename puts it in place: a crash at any point leaves the old file or the
+//! new one at the chain's path, never neither.
+//!
+//! Such a crash can leave files beside the chain, which nothing removes: a
+//! `<chain>.recovering-*` file, and a `<chain>.quarantine-moved-*` or
+//! `<chain>.quarantine-reset-*` name that no opening record gives as
+//! `moved_aside.file` (a second name of the file that was at the chain's
+//! path, or, where the filesystem has no hard links, a copy of it as it was
+//! then; a failed swap leaves that copy too). They hold up neither writers
+//! nor another run. Either kind blocks a migration of that state root: it
+//! takes any `.recovering-*` for an interrupted write, and
+//! [`check_migration_entry`](orcel_platform::paths::check_migration_entry)
+//! refuses a chain file that has a second name (as the install check on macOS
+//! does). What to do about them is in `SG132_INSTALL_RUNBOOK.md`.
+//!
+//! Only a regular file is replaced. A link at the chain's path, which a
+//! writer does follow, is refused by both operations, and so is, on Windows,
+//! any other reparse point there, a path with a link, junction, substituted
+//! or mapped drive on it, a name that is not a plain file name or not the
+//! file's own (a short 8.3 name, whose lock would be another file), and a
+//! file that cannot be opened to be flushed and replaced (a read-only one, or
+//! one that another program has open without sharing it for writing and
+//! deletion). A chain or lock in a cloud-synced folder whose files carry
+//! reparse tags (online-only or synced placeholders) is refused too.
+//! [`prepare_reset`] does every step of a reset but writing the
+//! new file's opening record and the rename, so that what would fail fails
+//! before the reset is asked for. A link at the lock's path is refused by
+//! writers too.
 //!
 //! Appending takes an OS lock on `<chain>.lock` (several orcelds append to
-//! one file), brings this writer's view up to the file's end (verifying
+//! one file), waiting for it at most [`LOCK_WAIT`] (opening the lock or the
+//! chain file is not bounded: a program running as the same user can make
+//! it wait without limit with an opportunistic lock it never lets go),
+//! brings this writer's view up to the file's end (verifying
 //! what other writers added, and following a linked replacement), writes
 //! one whole line and `sync_data`s it before returning. A file that shrank,
 //! was replaced by an unlinked file, or whose added records do not chain,
@@ -57,7 +90,8 @@ use orcel_contracts::event::{
 use orcel_contracts::job::ExecutionState;
 use orcel_contracts::lease::DispatchAuthority;
 use orcel_contracts::Contract;
-use orcel_platform::files::{rename_no_replace, unique_token};
+use orcel_platform::files::{sync_parent_dir, unique_token};
+use orcel_platform::swap::{open_itself, Kept, Place, Staged, SwapError};
 use serde_json::{json, Value};
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -781,29 +815,48 @@ fn process_turn(lock_path: &Path) -> &'static Mutex<()> {
 }
 
 /// The chain's lock: this process's turn, then the file's OS lock, waiting
-/// up to [`LOCK_WAIT`] for other processes; released when dropped,
-/// including when the process dies.
+/// up to [`LOCK_WAIT`] for both together (so a writer queued behind others in
+/// this process can get [`ChainError::Busy`] too); released when dropped, including
+/// when the process dies. On Windows the lock file is open to nobody who
+/// would delete or rename it meanwhile, so no other lock file can take its
+/// name while it is held.
 struct Held {
-    _file: File,
+    file: File,
     _turn: MutexGuard<'static, ()>,
 }
 
 fn lock(lock_path: &Path) -> Result<Held, ChainError> {
-    let turn = process_turn(lock_path)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let file = os_lock(lock_path)?;
-    Ok(Held {
-        _file: file,
-        _turn: turn,
-    })
+    lock_until(lock_path, Instant::now() + LOCK_WAIT)
 }
-fn os_lock(lock_path: &Path) -> Result<File, ChainError> {
-    let file = crate::open_options()
-        .read(true)
-        .open(lock_path)
+
+/// [`lock`], giving up with [`ChainError::Busy`] at `deadline`.
+fn lock_until(lock_path: &Path, deadline: Instant) -> Result<Held, ChainError> {
+    let turns = process_turn(lock_path);
+    let turn = loop {
+        match turns.try_lock() {
+            Ok(turn) => break turn,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return Err(ChainError::Busy),
+        }
+    };
+    let file = os_lock(lock_path, deadline)?;
+    Ok(Held { file, _turn: turn })
+}
+
+fn os_lock(lock_path: &Path, deadline: Instant) -> Result<File, ChainError> {
+    let mut options = crate::open_options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        // FILE_SHARE_READ | FILE_SHARE_WRITE: not FILE_SHARE_DELETE.
+        const READ_AND_WRITE: u32 = 0x1 | 0x2;
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, READ_AND_WRITE);
+    }
+    let file = open_itself(&mut options, lock_path)
         .map_err(|error| io_error("open the chain lock", error))?;
-    let deadline = Instant::now() + LOCK_WAIT;
     loop {
         match fs4::FileExt::try_lock(&file) {
             Ok(()) => return Ok(file),
@@ -823,7 +876,10 @@ pub(crate) mod forced {
     use std::collections::VecDeque;
     use std::time::Duration;
 
+    type Action = Box<dyn FnMut() -> std::io::Result<()>>;
+
     thread_local! {
+        static FAULT: RefCell<Option<(&'static str, Action)>> = const { RefCell::new(None) };
         static NOW_MS: Cell<Option<u64>> = const { Cell::new(None) };
         static ASIDE_TOKENS: RefCell<VecDeque<String>> = const { RefCell::new(VecDeque::new()) };
     }
@@ -884,6 +940,44 @@ pub(crate) mod forced {
         ASIDE_TOKENS.with_borrow_mut(VecDeque::pop_front)
     }
 
+    /// What happens or goes wrong at `step`, if anything.
+    pub(super) fn step(step: &'static str) -> std::io::Result<()> {
+        FAULT.with_borrow_mut(|fault| match fault {
+            Some((at, action)) if *at == step => action(),
+            _ => Ok(()),
+        })
+    }
+
+    /// Makes one step fail, or (a panic, which nothing here handles) crash,
+    /// in this thread until dropped.
+    pub(crate) struct Fault(());
+
+    impl Fault {
+        pub(crate) fn at(step: &'static str, crash: bool) -> Self {
+            Self::run(step, move || {
+                if crash {
+                    std::panic::panic_any("crashed");
+                }
+                Err(std::io::ErrorKind::StorageFull.into())
+            })
+        }
+
+        /// Runs `action` at the step.
+        pub(crate) fn run(
+            step: &'static str,
+            action: impl FnMut() -> std::io::Result<()> + 'static,
+        ) -> Self {
+            FAULT.set(Some((step, Box::new(action))));
+            Self(())
+        }
+    }
+
+    impl Drop for Fault {
+        fn drop(&mut self) {
+            FAULT.set(None);
+        }
+    }
+
     /// Stops this thread's clock at `ms` until dropped.
     pub(crate) struct Collisions(());
 
@@ -920,11 +1014,18 @@ fn aside_token() -> String {
     unique_token()
 }
 
-/// A fresh name beside `path` for a file moved aside, owned by the chain's
-/// registered store (`.quarantine-` siblings).
+/// Nothing outside tests; see [`forced::step`].
+fn step(_step: &'static str) -> io::Result<()> {
+    #[cfg(test)]
+    forced::step(_step)?;
+    Ok(())
+}
+
+/// A fresh name beside `path`, owned by the chain's registered store
+/// (`.quarantine-` and `.recovering-` siblings).
 fn aside_name(path: &Path, what: &str) -> String {
     format!(
-        "{}.quarantine-{what}{}-{}-{}",
+        "{}.{what}{}-{}-{}",
         path.file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default(),
@@ -956,10 +1057,209 @@ fn keep_aside<T>(
     )))
 }
 
-/// Moves the chain at `path` to a fresh name beside it, never onto an
-/// existing file, and returns the name.
-fn move_to_aside(path: &Path, what: &str, action: &str) -> Result<String, ChainError> {
-    keep_aside(path, what, action, |to| rename_no_replace(path, to)).map(|(name, ())| name)
+/// The old file [`replace_file`] keeps.
+struct Old {
+    file: File,
+    /// The kept name's part.
+    what: &'static str,
+    /// What keeping it is called.
+    action: &'static str,
+    /// Why it ended.
+    stopped: String,
+}
+
+/// The chain's place, and its lock: its folder is held before the lock in it
+/// is opened.
+fn lock_place(path: &Path) -> Result<(Place, Held), ChainError> {
+    let failed = |error| io_error("look at the chain's path", error);
+    let place = Place::hold(path).map_err(failed)?;
+    let lock = lock(&lock_path_of(path))?;
+    place.contains(&lock.file).map_err(failed)?;
+    Ok((place, lock))
+}
+
+/// The chain file at `place`, if there is one.
+fn open_old(place: &Place) -> Result<Option<File>, ChainError> {
+    place
+        .open()
+        .map_err(|error| io_error("open the chain", error))
+}
+
+/// How [`finish`] opens the new file.
+struct Opening<'a> {
+    log: &'a str,
+    link: Option<&'a ChainLink>,
+    reset: Option<Value>,
+}
+
+/// What [`prepare`] made ready under the chain's lock: the old file, if any,
+/// kept under a fresh name too, and an empty new file beside it. Dropped
+/// unused, both names are taken away again (where the filesystem has no hard
+/// links, a whole copy of the old file stays).
+struct Ready {
+    /// The old file, open to be replaced.
+    old: Option<File>,
+    kept: Option<(String, Kept)>,
+    staged: Option<(String, Staged)>,
+    /// The opening record's `moved_aside`.
+    moved: Option<Value>,
+}
+
+impl Ready {
+    /// The rename was made: neither name is spare any longer.
+    fn landed(&mut self) -> Option<String> {
+        self.staged = None;
+        self.kept.take().map(|(name, _)| name)
+    }
+
+    /// Takes the names made ready away again. Returns what could not be
+    /// taken away, if anything, to be told.
+    fn undo(&mut self) -> Option<String> {
+        let mut left = Vec::new();
+        if let Some((_, staged)) = self.staged.take() {
+            // It names the file and says what happened to it.
+            if let Err(error) = staged.try_discard() {
+                left.push(error.to_string());
+            }
+        }
+        // Closed first, so that nothing of ours keeps the kept name.
+        self.old = None;
+        if let Some((_, kept)) = self.kept.take() {
+            // It says which name stays, and why.
+            if let Err(error) = kept.try_remove_spare() {
+                left.push(error.to_string());
+            }
+        }
+        (!left.is_empty()).then(|| format!("names beside the chain: {}", left.join("; ")))
+    }
+
+    /// `error`, telling also what [`Self::undo`] left.
+    fn undone(mut self, error: ChainError) -> ChainError {
+        match self.undo() {
+            Some(left) => ChainError::Io(format!("{error}; {left}")),
+            None => error,
+        }
+    }
+}
+
+impl Drop for Ready {
+    fn drop(&mut self) {
+        let _ = self.undo();
+    }
+}
+
+/// Every step of putting a new file at `path` but the rename, each of which
+/// can be taken back: keeps the old file, if any, under a fresh name (it was
+/// opened to be replaced, which shows that it may be) and creates the new
+/// file beside it, empty. On an error nothing is kept (or, where the
+/// filesystem has no hard links, at most a whole copy).
+fn prepare(place: &Place, path: &Path, old: Option<Old>) -> Result<Ready, ChainError> {
+    const ACTION: &str = "open the new chain file";
+    let mut ready = Ready {
+        old: None,
+        kept: None,
+        staged: None,
+        moved: None,
+    };
+    if let Some(old) = old {
+        let keep = |to: &Path| place.keep(&old.file, to);
+        let (name, kept) = keep_aside(path, old.what, old.action, keep)?;
+        ready.moved = Some(json!({"file": &name, "stopped": old.stopped}));
+        ready.kept = Some((name, kept));
+        ready.old = Some(old.file);
+    }
+    let staged = step("kept")
+        .map_err(|error| io_error(ACTION, error))
+        .and_then(|()| keep_aside(path, "recovering-", ACTION, |to| place.stage(to)));
+    match staged {
+        Ok(staged) => {
+            ready.staged = Some(staged);
+            Ok(ready)
+        }
+        Err(error) => Err(ready.undone(error)),
+    }
+}
+
+/// Writes the new file's opening record into what [`prepare`] made ready and
+/// swaps it in with one rename. On an error before the rename everything is
+/// as it was (where the filesystem has no hard links, a whole copy of the
+/// old file stays). Returns the kept name and the new file's id.
+fn finish(
+    place: &Place,
+    path: &Path,
+    mut ready: Ready,
+    opening: Opening<'_>,
+) -> Result<(Option<String>, String), ChainError> {
+    const IN_PLACE: &str = "the new chain file was put in place, but";
+    const NEXT: &str = "run `orceld audit-verify` before another try";
+    match write_and_swap(place, &mut ready, opening) {
+        Ok(file_id) => {
+            let name = ready.landed();
+            step("swapped")
+                .and_then(|()| sync_parent_dir(path))
+                .map_err(|error| {
+                    let kept = name.as_deref().map_or(String::new(), |name| {
+                        format!("; the old chain is kept as {name}, beside it: keep that file")
+                    });
+                    ChainError::Io(format!("{IN_PLACE} not synced: {error}{kept}; {NEXT}"))
+                })?;
+            Ok((name, file_id))
+        }
+        Err((error, true)) => {
+            let kept = match ready.landed() {
+                Some(name) => {
+                    format!("; the old chain's only name is now {name}, beside it: keep that file")
+                }
+                None => String::new(),
+            };
+            Err(ChainError::Io(format!(
+                "{IN_PLACE} is not there now ({error}){kept}; {NEXT}"
+            )))
+        }
+        Err((error, false)) => Err(ready.undone(error)),
+    }
+}
+
+/// The new file's id, or an error and whether the rename was made.
+fn write_and_swap(
+    place: &Place,
+    ready: &mut Ready,
+    opening: Opening<'_>,
+) -> Result<String, (ChainError, bool)> {
+    const ACTION: &str = "open the new chain file";
+    let Opening { log, link, reset } = opening;
+    let head = link.map_or(GENESIS_PREV_DIGEST, |link| &link.previous_head_digest);
+    let draft = opening_draft(log, link, ready.moved.clone(), reset);
+    let (event, line) = event_line(draft, 0, head).map_err(|error| (error, false))?;
+    let old = ready.old.take();
+    let kept = ready.kept.as_ref().map(|(_, kept)| kept);
+    let Some((_, staged)) = ready.staged.as_mut() else {
+        return Err((io_error(ACTION, io::ErrorKind::NotFound.into()), false));
+    };
+    let swapped = staged
+        .write(&line)
+        .and_then(|()| step("staged"))
+        .map_err(|error| SwapError {
+            error,
+            landed: false,
+        })
+        .and_then(|()| place.swap(staged, old.zip(kept)));
+    match swapped {
+        Ok(()) => Ok(event.digest),
+        Err(SwapError { error, landed }) => Err((io_error(ACTION, error), landed)),
+    }
+}
+
+/// Puts a new file with its opening record at `path`, under the chain's lock:
+/// [`prepare`], then [`finish`].
+fn replace_file(
+    place: &Place,
+    path: &Path,
+    old: Option<Old>,
+    opening: Opening<'_>,
+) -> Result<(Option<String>, String), ChainError> {
+    let ready = prepare(place, path, old)?;
+    finish(place, path, ready, opening)
 }
 
 impl ChainWriter {
@@ -999,6 +1299,30 @@ impl ChainWriter {
             Ok(slot) => Arc::clone(&slot),
             Err(poisoned) => Arc::clone(&poisoned.into_inner()),
         }
+    }
+
+    /// The cursor and the chain's lock, waiting for both together at most
+    /// [`LOCK_WAIT`], so that every thread sharing this writer gives up with
+    /// [`ChainError::Busy`] after about that long.
+    fn cursor_and_lock(&self) -> Result<(MutexGuard<'_, Cursor>, Held), ChainError> {
+        let deadline = Instant::now() + LOCK_WAIT;
+        let cursor = loop {
+            match self.cursor.try_lock() {
+                Ok(cursor) => break cursor,
+                // As in `cursor`.
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    let mut cursor = poisoned.into_inner();
+                    cursor.verified = false;
+                    break cursor;
+                }
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => return Err(ChainError::Busy),
+            }
+        };
+        let lock = lock_until(&self.lock_path, deadline)?;
+        Ok((cursor, lock))
     }
 
     fn cursor(&self) -> MutexGuard<'_, Cursor> {
@@ -1078,8 +1402,7 @@ impl ChainWriter {
         refused: Option<&AnchorRef>,
     ) -> Result<(Appended, Option<ChainLink>, Option<String>), ChainError> {
         let record_refusal = refused.is_some();
-        let mut cursor = self.cursor();
-        let _lock = lock(&self.lock_path)?;
+        let (mut cursor, _lock) = self.cursor_and_lock()?;
         match refused {
             Some(refused) => self.sync_to_record(&mut cursor, refused)?,
             None => self.sync(&mut cursor)?,
@@ -1113,8 +1436,7 @@ impl ChainWriter {
     /// the next one tries again.
     fn anchor_opening_if_due(&self) -> Result<(), ChainError> {
         let pending = {
-            let mut cursor = self.cursor();
-            let _lock = lock(&self.lock_path)?;
+            let (mut cursor, _lock) = self.cursor_and_lock()?;
             self.sync(&mut cursor)?;
             match (&cursor.file_id, cursor.opening_unanchored, &cursor.refused) {
                 (Some(file_id), true, None) => Some((file_id.clone(), cursor.reset.clone())),
@@ -1137,8 +1459,7 @@ impl ChainWriter {
                  holder did not hold it: {reason}"
             )));
         }
-        let mut cursor = self.cursor();
-        let _lock = lock(&self.lock_path)?;
+        let (mut cursor, _lock) = self.cursor_and_lock()?;
         match &outcome {
             AnchorOutcome::Refused { .. } => self.sync_to_record(&mut cursor, &at)?,
             _ => self.sync(&mut cursor)?,
@@ -1172,6 +1493,10 @@ impl ChainWriter {
     /// start, in this sync or in ones that failed, against what the holder
     /// holds. An error leaves `cursor` where it got to and the check owed, so
     /// nothing of the caller's is appended before a check was made.
+    ///
+    /// Asking is a round trip to the authority service for orceld: one for a
+    /// file, and after a failed sync, or while a kept refusal meets no answer,
+    /// one per sync until the check is made.
     ///
     /// A holder that gives no answer has nothing to check against (there may
     /// be none) and is not asked again; but once it answered while the check
@@ -1348,7 +1673,7 @@ impl ChainWriter {
         if let Some(bytes) = torn {
             self.quarantine_tail(cursor, &bytes)?;
         }
-        self.open_file_if_empty(cursor, None, None, None)?;
+        self.open_file_if_empty(cursor)?;
         let (true, Some(file_id)) = (cursor.check_owed, cursor.file_id.clone()) else {
             return Ok(None);
         };
@@ -1457,7 +1782,8 @@ impl ChainWriter {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let action = "quarantine the torn tail";
-        let (name, mut kept) = keep_aside(&self.path, "", action, |to| options.open(to))?;
+        let (name, mut kept) =
+            keep_aside(&self.path, "quarantine-", action, |to| options.open(to))?;
         kept.write_all(bytes)
             .and_then(|()| kept.sync_all())
             .map_err(|error| io_error(action, error))?;
@@ -1466,7 +1792,7 @@ impl ChainWriter {
             .open(&self.path)
             .and_then(|file| file.set_len(cursor.len).and_then(|()| file.sync_all()))
             .map_err(|error| io_error("cut the torn tail", error))?;
-        self.open_file_if_empty(cursor, None, None, None)?;
+        self.open_file_if_empty(cursor)?;
         let detail = json!({
             "action": "quarantined_torn_tail",
             "bytes": bytes.len(),
@@ -1483,89 +1809,18 @@ impl ChainWriter {
         .map(|_| ())
     }
 
-    /// Event 0 of a new file: a `rotation` event opening it, linked to the
-    /// file it follows, with a nonce so that its digest (the file's id) is no
-    /// other file's.
-    fn open_file_if_empty(
-        &self,
-        cursor: &mut Cursor,
-        link: Option<&ChainLink>,
-        moved: Option<Value>,
-        reset: Option<Value>,
-    ) -> Result<(), ChainError> {
+    /// Opens a first file where there is no record.
+    fn open_file_if_empty(&self, cursor: &mut Cursor) -> Result<(), ChainError> {
         if cursor.next_seq > 0 {
             return Ok(());
         }
-        let detail = json!({
-            "action": "open",
-            "log": self.log,
-            "contract": AuditEvent::CONTRACT,
-            "anchor_interval_events": ANCHOR_INTERVAL_EVENTS,
-            "previous_file_id": link.map_or(NO_PREVIOUS_FILE, |link| link.previous_file_id.as_str()),
-            "previous_head_seq": link.map(|link| link.previous_head_seq),
-            "previous_head_digest": link.map(|link| link.previous_head_digest.as_str()),
-            "moved_aside": moved,
-            "anchor_reset": reset,
-            "nonce": unique_token(),
-        });
-        cursor.head = link.map_or_else(
-            || GENESIS_PREV_DIGEST.to_owned(),
-            |link| link.previous_head_digest.clone(),
-        );
-        cursor.link = link.cloned();
-        cursor.reset = reset
-            .as_ref()
-            .and_then(|reset| reset["event_digest"].as_str())
-            .map(str::to_owned);
-        self.write_event(
-            cursor,
-            EventDraft {
-                asserted_by_session: false,
-                ..EventDraft::new(AuditEventKind::Rotation, detail)
-            },
-        )
-        .map(|_| ())
+        GENESIS_PREV_DIGEST.clone_into(&mut cursor.head);
+        self.write_event(cursor, opening_draft(&self.log, None, None, None))
+            .map(|_| ())
     }
 
     fn write_event(&self, cursor: &mut Cursor, draft: EventDraft) -> Result<Appended, ChainError> {
-        let field = |value: Option<String>| value.map(|value| field_text(&value, MAX_FIELD_CHARS));
-        let mut event = AuditEvent {
-            contract: AuditEvent::CONTRACT.to_owned(),
-            seq: cursor.next_seq,
-            prev_digest: cursor.head.clone(),
-            at_ms: draft.at_ms,
-            kind: draft.kind,
-            request_id: field(draft.request_id),
-            job_id: field(draft.job_id),
-            principal_id: field(draft.principal_id),
-            capability: field(draft.capability),
-            operation: field(draft.operation),
-            authority: draft.authority,
-            state: draft.state,
-            asserted_by_session: draft.asserted_by_session,
-            caller_pid: draft.caller_pid,
-            caller_image: draft
-                .caller_image
-                .map(|image| field_text(&image, MAX_TARGET_CHARS)),
-            detail: draft.detail,
-            digest: String::new(),
-        };
-        let mut line = encode(&mut event)?;
-        if line.len() >= MAX_EVENT_BYTES {
-            let detail = serde_json::to_vec(&event.detail)
-                .map_err(|error| ChainError::Encode(error.to_string()))?;
-            event.detail = json!({
-                "oversized_detail": {"bytes": detail.len(), "sha256": sha256_hex(&detail)},
-            });
-            line = encode(&mut event)?;
-            if line.len() >= MAX_EVENT_BYTES {
-                return Err(ChainError::Encode(format!(
-                    "an event of {} bytes without its detail",
-                    line.len()
-                )));
-            }
-        }
-        line.push(b'\n');
+        let (event, line) = event_line(draft, cursor.next_seq, &cursor.head)?;
         let written = crate::open_options()
             .open(&self.path)
             .and_then(|mut file| file.write_all(&line).and_then(|()| file.sync_data()));
@@ -1594,6 +1849,80 @@ impl ChainWriter {
     }
 }
 
+/// `draft` as the event `seq` after `prev_digest`, and its line.
+fn event_line(
+    draft: EventDraft,
+    seq: u64,
+    prev_digest: &str,
+) -> Result<(AuditEvent, Vec<u8>), ChainError> {
+    let field = |value: Option<String>| value.map(|value| field_text(&value, MAX_FIELD_CHARS));
+    let mut event = AuditEvent {
+        contract: AuditEvent::CONTRACT.to_owned(),
+        seq,
+        prev_digest: prev_digest.to_owned(),
+        at_ms: draft.at_ms,
+        kind: draft.kind,
+        request_id: field(draft.request_id),
+        job_id: field(draft.job_id),
+        principal_id: field(draft.principal_id),
+        capability: field(draft.capability),
+        operation: field(draft.operation),
+        authority: draft.authority,
+        state: draft.state,
+        asserted_by_session: draft.asserted_by_session,
+        caller_pid: draft.caller_pid,
+        caller_image: draft
+            .caller_image
+            .map(|image| field_text(&image, MAX_TARGET_CHARS)),
+        detail: draft.detail,
+        digest: String::new(),
+    };
+    let mut line = encode(&mut event)?;
+    if line.len() >= MAX_EVENT_BYTES {
+        let detail = serde_json::to_vec(&event.detail)
+            .map_err(|error| ChainError::Encode(error.to_string()))?;
+        event.detail = json!({
+            "oversized_detail": {"bytes": detail.len(), "sha256": sha256_hex(&detail)},
+        });
+        line = encode(&mut event)?;
+        if line.len() >= MAX_EVENT_BYTES {
+            return Err(ChainError::Encode(format!(
+                "an event of {} bytes without its detail",
+                line.len()
+            )));
+        }
+    }
+    line.push(b'\n');
+    Ok((event, line))
+}
+
+/// Event 0 of a new file: a `rotation` event opening it, linked to the file
+/// it follows, with a nonce so that its digest (the file's id) is no other
+/// file's.
+fn opening_draft(
+    log: &str,
+    link: Option<&ChainLink>,
+    moved: Option<Value>,
+    reset: Option<Value>,
+) -> EventDraft {
+    let detail = json!({
+        "action": "open",
+        "log": log,
+        "contract": AuditEvent::CONTRACT,
+        "anchor_interval_events": ANCHOR_INTERVAL_EVENTS,
+        "previous_file_id": link.map_or(NO_PREVIOUS_FILE, |link| link.previous_file_id.as_str()),
+        "previous_head_seq": link.map(|link| link.previous_head_seq),
+        "previous_head_digest": link.map(|link| link.previous_head_digest.as_str()),
+        "moved_aside": moved,
+        "anchor_reset": reset,
+        "nonce": unique_token(),
+    });
+    EventDraft {
+        asserted_by_session: false,
+        ..EventDraft::new(AuditEventKind::Rotation, detail)
+    }
+}
+
 /// What [`move_aside`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MovedAside {
@@ -1613,9 +1942,10 @@ pub struct MovedAside {
 /// linked file. A continuation, never a clean slate: everything the old
 /// file held stays, and the gap is recorded.
 pub fn move_aside(path: &Path, log: &str) -> Result<MovedAside, ChainError> {
-    let _lock = lock(&lock_path_of(path))?;
-    let file = File::open(path).map_err(|error| io_error("open the chain", error))?;
-    let mut scanner = Scanner::new(BufReader::new(file));
+    let (place, _lock) = lock_place(path)?;
+    let file = open_old(&place)?
+        .ok_or_else(|| io_error("open the chain", io::ErrorKind::NotFound.into()))?;
+    let mut scanner = Scanner::new(BufReader::new(&file));
     let mut stopped = "end".to_owned();
     loop {
         match scanner
@@ -1639,20 +1969,22 @@ pub fn move_aside(path: &Path, log: &str) -> Result<MovedAside, ChainError> {
         previous_head_seq: scanner.next_seq.saturating_sub(1),
         previous_head_digest: scanner.head.clone(),
     });
-    let moved_to = move_to_aside(path, "moved-", "move the chain aside")?;
-    let writer = ChainWriter::open(path, log).map_err(|error| io_error("open the chain", error))?;
-    let mut cursor = Cursor::empty();
-    cursor.verified = true;
-    writer.open_file_if_empty(
-        &mut cursor,
-        link.as_ref(),
-        Some(json!({"file": moved_to, "stopped": bounded(&stopped, MAX_FIELD_CHARS)})),
-        None,
-    )?;
+    let old = Old {
+        file,
+        what: "quarantine-moved-",
+        action: "move the chain aside",
+        stopped: bounded(&stopped, MAX_FIELD_CHARS).into_owned(),
+    };
+    let opening = Opening {
+        log,
+        link: link.as_ref(),
+        reset: None,
+    };
+    let (moved_to, file_id) = replace_file(&place, path, Some(old), opening)?;
     Ok(MovedAside {
-        moved_to,
+        moved_to: moved_to.unwrap_or_default(),
         link,
-        file_id: cursor.file_id.unwrap_or_default(),
+        file_id,
     })
 }
 
@@ -1670,33 +2002,97 @@ pub struct ResetOpened {
 /// if any, as `<chain>.quarantine-reset-<ms>-<pid>-<token>` and opens a new
 /// first file whose opening record names the reset (`anchor_reset`: the holder's
 /// reset record digest and seq). The verifier reports such a file as
-/// `reset_by_owner`, never silently intact.
+/// `reset_by_owner`, never silently intact. [`prepare_reset`], then
+/// [`ResetReady::open`].
 pub fn open_after_reset(path: &Path, log: &str, reset: Value) -> Result<ResetOpened, ChainError> {
-    let _lock = lock(&lock_path_of(path))?;
-    let moved_to = if path.exists() {
-        Some(move_to_aside(
-            path,
-            "reset-",
-            "move the abandoned chain aside",
-        )?)
-    } else {
-        None
-    };
-    let writer = ChainWriter::open(path, log).map_err(|error| io_error("open the chain", error))?;
-    let mut cursor = Cursor::empty();
-    cursor.verified = true;
-    writer.open_file_if_empty(
-        &mut cursor,
-        None,
-        moved_to
-            .as_ref()
-            .map(|name| json!({"file": name, "stopped": "abandoned by an owner anchor reset"})),
-        Some(reset),
-    )?;
-    Ok(ResetOpened {
-        moved_to,
-        file_id: cursor.file_id.unwrap_or_default(),
+    prepare_reset(path, log)?.open(reset)
+}
+
+/// [`open_after_reset`] up to its last step, for a reset that is yet to be
+/// asked for and cannot be taken back: under the chain's lock, which it
+/// holds until it is opened or dropped, the current file, if any, is opened
+/// to be replaced and kept under its `quarantine-reset-` name, and the new
+/// file is created beside it, empty. What would make the replacement fail
+/// fails here (a file another program has open without sharing it for
+/// writing and deletion, a folder that takes no new names, a name too long
+/// for either new name, and whatever [`move_aside`] refuses). Only writing
+/// the opening record and one rename are left. Dropped unopened, the two
+/// names are taken away again (where the filesystem has no hard links, a
+/// whole copy of the old file stays).
+pub fn prepare_reset(path: &Path, log: &str) -> Result<ResetReady, ChainError> {
+    let (place, lock) = lock_place(path)?;
+    let old = open_old(&place)?.map(|file| Old {
+        file,
+        what: "quarantine-reset-",
+        action: "move the abandoned chain aside",
+        stopped: "abandoned by an owner anchor reset".to_owned(),
+    });
+    let ready = prepare(&place, path, old)?;
+    Ok(ResetReady {
+        ready,
+        _lock: lock,
+        place,
+        path: path.to_path_buf(),
+        log: log.to_owned(),
     })
+}
+
+/// A reset [`prepare_reset`] made ready. Dropped in field order: what was
+/// made ready is taken away under the lock, in the held folder.
+#[must_use]
+pub struct ResetReady {
+    ready: Ready,
+    _lock: Held,
+    place: Place,
+    path: PathBuf,
+    log: String,
+}
+
+impl fmt::Debug for ResetReady {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResetReady")
+            .field("path", &self.path)
+            .field("log", &self.log)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ResetReady {
+    /// Opens the new first file, naming `reset` (the holder's reset record),
+    /// and puts it at the chain's path with one rename.
+    pub fn open(self, reset: Value) -> Result<ResetOpened, ChainError> {
+        // The lock is let go before the folder.
+        let Self {
+            ready,
+            place,
+            _lock,
+            path,
+            log,
+        } = self;
+        let opening = Opening {
+            log: &log,
+            link: None,
+            reset: Some(reset),
+        };
+        let (moved_to, file_id) = finish(&place, &path, ready, opening)?;
+        Ok(ResetOpened { moved_to, file_id })
+    }
+
+    /// Gives the reset up (it was not asked for, or refused): takes the
+    /// names made ready away again. An error tells which could not be.
+    pub fn abandon(self) -> Result<(), ChainError> {
+        let Self {
+            mut ready,
+            place,
+            _lock,
+            ..
+        } = self;
+        let left = ready.undo();
+        drop(ready);
+        drop(_lock);
+        drop(place);
+        left.map_or(Ok(()), |left| Err(ChainError::Io(left)))
+    }
 }
 
 /// Digests `event` and encodes it as one JSON line (without its line end).

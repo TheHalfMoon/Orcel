@@ -512,24 +512,25 @@ fn reset_anchor() -> Result<Output, LifecycleError> {
         .map(|plain| orcel_audit::chain_path_for(&plain))
         .map_err(|error| LifecycleError::state(format!("resolve the audit chain: {error}")))?;
     let client = installed_client()?;
-    // Resume: a reset the service already reports (an earlier run confirmed
-    // it but stopped before opening the file) goes straight to the file.
-    let earlier = client
-        .anchor_status(orcel_audit::ORCELD_LOG)
-        .map_err(|error| LifecycleError::state(error.to_string()))?;
-    let status = if earlier["reset"]["event_digest"].is_string() {
-        progress(
-            "The service already reports an anchor reset for this log; opening its chain file.",
-        );
-        earlier
-    } else {
-        authority_grant::run_anchor_reset(&client, orcel_audit::ORCELD_LOG, &mut progress)?
-    };
-    let opened = authority_grant::open_reset_chain(&chain, &status)?;
+    let (status, opened) = authority_grant::reset_chain(&chain, || {
+        // Resume: a reset the service already reports (an earlier run
+        // confirmed it but stopped before opening the file) goes straight to
+        // the file.
+        let earlier = client
+            .anchor_status(orcel_audit::ORCELD_LOG)
+            .map_err(|error| LifecycleError::state(error.to_string()))?;
+        if earlier["reset"]["event_digest"].is_string() {
+            progress(
+                "The service already reports an anchor reset for this log; opening its chain file.",
+            );
+            return Ok(earlier);
+        }
+        authority_grant::run_anchor_reset(&client, orcel_audit::ORCELD_LOG, &mut progress)
+    })?;
     // Anchor the new file's opening record now (the service accepts this
     // from the owner CLI in the reset state only), so no other file naming
     // the same reset can be adopted; orceld anchors it first otherwise.
-    let anchored = authority_grant::opening_anchor(&chain).and_then(|opening| {
+    let anchored = authority_grant::opening_anchor(&opened).and_then(|opening| {
         client
             .anchor(
                 &opening,
