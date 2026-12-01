@@ -1388,7 +1388,7 @@ fn a_write_through_an_earlier_mapping_stops_the_swap() {
         .spawn()
         .expect("powershell");
     let wait = |path: &Path| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         while !path.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }

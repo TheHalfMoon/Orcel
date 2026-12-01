@@ -3773,7 +3773,8 @@ impl Mapper {
             stop,
             control,
         };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        // PowerShell can take long to start on a busy machine.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         while !ready.exists() {
             if let Ok(Some(status)) = mapper.child.try_wait() {
                 return Err(format!("the mapper ended: {status}"));
