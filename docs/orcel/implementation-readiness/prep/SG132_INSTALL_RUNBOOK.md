@@ -403,7 +403,8 @@ First try to keep the trail:
    volume without hard links the old file is locked against writing from before it is copied until it is
    replaced, but its length can still be changed, and a program that mapped it for writing before can still
    change it; the reset then finds the change and refuses. A program running as you can also make a writer,
-   the reset while it is made ready, or the rename that ends it, wait without limit, by holding an
+   the reset while it is made ready, the rename that ends it, or the deletes that take its names away
+   again after a failure, wait without limit, by holding an
    opportunistic lock on the chain or its lock file and never letting it go; stop it to go on. The chain's lock stays held while the Orcel Authority box is
    open (up to about 7 minutes), so an Orcel client still running waits about 10 seconds and then refuses
    with busy. That wait is bounded within one process too, so under heavy contention a writer queued behind

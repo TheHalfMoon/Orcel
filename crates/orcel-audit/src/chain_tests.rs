@@ -4511,10 +4511,11 @@ fn chain_a_writer_refuses_a_chain_named_in_another_folder() -> TestResult {
 
 /// A writer that waits for the chain's lock while a replacement holds it,
 /// with the old file under its kept name too, is not refused for that name:
-/// it appends once the replacement is done.
+/// it appends once the replacement is done, to the new file (so it got the
+/// lock only after the replacement).
 #[test]
 fn chain_a_writer_waiting_on_a_replacement_is_not_refused_for_its_kept_name() -> TestResult {
-    type Waiting = std::thread::JoinHandle<Result<(), String>>;
+    type Waiting = std::thread::JoinHandle<Result<crate::Appended, String>>;
     let dir = sandbox("waits-on-replacement")?;
     let path = dir.join("audit-chain.jsonl");
     write(&path, 2)?;
@@ -4525,7 +4526,7 @@ fn chain_a_writer_waiting_on_a_replacement_is_not_refused_for_its_kept_name() ->
         let given = given.clone();
         let writer = std::thread::spawn(move || {
             let writer = ChainWriter::open(&given, ORCELD_LOG).map_err(|e| e.to_string())?;
-            writer.append(draft(9)).map(drop).map_err(|e| e.to_string())
+            writer.append(draft(9)).map_err(|e| e.to_string())
         });
         std::thread::sleep(std::time::Duration::from_millis(300));
         *slot
@@ -4541,8 +4542,8 @@ fn chain_a_writer_waiting_on_a_replacement_is_not_refused_for_its_kept_name() ->
         .take()
         .ok_or("no writer waited")?;
     let appended = writer.join().map_err(|_| "the writer panicked")?;
-    moved?;
-    appended?;
+    let (moved, appended) = (moved?, appended?);
+    assert_eq!(appended.at.file_id, moved.file_id);
     assert_eq!(kept_files(&dir)?.len(), 1);
     let _ = std::fs::remove_dir_all(dir);
     Ok(())

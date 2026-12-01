@@ -1060,6 +1060,9 @@ fn keep_aside<T>(
         match keep(&path.with_file_name(&name)) {
             Ok(kept) => return Ok((name, kept)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) if orcel_platform::swap::found_changed(&error) => {
+                return Err(ChainError::OldChanged(format!("{action}: {error}")))
+            }
             Err(error) => return Err(io_error(action, error)),
         }
     }
@@ -1125,8 +1128,9 @@ impl Ready {
 
     /// Takes the names made ready away again. Returns what could not be
     /// taken away, if anything, to be told.
-    fn undo(&mut self) -> Option<String> {
+    fn undo(&mut self) -> Left {
         let mut left = Vec::new();
+        let mut changed = false;
         if let Some((_, staged)) = self.staged.take() {
             // It names the file and says what happened to it.
             if let Err(error) = staged.try_discard() {
@@ -1138,19 +1142,42 @@ impl Ready {
         if let Some((_, kept)) = self.kept.take() {
             // It says which name stays, and why.
             if let Err(error) = kept.try_remove_spare() {
+                changed = orcel_platform::swap::found_changed(&error);
                 left.push(error.to_string());
             }
         }
-        (!left.is_empty()).then(|| format!("names beside the chain: {}", left.join("; ")))
-    }
-
-    /// `error`, telling also what [`Self::undo`] left.
-    fn undone(mut self, error: ChainError) -> ChainError {
-        match self.undo() {
-            Some(left) => ChainError::Io(format!("{error}; {left}")),
-            None => error,
+        Left {
+            told: (!left.is_empty())
+                .then(|| format!("names beside the chain: {}", left.join("; "))),
+            changed,
         }
     }
+
+    /// `error`, telling also what [`Self::undo`] left: an
+    /// [`ChainError::OldChanged`] when `changed` (a swap found the old file
+    /// changed after it was copied) or when taking the copy away found that.
+    fn undone(mut self, error: ChainError, changed: bool) -> ChainError {
+        let left = self.undo();
+        let changed = changed || left.changed || matches!(error, ChainError::OldChanged(_));
+        let error = match left.told {
+            Some(told) => ChainError::Io(format!("{error}; {told}")),
+            None => error,
+        };
+        if !changed {
+            return error;
+        }
+        ChainError::OldChanged(match error {
+            ChainError::Io(message) | ChainError::OldChanged(message) => message,
+            other => other.to_string(),
+        })
+    }
+}
+
+/// What [`Ready::undo`] could not take away, to be told, and whether it
+/// found the old file, kept as a copy, changed after it was copied.
+struct Left {
+    told: Option<String>,
+    changed: bool,
 }
 
 impl Drop for Ready {
@@ -1187,7 +1214,7 @@ fn prepare(place: &Place, path: &Path, old: Option<Old>) -> Result<Ready, ChainE
             ready.staged = Some(staged);
             Ok(ready)
         }
-        Err(error) => Err(ready.undone(error)),
+        Err(error) => Err(ready.undone(error, false)),
     }
 }
 
@@ -1227,15 +1254,7 @@ fn finish(
                 "{IN_PLACE} is not there now ({error}){kept}; {NEXT}"
             )))
         }
-        Err((error, false, false)) => Err(ready.undone(error)),
-        Err((error, false, true)) => {
-            // Its text, said once, as it reads.
-            let told = match ready.undone(error) {
-                ChainError::Io(message) => message,
-                other => other.to_string(),
-            };
-            Err(ChainError::OldChanged(told))
-        }
+        Err((error, false, changed)) => Err(ready.undone(error, changed)),
     }
 }
 
@@ -1626,7 +1645,11 @@ impl ChainWriter {
         };
         // A name in another folder would have a lock of its own. Checked
         // under the lock, which a replacement holds while the old file has
-        // its kept name too.
+        // its kept name too; a name a crash leaves beside the chain passes.
+        // A crash during a legacy state migration can leave a name of the
+        // chain in a `legacy-import-*` folder, but `legacy::gate` keeps
+        // orceld from starting until a rerun of the migration clears it, so
+        // no writer that should run is refused for it.
         if let Some(file) = &file {
             orcel_platform::swap::named_only_in_its_folder(file, &self.path)
                 .map_err(|error| io_error("open the chain", error))?;
@@ -2131,11 +2154,17 @@ impl ResetReady {
             _lock,
             ..
         } = self;
-        let left = ready.undo();
+        let Left { told, changed } = ready.undo();
         drop(ready);
         drop(_lock);
         drop(place);
-        left.map_or(Ok(()), |left| Err(ChainError::Io(left)))
+        told.map_or(Ok(()), |told| {
+            Err(if changed {
+                ChainError::OldChanged(told)
+            } else {
+                ChainError::Io(told)
+            })
+        })
     }
 }
 

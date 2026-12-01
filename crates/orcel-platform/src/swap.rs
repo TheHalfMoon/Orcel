@@ -171,6 +171,33 @@ impl<W: io::Write> io::Write for Hashing<W> {
     }
 }
 
+/// What an error carries when the old file, kept as a copy, was found
+/// changed after it was copied, whichever step found it.
+#[derive(Debug)]
+struct FoundChanged(String);
+
+impl std::fmt::Display for FoundChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FoundChanged {}
+
+fn changed_error(kind: io::ErrorKind, message: String) -> io::Error {
+    io::Error::new(kind, FoundChanged(message))
+}
+
+/// Whether `error` (from [`Place::keep`], [`Place::swap`] or
+/// [`Kept::try_remove_spare`]) says that the old file, kept as a copy, was
+/// found changed after it was copied: the copy is then the only whole one of
+/// the file as it was. Told by the error's type, not by its text.
+pub fn found_changed(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<FoundChanged>())
+}
+
 /// Why [`Place::swap`] failed.
 #[derive(Debug)]
 pub struct SwapError {
@@ -376,6 +403,9 @@ impl Place {
             Ok(()) => Ok(kept),
             Err(error) => match kept.try_remove_spare() {
                 Ok(()) => Err(error),
+                Err(left) if found_changed(&left) => {
+                    Err(changed_error(error.kind(), format!("{error}; {left}")))
+                }
                 Err(left) => Err(io::Error::new(error.kind(), format!("{error}; {left}"))),
             },
         }
@@ -434,6 +464,9 @@ impl Place {
 
     /// [`Self::stage`], calling the file `what` in an error.
     fn stage_as(&self, to: &Path, what: &str) -> io::Result<Staged> {
+        // Only Windows refuses a file as soon as it is made.
+        #[cfg(not(windows))]
+        let _ = what;
         let mut options = OpenOptions::new();
         // Read too, so that a copy made through it can be compared.
         options.read(true).write(true).create_new(true);
@@ -713,11 +746,14 @@ impl Kept {
         if now != copied.content || stamp(old)? != before {
             self.changed
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            return Err(io::Error::other(format!(
-                "another program changed the file after it was copied; nothing was replaced, \
-                 and {} keeps it as it was",
-                self.to.display()
-            )));
+            return Err(changed_error(
+                io::ErrorKind::Other,
+                format!(
+                    "another program changed the file after it was copied; nothing was \
+                     replaced, and {} keeps it as it was",
+                    self.to.display()
+                ),
+            ));
         }
         Ok(())
     }
@@ -750,21 +786,24 @@ impl Kept {
             } else {
                 Some(content_at(&self.from))
             };
-            return Err(io::Error::other(match now {
-                Some(Ok(now)) if now == copied.content => format!(
+            return Err(match now {
+                Some(Ok(now)) if now == copied.content => io::Error::other(format!(
                     "{to} stays: it is a whole copy of the file (the filesystem has no hard \
                      links); it can be deleted once the chain verifies"
-                ),
-                Some(Err(error)) => format!(
+                )),
+                Some(Err(error)) => io::Error::other(format!(
                     "{to} stays: it is a whole copy of the file as it was, which may be the only \
                      one (the file at {} could not be compared with it: {error}); keep it",
                     self.from.display()
+                )),
+                None | Some(Ok(_)) => changed_error(
+                    io::ErrorKind::Other,
+                    format!(
+                        "{to} stays: it is the only whole copy of the file as it was before \
+                         another program changed it; keep it"
+                    ),
                 ),
-                None | Some(Ok(_)) => format!(
-                    "{to} stays: it is the only whole copy of the file as it was before another \
-                     program changed it; keep it"
-                ),
-            }));
+            });
         };
         if identity_at(&self.from).ok() != Some(file) {
             return Err(io::Error::other(format!(

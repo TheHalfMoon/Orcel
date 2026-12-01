@@ -1936,8 +1936,10 @@ fn a_changed_old_file_is_told_whatever_else_refuses_the_swap() {
     assert!(!error.landed);
     assert!(error.changed, "{}", error.error);
     assert!(kept.changed());
+    assert!(found_changed(&error.error), "{}", error.error);
     staged.discard();
     let left = kept.try_remove_spare().expect_err("the copy stays");
+    assert!(found_changed(&left), "{left}");
     assert!(left.to_string().contains("keep it"), "{left}");
     assert!(!left.to_string().contains("can be deleted"), "{left}");
     assert_eq!(dir.read("kept"), b"one");
@@ -1961,6 +1963,8 @@ fn a_copy_is_compared_before_it_is_called_spare() {
             _ => {}
         }
         let left = kept.try_remove_spare().expect_err("the copy stays");
+        // Only a change found is told as one, by the error's type.
+        assert_eq!(found_changed(&left), case == "changed", "{case}: {left}");
         let left = left.to_string();
         let spare = case == "same";
         assert_eq!(left.contains("keep it"), !spare, "{case}: {left}");
