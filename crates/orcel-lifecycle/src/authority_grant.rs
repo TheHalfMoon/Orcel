@@ -1340,7 +1340,7 @@ mod reset_chain_tests {
         let chain = chain_in(&dir, "audit-chain.jsonl");
         let before = std::fs::read(&chain).expect("chain");
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            reset_chain(&chain, || panic!("the box went away"))
+            reset_chain(&chain, || std::panic::panic_any("the box went away"))
         }));
         let after = std::fs::read(&chain).expect("chain");
         let left = names(&dir);
