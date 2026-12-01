@@ -715,13 +715,41 @@ fn a_swap_replaces_no_other_file() {
     assert_eq!(dir.names(), ["kept", "name", "name-away"]);
 }
 
-/// What took the staged name is not put in place, and not deleted.
+/// What took the staged name is not put in place, and not deleted. (On
+/// Windows nothing can take it: see the test below.)
+#[cfg(not(windows))]
 #[test]
 fn a_swap_puts_no_other_file_in_place() {
     let dir = Dir::new("swap-staged");
     let place = dir.place();
     let new = staged(&dir, &place);
-    // Nothing can take the staged file's name from it.
+    dir.take("staged");
+    let file = old(&place);
+    let kept = place.keep(&file, &dir.at("kept")).expect("keep");
+    match place.swap(&new, Some((file, &kept))) {
+        Ok(()) => assert_eq!(dir.read("name"), b"new"),
+        Err(error) => {
+            assert!(!error.landed);
+            assert_eq!(dir.read("name"), b"one");
+        }
+    }
+    assert_eq!(dir.read("staged"), b"taken");
+    let dir = Dir::new("discard-staged");
+    let place = dir.place();
+    let new = staged(&dir, &place);
+    dir.take("staged");
+    new.discard();
+    assert_eq!(dir.read("staged"), b"taken");
+}
+
+/// On Windows nothing can take the staged file's name from it, and the swap
+/// puts it in place.
+#[cfg(windows)]
+#[test]
+fn a_staged_name_cannot_be_taken() {
+    let dir = Dir::new("swap-staged");
+    let place = dir.place();
+    let new = staged(&dir, &place);
     assert!(std::fs::rename(dir.at("staged"), dir.at("staged-away")).is_err());
     let file = old(&place);
     let kept = place.keep(&file, &dir.at("kept")).expect("keep");
