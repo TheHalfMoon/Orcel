@@ -9,8 +9,10 @@
 //! the link and the rename name the held directory itself as where the new
 //! name goes, and each handle, the lock's included, must be in the directory
 //! (checked again just before the rename), which is held open so that it can
-//! be neither renamed nor deleted meanwhile. The new file is open to nobody
-//! else for writing, renaming or deleting while it is staged. On Unix, where no elevated command does this, names
+//! be neither renamed nor deleted meanwhile. Nobody else can write the new
+//! file's data, rename it or delete it while it is staged; what others can
+//! still do to it (its attributes, a named stream, another name) is checked
+//! before the rename. On Unix, where no elevated command does this, names
 //! are checked just before they are used. A process that writes to the
 //! directory without taking the lock can still interfere; what it puts at
 //! one of the names is neither copied nor linked nor deleted nor taken for
@@ -55,6 +57,10 @@ pub struct Kept {
     linked: Option<Identity>,
     /// The copy, if this is a copy of the file.
     copied: Option<Copied>,
+    /// The copy, open through the handle that wrote it until this is
+    /// dropped: on Windows nobody else can write to it, rename it or delete
+    /// it meanwhile, and its bytes are compared before the rename.
+    copy: Option<File>,
     /// For a copy, on Windows: a handle of the old file, whose bytes are
     /// locked against writing from before the copy is made until they are
     /// replaced or this is dropped. A byte lock does not stop a program that
@@ -95,6 +101,24 @@ type Stamp = (u64, Option<std::time::SystemTime>);
 fn stamp(file: &File) -> io::Result<Stamp> {
     let found = file.metadata()?;
     Ok((found.len(), found.modified().ok()))
+}
+
+/// How many names (hard links) `file` has, through its handle.
+fn links(file: &File) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        file.metadata().map(|found| found.nlink())
+    }
+    #[cfg(windows)]
+    {
+        win::links(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// What is in `file`, read from its start through the handle, a block at a
@@ -271,6 +295,7 @@ impl Place {
             to: to.to_path_buf(),
             linked: None,
             copied: None,
+            copy: None,
             #[cfg(windows)]
             locked: std::sync::Mutex::new(None),
         };
@@ -315,7 +340,9 @@ impl Place {
                         .get_mut()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(locked);
                 }
-                kept.copied = Some(self.copy(file, to, || {})?);
+                let (copied, copy) = self.copy(file, to, || {})?;
+                kept.copied = Some(copied);
+                kept.copy = Some(copy);
                 Ok(())
             }
             Err(error) => return Err(error),
@@ -332,8 +359,8 @@ impl Place {
     /// Copies all of `source` to `to`, which must not exist yet, owner-only
     /// on Unix, and flushes it. A partial copy is removed, and so is one of a
     /// file that changed (`read` runs when the bytes have been read).
-    /// Returns the copy and what it holds.
-    fn copy(&self, source: &File, to: &Path, read: impl FnOnce()) -> io::Result<Copied> {
+    /// Returns what the copy holds, and the copy's handle.
+    fn copy(&self, source: &File, to: &Path, read: impl FnOnce()) -> io::Result<(Copied, File)> {
         let mut copy = self.stage(to)?;
         let mut source = source;
         let before = stamp(source)?;
@@ -357,20 +384,33 @@ impl Place {
                 content,
             })
         });
-        if filled.is_err() {
-            copy.discard();
+        match filled {
+            Ok(copied) => Ok((copied, copy.file)),
+            Err(error) => Err(match copy.try_discard() {
+                Ok(()) => error,
+                Err(left) => io::Error::new(
+                    error.kind(),
+                    format!(
+                        "{error}; the partial copy {} stays: it could not be deleted ({left}); it \
+                         can be deleted",
+                        to.display()
+                    ),
+                ),
+            }),
         }
-        filled
     }
 
     /// Creates the file `to` beside the place, owner-only on Unix. Whatever
     /// is at `to` is never replaced or followed
     /// ([`io::ErrorKind::AlreadyExists`]). On Windows it is open to others
-    /// for reading only: nobody else can write to it, rename it or delete it
-    /// while it is staged, nor, once swapped in, until it is dropped.
+    /// for reading only: nobody else can write its data, rename it or delete
+    /// it while it is staged, nor, once swapped in, until it is dropped.
+    /// Others can still set its attributes, add a named stream or give it
+    /// another name; [`Self::swap`] checks for each and refuses.
     pub fn stage(&self, to: &Path) -> io::Result<Staged> {
         let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
+        // Read too, so that a copy made through it can be compared.
+        options.read(true).write(true).create_new(true);
         itself(&mut options);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
@@ -384,10 +424,16 @@ impl Place {
         };
         match self.contains(&staged.file) {
             Ok(()) => Ok(staged),
-            Err(error) => {
-                staged.discard();
-                Err(error)
-            }
+            Err(error) => Err(match staged.try_discard() {
+                Ok(()) => error,
+                Err(left) => io::Error::new(
+                    error.kind(),
+                    format!(
+                        "{error}; {} stays: it could not be deleted ({left}); it can be deleted",
+                        to.display()
+                    ),
+                ),
+            }),
         }
     }
 
@@ -430,6 +476,7 @@ impl Place {
                 "the new file is not as it was written; nothing was replaced",
             ));
         }
+        staged.alone()?;
         let mut open = Vec::new();
         if let Some((old, kept)) = old {
             self.contains(&old).map_err(|_| {
@@ -494,19 +541,43 @@ impl Staged {
         let _ = self.try_discard();
     }
 
-    /// [`Self::discard`], with the error if the file could not be deleted.
+    /// [`Self::discard`], with the error if the file could not be deleted, or
+    /// if it had another name, which stays (where, cannot be found cheaply).
     pub fn try_discard(self) -> io::Result<()> {
+        let names = links(&self.file);
         #[cfg(windows)]
-        {
-            win::delete(&self.file)
-        }
+        win::delete(&self.file)?;
         #[cfg(not(windows))]
-        {
-            if is_at(&self.file, &self.path).is_ok() {
-                std::fs::remove_file(&self.path)?;
-            }
-            Ok(())
+        if is_at(&self.file, &self.path).is_ok() {
+            std::fs::remove_file(&self.path)?;
         }
+        match names {
+            Ok(1) => Ok(()),
+            Ok(names) => Err(io::Error::other(format!(
+                "it was deleted, but it had {} other name(s), made by another program, which \
+                 stay",
+                names - 1
+            ))),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// An error unless the file has no other name and, on Windows, none of
+    /// the attributes others can set on it that a new file should not have
+    /// (read-only, hidden, system, temporary, sparse, offline, a reparse
+    /// point or a cloud state).
+    fn alone(&self) -> io::Result<()> {
+        let names = links(&self.file)?;
+        if names != 1 {
+            return Err(io::Error::other(format!(
+                "the new file was given {} other name(s) by another program; nothing was \
+                 replaced",
+                names - 1
+            )));
+        }
+        #[cfg(windows)]
+        win::plain_attributes(&self.file)?;
+        Ok(())
     }
 }
 
@@ -523,6 +594,17 @@ impl Kept {
         let Some(copied) = self.copied.as_ref().filter(|_| self.linked.is_none()) else {
             return Ok(());
         };
+        // The copy itself still holds what was written to it.
+        let copy_ok = match &self.copy {
+            Some(copy) => identity(copy)? == copied.file && content(copy)? == copied.content,
+            None => false,
+        };
+        if !copy_ok {
+            return Err(io::Error::other(format!(
+                "the copy {} is not what was copied; nothing was replaced",
+                self.to.display()
+            )));
+        }
         // Where nothing locks it (on Unix), a change while it is read shows
         // in its length or last write.
         let before = stamp(old)?;
@@ -714,17 +796,17 @@ mod win {
         ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION, HANDLE,
     };
     use windows::Win32::Storage::FileSystem::{
-        FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, GetFileInformationByHandle,
-        GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetLongPathNameW, LockFileEx,
-        SetFileInformationByHandle, UnlockFileEx, BY_HANDLE_FILE_INFORMATION, DELETE,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
-        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-        FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH,
-        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_LIST_DIRECTORY,
-        FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_WRITE_ATTRIBUTES, GETFINALPATHNAMEBYHANDLE_FLAGS, LOCKFILE_FAIL_IMMEDIATELY,
-        VOLUME_NAME_DOS,
+        FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FileStandardInfo, FileStreamInfo,
+        GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+        GetLongPathNameW, LockFileEx, SetFileInformationByHandle, UnlockFileEx,
+        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+        FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_FLAG_WRITE_THROUGH, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO,
+        FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES,
+        GETFINALPATHNAMEBYHANDLE_FLAGS, LOCKFILE_FAIL_IMMEDIATELY, VOLUME_NAME_DOS,
     };
     use windows::Win32::System::IO::{IO_STATUS_BLOCK, OVERLAPPED};
 
@@ -738,7 +820,7 @@ mod win {
     /// For a file that is renamed or deleted through its handle.
     pub(super) fn write_through_and_delete(options: &mut OpenOptions) {
         options
-            .access_mode(FILE_GENERIC_WRITE.0 | FILE_READ_ATTRIBUTES.0 | DELETE.0)
+            .access_mode(FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0 | DELETE.0)
             // Others may read it, not write, rename or delete it.
             .share_mode(FILE_SHARE_READ.0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_WRITE_THROUGH.0);
@@ -788,6 +870,93 @@ mod win {
     /// For the old file: it is read, flushed and replaced (which deletes it).
     pub(super) fn to_replace(options: &mut OpenOptions) {
         options.access_mode(FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0 | DELETE.0);
+    }
+
+    /// How many names `file` has.
+    pub(super) fn links(file: &File) -> io::Result<u64> {
+        let mut info = FILE_STANDARD_INFO::default();
+        // SAFETY: the handle is open for the call, as `file` outlives it;
+        // `info` is one FILE_STANDARD_INFO to write to.
+        unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(file.as_raw_handle()),
+                FileStandardInfo,
+                std::ptr::from_mut(&mut info).cast(),
+                size_of::<FILE_STANDARD_INFO>() as u32,
+            )
+        }
+        .map_err(windows_error)?;
+        Ok(u64::from(info.NumberOfLinks))
+    }
+
+    /// An error if `file` has an attribute that others may set and a new file
+    /// should not have.
+    pub(super) fn plain_attributes(file: &File) -> io::Result<()> {
+        // READONLY, HIDDEN, SYSTEM, TEMPORARY, SPARSE_FILE, REPARSE_POINT,
+        // OFFLINE, PINNED, UNPINNED, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS.
+        const ODD: u32 = 0x1
+            | 0x2
+            | 0x4
+            | 0x100
+            | 0x200
+            | 0x400
+            | 0x1000
+            | 0x8_0000
+            | 0x10_0000
+            | 0x4_0000
+            | 0x40_0000;
+        let attributes = file.metadata()?.file_attributes();
+        if attributes & ODD != 0 {
+            return Err(io::Error::other(format!(
+                "another program set attributes 0x{:x} on the new file; nothing was replaced",
+                attributes & ODD
+            )));
+        }
+        if streams(file)? > 1 {
+            return Err(io::Error::other(
+                "another program added a stream to the new file; nothing was replaced",
+            ));
+        }
+        Ok(())
+    }
+
+    /// How many data streams `file` has (more than its own when another
+    /// program added a named one), or 1 where the filesystem cannot tell.
+    fn streams(file: &File) -> io::Result<usize> {
+        // 64 KiB, in u64 elements so that each FILE_STREAM_INFO is aligned.
+        let mut buffer = vec![0_u64; 8 * 1024];
+        let size = size_of_val(buffer.as_slice());
+        // SAFETY: the handle is open for the call, as `file` outlives it;
+        // `buffer` holds `size` writable bytes.
+        let done = unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(file.as_raw_handle()),
+                FileStreamInfo,
+                buffer.as_mut_ptr().cast(),
+                size as u32,
+            )
+        }
+        .map_err(windows_error);
+        match done {
+            Ok(()) => {}
+            Err(error) if unsupported(&error) => return Ok(1),
+            // ERROR_MORE_DATA: more streams than fit.
+            Err(error) if error.raw_os_error() == Some(234) => return Ok(usize::MAX),
+            // ERROR_HANDLE_EOF: none at all.
+            Err(error) if error.raw_os_error() == Some(38) => return Ok(0),
+            Err(error) => return Err(error),
+        }
+        let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let (mut count, mut at) = (0, 0_usize);
+        while let Some(next) = bytes.get(at..at + 4) {
+            count += 1;
+            let next = u32::from_le_bytes([next[0], next[1], next[2], next[3]]) as usize;
+            if next == 0 {
+                break;
+            }
+            at += next;
+        }
+        Ok(count)
     }
 
     /// Whether another handle of the file does not share what was asked for.

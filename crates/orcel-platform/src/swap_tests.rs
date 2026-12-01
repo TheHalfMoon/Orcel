@@ -135,7 +135,10 @@ fn a_file_is_kept_whole_and_where_it_is() {
         // Another file that took the kept name is not deleted.
         dir.write("name", b"two");
         let file = old(&place);
-        let kept = keep(&place, &file, &dir.at("swapped")).expect("keep");
+        let mut kept = keep(&place, &file, &dir.at("swapped")).expect("keep");
+        // A copy is held open until it is dropped; let it go so that
+        // another file can take its name.
+        kept.copy = None;
         dir.take("swapped");
         kept.remove_spare();
         assert_eq!(dir.read("swapped"), b"taken");
@@ -1126,8 +1129,11 @@ fn a_kept_name_that_another_file_took_stops_the_swap() {
         let dir = Dir::new("kept-taken");
         let place = dir.place();
         let file = old(&place);
-        let kept = keep(&place, &file, &dir.at("kept")).expect("keep");
+        let mut kept = keep(&place, &file, &dir.at("kept")).expect("keep");
         let staged = staged(&dir, &place);
+        // A copy is held open until it is dropped; let it go so that
+        // another file can take its name.
+        kept.copy = None;
         dir.take("kept");
         let error = place
             .swap(&staged, Some((file, &kept)))
@@ -1403,7 +1409,8 @@ fn a_write_through_an_earlier_mapping_stops_the_swap() {
     if swapped.is_err() {
         staged.discard();
     }
-    if wrote && dir.read("name") != b"one" {
+    assert!(wrote, "the mapping program never wrote");
+    if dir.read("name") != b"one" {
         let error = swapped.expect_err("swapped although the file changed");
         assert!(!error.landed);
         assert!(
@@ -1462,4 +1469,162 @@ fn a_staged_file_not_as_it_was_written_is_not_swapped() {
     );
     staged.discard();
     assert_eq!(dir.names(), ["name"]);
+}
+
+/// The kept copy stays open until the swap: on Windows nobody else can
+/// rewrite it; wherever it was changed (by another program on Unix, through
+/// its own handle here), the swap refuses and the old file stays.
+#[test]
+fn a_kept_copy_that_changed_is_not_swapped() {
+    let dir = Dir::new("copy-kept-open");
+    let place = dir.place();
+    let file = old(&place);
+    let kept = keep_copy(&place, &file, &dir.at("kept")).expect("copy");
+    let rewritten = OpenOptions::new()
+        .write(true)
+        .open(dir.at("kept"))
+        .and_then(|mut copy| copy.write_all(b"two"));
+    #[cfg(windows)]
+    assert!(rewritten.is_err(), "the copy was opened for writing");
+    if rewritten.is_err() {
+        // Changed all the same, through the handle that keeps it.
+        let mut copy = kept.copy.as_ref().expect("the copy's handle");
+        copy.rewind().expect("rewind");
+        copy.write_all(b"two").expect("written");
+    }
+    let staged = staged(&dir, &place);
+    let error = place
+        .swap(&staged, Some((file, &kept)))
+        .expect_err("swapped over a changed copy");
+    assert!(!error.landed);
+    assert!(error.error.to_string().contains("copy"), "{}", error.error);
+    staged.discard();
+    assert_eq!(dir.read("name"), b"one");
+}
+
+/// A staged file that another program gave a read-only attribute, a named
+/// stream, or another name in another folder, is not swapped in. Such a
+/// name is reported when the staged file is discarded.
+#[cfg(windows)]
+#[test]
+fn a_staged_file_given_attributes_or_another_name_is_not_swapped() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const READ_AND_WRITE_ATTRIBUTES: u32 = 0x80 | 0x100;
+    const SHARE_ALL: u32 = 7;
+    let dir = Dir::new("staged-attributes");
+    let place = dir.place();
+    let file = old(&place);
+    let kept = place.keep(&file, &dir.at("kept")).expect("keep");
+    let staged = staged(&dir, &place);
+    {
+        let mut stream = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .open(format!("{}:side", dir.at("staged").display()))
+            .expect("a stream");
+        stream.write_all(b"side").expect("written");
+    }
+    let error = place
+        .swap(&staged, Some((file, &kept)))
+        .expect_err("swapped a file with a stream");
+    assert!(!error.landed);
+    assert!(
+        error.error.to_string().contains("stream"),
+        "{}",
+        error.error
+    );
+    staged.discard();
+    drop(kept);
+    let file = old(&place);
+    let kept = place.keep(&file, &dir.at("kept-2")).expect("keep");
+    let staged = self::staged(&dir, &place);
+    {
+        let attributes = OpenOptions::new()
+            .access_mode(READ_AND_WRITE_ATTRIBUTES)
+            .share_mode(SHARE_ALL)
+            .open(dir.at("staged"))
+            .expect("attributes");
+        let mut permissions = attributes.metadata().expect("meta").permissions();
+        permissions.set_readonly(true);
+        attributes.set_permissions(permissions).expect("read-only");
+    }
+    let error = place
+        .swap(&staged, Some((file, &kept)))
+        .expect_err("swapped a read-only file");
+    assert!(!error.landed);
+    assert!(
+        error.error.to_string().contains("attributes"),
+        "{}",
+        error.error
+    );
+    staged.try_discard().expect("discarded");
+    assert_eq!(dir.read("name"), b"one");
+    drop(kept);
+
+    let dir = Dir::new("staged-other-name");
+    let other = Dir::new("staged-other-name-other");
+    let place = dir.place();
+    let file = old(&place);
+    let kept = place.keep(&file, &dir.at("kept")).expect("keep");
+    let staged = self::staged(&dir, &place);
+    std::fs::hard_link(dir.at("staged"), other.at("alias")).expect("another name");
+    let error = place
+        .swap(&staged, Some((file, &kept)))
+        .expect_err("swapped a file with another name");
+    assert!(!error.landed);
+    assert!(
+        error.error.to_string().contains("other name"),
+        "{}",
+        error.error
+    );
+    let left = staged
+        .try_discard()
+        .expect_err("the other name is reported");
+    assert!(left.to_string().contains("other name"), "{left}");
+    assert_eq!(dir.read("name"), b"one");
+}
+
+/// The old file shares deletion (it must, to be replaced), so another
+/// thread can move it out just before the rename. Whenever it does, the
+/// kept name still has the old bytes.
+#[cfg(windows)]
+#[test]
+fn an_old_file_moved_out_at_the_last_moment_is_still_kept() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    for round in 0..100_u32 {
+        let dir = Dir::new("last-moment");
+        let other = Dir::new("last-moment-other");
+        let place = dir.place();
+        let file = old(&place);
+        let kept = place.keep(&file, &dir.at("kept")).expect("keep");
+        let staged = staged(&dir, &place);
+        let go = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let (from, to) = (dir.at("name"), other.at("moved"));
+        let mover = {
+            let (go, done) = (Arc::clone(&go), Arc::clone(&done));
+            std::thread::spawn(move || {
+                while !go.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                for _ in 0..(round % 40) * 50 {
+                    std::hint::spin_loop();
+                }
+                while !done.load(Ordering::Acquire) {
+                    if std::fs::rename(&from, &to).is_ok() {
+                        return;
+                    }
+                }
+            })
+        };
+        go.store(true, Ordering::Release);
+        let _ = place.swap(&staged, Some((file, &kept)));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        done.store(true, Ordering::Release);
+        mover.join().expect("mover");
+        assert_eq!(dir.read("kept"), b"one", "round {round}");
+        drop(staged);
+        drop(kept);
+    }
 }

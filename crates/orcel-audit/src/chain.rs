@@ -823,7 +823,11 @@ struct Held {
 }
 
 fn lock(lock_path: &Path) -> Result<Held, ChainError> {
-    let deadline = Instant::now() + LOCK_WAIT;
+    lock_until(lock_path, Instant::now() + LOCK_WAIT)
+}
+
+/// [`lock`], giving up with [`ChainError::Busy`] at `deadline`.
+fn lock_until(lock_path: &Path, deadline: Instant) -> Result<Held, ChainError> {
     let turns = process_turn(lock_path);
     let turn = loop {
         match turns.try_lock() {
@@ -1198,9 +1202,14 @@ fn finish(
             Ok((name, file_id))
         }
         Err((error, true)) => {
-            ready.landed();
+            let kept = match ready.landed() {
+                Some(name) => {
+                    format!("; the old chain's only name is now {name}, beside it: keep that file")
+                }
+                None => String::new(),
+            };
             Err(ChainError::Io(format!(
-                "{IN_PLACE} is not there now ({error}); {NEXT}"
+                "{IN_PLACE} is not there now ({error}){kept}; {NEXT}"
             )))
         }
         Err((error, false)) => Err(ready.undone(error)),
@@ -1288,6 +1297,30 @@ impl ChainWriter {
         }
     }
 
+    /// The cursor and the chain's lock, waiting for both together at most
+    /// [`LOCK_WAIT`], so that every thread sharing this writer gives up with
+    /// [`ChainError::Busy`] after about that long.
+    fn cursor_and_lock(&self) -> Result<(MutexGuard<'_, Cursor>, Held), ChainError> {
+        let deadline = Instant::now() + LOCK_WAIT;
+        let cursor = loop {
+            match self.cursor.try_lock() {
+                Ok(cursor) => break cursor,
+                // As in `cursor`.
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    let mut cursor = poisoned.into_inner();
+                    cursor.verified = false;
+                    break cursor;
+                }
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => return Err(ChainError::Busy),
+            }
+        };
+        let lock = lock_until(&self.lock_path, deadline)?;
+        Ok((cursor, lock))
+    }
+
     fn cursor(&self) -> MutexGuard<'_, Cursor> {
         // A panic while the cursor was held can have left it anywhere: start
         // over from the file.
@@ -1365,8 +1398,7 @@ impl ChainWriter {
         refused: Option<&AnchorRef>,
     ) -> Result<(Appended, Option<ChainLink>, Option<String>), ChainError> {
         let record_refusal = refused.is_some();
-        let mut cursor = self.cursor();
-        let _lock = lock(&self.lock_path)?;
+        let (mut cursor, _lock) = self.cursor_and_lock()?;
         match refused {
             Some(refused) => self.sync_to_record(&mut cursor, refused)?,
             None => self.sync(&mut cursor)?,
@@ -1400,8 +1432,7 @@ impl ChainWriter {
     /// the next one tries again.
     fn anchor_opening_if_due(&self) -> Result<(), ChainError> {
         let pending = {
-            let mut cursor = self.cursor();
-            let _lock = lock(&self.lock_path)?;
+            let (mut cursor, _lock) = self.cursor_and_lock()?;
             self.sync(&mut cursor)?;
             match (&cursor.file_id, cursor.opening_unanchored, &cursor.refused) {
                 (Some(file_id), true, None) => Some((file_id.clone(), cursor.reset.clone())),
@@ -1424,8 +1455,7 @@ impl ChainWriter {
                  holder did not hold it: {reason}"
             )));
         }
-        let mut cursor = self.cursor();
-        let _lock = lock(&self.lock_path)?;
+        let (mut cursor, _lock) = self.cursor_and_lock()?;
         match &outcome {
             AnchorOutcome::Refused { .. } => self.sync_to_record(&mut cursor, &at)?,
             _ => self.sync(&mut cursor)?,

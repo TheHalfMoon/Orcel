@@ -1291,4 +1291,64 @@ mod reset_chain_tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Two resets at once: the second is never asked while the first waits
+    /// for the service, and gives up within about 10 s.
+    #[test]
+    fn a_second_reset_while_the_first_waits_is_not_asked() {
+        let dir = sandbox("two");
+        let chain = chain_in(&dir, "audit-chain.jsonl");
+        let before = std::fs::read(&chain).expect("chain");
+        let (waiting, wait) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let first_chain = chain.clone();
+        let first = std::thread::spawn(move || {
+            reset_chain(&first_chain, || {
+                let _ = waiting.send(());
+                let _ = released.recv_timeout(std::time::Duration::from_secs(30));
+                Err(LifecycleError::state("refused"))
+            })
+            .err()
+            .map(|e| e.message)
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(20))
+            .expect("first asked");
+        let asked = std::cell::Cell::new(false);
+        let started = std::time::Instant::now();
+        let second = reset_chain(&chain, || {
+            asked.set(true);
+            Ok(status())
+        });
+        let took = started.elapsed();
+        let _ = release.send(());
+        let _ = first.join().expect("first");
+        let after = std::fs::read(&chain).expect("chain");
+        let left = names(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!asked.get(), "the second reset was asked for");
+        assert!(second.is_err());
+        assert!(took < std::time::Duration::from_secs(15), "{took:?}");
+        assert_eq!(after, before);
+        assert_eq!(left, ["audit-chain.jsonl"]);
+    }
+
+    /// A panic in the stand-in for the service leaves the chain as it was,
+    /// with no name beside it, and a later reset runs.
+    #[test]
+    fn a_panic_while_the_service_is_asked_leaves_nothing() {
+        let dir = sandbox("panic");
+        let chain = chain_in(&dir, "audit-chain.jsonl");
+        let before = std::fs::read(&chain).expect("chain");
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            reset_chain(&chain, || panic!("the box went away"))
+        }));
+        let after = std::fs::read(&chain).expect("chain");
+        let left = names(&dir);
+        let again = reset_chain(&chain, || Ok(status()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(panicked.is_err());
+        assert_eq!(after, before);
+        assert_eq!(left, ["audit-chain.jsonl"]);
+        again.expect("a later reset");
+    }
 }

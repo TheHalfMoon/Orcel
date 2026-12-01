@@ -4395,3 +4395,43 @@ fn chain_a_chain_moved_back_and_forth_leaves_no_name_unreported() -> TestResult 
     assert_eq!(verdict.map_err(|e| e.to_string())?, Verdict::Intact);
     Ok(())
 }
+
+/// Threads sharing one `ChainWriter` while a reset holds the lock all give
+/// up with `Busy` after about [`LOCK_WAIT`], not one after another.
+#[test]
+fn chain_threads_sharing_a_writer_give_up_busy_after_about_10_s() -> TestResult {
+    let dir = sandbox("shared-writer")?;
+    let path = dir.join("audit-chain.jsonl");
+    let writer = Arc::new(write(&path, 3)?);
+    let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let ready = crate::prepare_reset(&path, ORCELD_LOG).map_err(|e| e.to_string())?;
+    let started = std::time::Instant::now();
+    let threads: Vec<_> = (0..3_u64)
+        .map(|n| {
+            let writer = Arc::clone(&writer);
+            std::thread::spawn(move || {
+                let result = writer.append(draft(100 + n));
+                (started.elapsed(), matches!(result, Err(ChainError::Busy)))
+            })
+        })
+        .collect();
+    let results: Vec<_> = threads
+        .into_iter()
+        .map(|thread| thread.join().unwrap_or_default())
+        .collect();
+    drop(ready);
+    let wrong = left_over(&dir, &path, &before);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(results.iter().all(|(_, busy)| *busy), "{results:?}");
+    let slowest = results
+        .iter()
+        .map(|(took, _)| *took)
+        .max()
+        .unwrap_or_default();
+    assert!(
+        slowest < std::time::Duration::from_secs(15),
+        "a writer waited {slowest:?}: {results:?}"
+    );
+    Ok(())
+}
