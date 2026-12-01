@@ -478,7 +478,9 @@ impl WorkerProcess {
     /// process that exits during the snapshot is skipped; any other failure
     /// to inspect a member fails closed.
     pub(crate) fn snapshot(&self) -> Result<Vec<JobProcess>, HostError> {
-        let ids = self.member_ids()?;
+        // One settle budget for the whole snapshot, re-listings included.
+        let settle = Settle::Until(Instant::now() + ID_LIST_SETTLE);
+        let ids = self.member_ids(settle)?;
         let mut processes = Vec::with_capacity(ids.len());
         for pid in ids {
             match inspect(pid) {
@@ -487,7 +489,7 @@ impl WorkerProcess {
                 // A member that cannot be inspected is acceptable only if it
                 // has left the job in the meantime; otherwise fail closed.
                 Err(error) => {
-                    if self.member_ids()?.contains(&pid) {
+                    if self.member_ids(settle)?.contains(&pid) {
                         return Err(error);
                     }
                 }
@@ -502,10 +504,12 @@ impl WorkerProcess {
     /// `NumberOfAssignedProcesses` but leaves it out of the id list, so on a
     /// loaded machine the list can briefly be shorter than the count. Such a
     /// list is never used: the query is repeated until the two agree, and a
-    /// list that does not settle within `ID_LIST_SETTLE` fails closed. A
-    /// buffer the OS reports as too small grows, up to `MAX_JOB_ID_CAPACITY`.
-    fn member_ids(&self) -> Result<Vec<u32>, HostError> {
-        job_member_ids(self.job.handle(), MAX_JOB_SNAPSHOT)
+    /// list that does not settle by the caller's deadline (one
+    /// `ID_LIST_SETTLE` per snapshot) fails closed. Termination alone asks
+    /// once, best effort, with `Settle::Once`. A buffer the OS reports as too
+    /// small grows, up to `MAX_JOB_ID_CAPACITY`.
+    fn member_ids(&self, settle: Settle) -> Result<Vec<u32>, HostError> {
+        job_member_ids(self.job.handle(), MAX_JOB_SNAPSHOT, settle)
     }
 
     /// A reference to the job that never keeps it alive (for cancellation
@@ -527,9 +531,11 @@ impl WorkerProcess {
     pub(crate) fn terminate_and_confirm(&self, timeout: Duration) -> bool {
         // Pinned before termination: a synchronize handle keeps each member's
         // pid from being reused, and only processes confirmed to be in this
-        // job are kept.
+        // job are kept. Best effort and without a settle wait: the job keeps
+        // running until it is terminated, and termination ends every member
+        // whether or not it was listed here.
         let members: Vec<OwnedHandle> = self
-            .member_ids()
+            .member_ids(Settle::Once)
             .unwrap_or_default()
             .into_iter()
             .filter_map(|pid| {
@@ -567,6 +573,12 @@ impl WorkerProcess {
         true
     }
 
+    /// Test-only: the job handle, to ask whether a process is a member.
+    #[cfg(test)]
+    pub(crate) fn job_handle(&self) -> HANDLE {
+        self.job.handle()
+    }
+
     /// Test-only: put another process into the worker's job.
     #[cfg(test)]
     pub(crate) fn assign_pid(&self, pid: u32) -> Result<(), HostError> {
@@ -578,14 +590,24 @@ impl WorkerProcess {
     }
 }
 
+/// How a job id query treats a list that is shorter than the job's count.
+#[derive(Clone, Copy, Debug)]
+enum Settle {
+    /// A complete list is required: query again until this instant, then
+    /// fail closed.
+    Until(Instant),
+    /// Best effort (termination only, which ends every member anyway):
+    /// one query, and a short list is returned as it is.
+    Once,
+}
+
 /// `WorkerProcess::member_ids` for any job handle, starting with room for
 /// `capacity` ids (tests start small to reach the growth path).
-fn job_member_ids(job: HANDLE, capacity: usize) -> Result<Vec<u32>, HostError> {
+fn job_member_ids(job: HANDLE, capacity: usize, settle: Settle) -> Result<Vec<u32>, HostError> {
     const ERROR_MORE_DATA: u32 = 234;
     // JOBOBJECT_BASIC_PROCESS_ID_LIST: two u32 counts, then pointer-sized
     // ids at the next aligned offset (one usize on 64-bit, two on 32-bit).
     const HEADER: usize = (2 * std::mem::size_of::<u32>()).div_ceil(std::mem::size_of::<usize>());
-    let deadline = Instant::now() + ID_LIST_SETTLE;
     let mut capacity = capacity.max(1);
     loop {
         // Exactly `capacity` id slots, so the OS never lists more than that.
@@ -616,14 +638,20 @@ fn job_member_ids(job: HANDLE, capacity: usize) -> Result<Vec<u32>, HostError> {
                 return Ok(ids.iter().map(|&pid| pid as u32).collect());
             }
             IdListStep::Grow(next) => capacity = next,
-            IdListStep::Retry if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            IdListStep::Retry => {
-                return Err(HostError::Invalid(
-                    "browser job process list did not settle".into(),
-                ));
-            }
+            IdListStep::Retry => match settle {
+                Settle::Once => {
+                    let ids = &buffer[HEADER..][..listed];
+                    return Ok(ids.iter().map(|&pid| pid as u32).collect());
+                }
+                Settle::Until(deadline) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Settle::Until(_) => {
+                    return Err(HostError::Invalid(
+                        "browser job process list did not settle".into(),
+                    ));
+                }
+            },
             IdListStep::Refuse => {
                 return Err(HostError::Invalid(
                     "browser job holds more processes than can be inspected".into(),
@@ -755,6 +783,17 @@ fn read_member(handle: &OwnedHandle, pid: u32) -> Result<JobProcess, HostError> 
     Ok(JobProcess { pid, image, argv })
 }
 
+/// Test-only: a job's complete id list read starting from room for
+/// `capacity` ids, with the snapshot settle budget.
+#[cfg(test)]
+pub(crate) fn job_member_ids_from(job: HANDLE, capacity: usize) -> Result<Vec<u32>, HostError> {
+    job_member_ids(
+        job,
+        capacity,
+        Settle::Until(Instant::now() + ID_LIST_SETTLE),
+    )
+}
+
 #[cfg(test)]
 mod id_list_tests {
     use super::*;
@@ -781,41 +820,5 @@ mod id_list_tests {
             IdListStep::Refuse
         );
         assert_eq!(id_list_step(false, 65, 65, 64), IdListStep::Refuse);
-    }
-
-    #[test]
-    fn a_job_list_larger_than_the_buffer_is_read_in_full() {
-        use std::os::windows::io::AsRawHandle;
-        use std::os::windows::process::CommandExt;
-        // Suspended processes never run; the job's kill-on-close ends them.
-        const CREATE_SUSPENDED: u32 = 0x4;
-        let job = Job::create().expect("job");
-        let system = std::env::var_os("SystemRoot").expect("SystemRoot");
-        let cmd = Path::new(&system).join("System32").join("cmd.exe");
-        let mut children: Vec<std::process::Child> = (0..3)
-            .map(|_| {
-                std::process::Command::new(&cmd)
-                    .arg("/c")
-                    .arg("exit")
-                    .creation_flags(CREATE_SUSPENDED)
-                    .spawn()
-                    .expect("spawn a suspended process")
-            })
-            .collect();
-        for child in &children {
-            job.assign(child.as_raw_handle() as HANDLE)
-                .expect("assign to the job");
-        }
-        let mut expected: Vec<u32> = children.iter().map(|child| child.id()).collect();
-        expected.sort_unstable();
-        // Room for one id: the OS reports the list does not fit, and the
-        // snapshot grows until it holds every member.
-        let mut listed = job_member_ids(job.handle(), 1).expect("the full list");
-        listed.sort_unstable();
-        job.terminate();
-        for child in &mut children {
-            let _ = child.wait();
-        }
-        assert_eq!(listed, expected);
     }
 }
