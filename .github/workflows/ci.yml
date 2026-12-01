@@ -2441,6 +2441,7 @@ jobs:
           set -euo pipefail
           git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
           node scripts/check-vendored-cua.mjs --upstream --require-anchor
+          node --test scripts/check-vendored-cua.test.mjs
       - name: Vendored lopdf matches its crates.io release outside PATCHES.md
         # --upstream downloads the crate from crates.io and checks its
         # checksum and tree id, so the ids recorded here are not trusted alone.
