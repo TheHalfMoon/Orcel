@@ -300,9 +300,11 @@ impl Walk<'_> {
             return Ok(());
         };
         if checked.is_err() && !self.last && briefly_linked(&after, uid) {
-            // orceld writes a new file as a temp file linked to its name, and
-            // the approval ledger quarantines one by a link: the file has two
-            // names for a moment. Looked at again on the next walk.
+            // The approval ledger quarantines a file by a link, and on a
+            // filesystem without an exclusive rename orceld's new files are
+            // moved into place by a link too: the file has two names for a
+            // moment. Looked at again on the next walk. (Where the rename
+            // exists, `write_private_new` never gives a file two names.)
             self.changed = true;
             return Ok(());
         }
@@ -799,8 +801,9 @@ mod tests {
         assert!(error.message.contains("hard link"), "{}", error.message);
     }
 
-    /// orceld's `write_private_new` and the approval ledger's quarantine give
-    /// a file a second name for a moment: a walk that sees it walks again.
+    /// The approval ledger's quarantine (and a move without an exclusive
+    /// rename) gives a file a second name for a moment: a walk that sees it
+    /// walks again.
     #[test]
     fn a_file_with_a_second_name_for_a_moment_passes() {
         let (root, log) = with_log("unix-brief-link");
@@ -1008,7 +1011,7 @@ mod tests {
                 while !stop.load(Ordering::Acquire) {
                     let record = root.join(format!("logs/record-{round}"));
                     orcel_platform::files::write_private_atomic(&record, b"x").unwrap();
-                    // As orceld's resume key: a temp file linked to its name.
+                    // As orceld's resume key: a file made only when absent.
                     let created = root.join(format!("logs/created-{round}"));
                     orcel_platform::files::write_private_new(&created, b"x").unwrap();
                     fs::rename(&log, root.join("logs/agent.log.1")).unwrap();
