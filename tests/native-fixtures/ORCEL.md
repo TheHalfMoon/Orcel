@@ -8,12 +8,25 @@ upstream's license file, blob for blob; the repository notice is
 `docs/orcel/notices/cua-MIT.txt`.
 
 Every file in this directory is upstream's bytes except the three Orcel-owned
-files: this note, `LICENSE.md` (upstream's root license, placed here) and
-`orcel-stage.sh`. `node scripts/check-vendored-cua.mjs` proves it in CI: it
-rebuilds the git tree from the committed files, leaves the Orcel-owned files
-out, puts the removed files back as their upstream blobs, and requires tree
+files (this note, `LICENSE.md`, which is upstream's root license placed here,
+and `orcel-stage.sh`) and the one patched file listed below.
+`node scripts/check-vendored-cua.mjs` proves it in CI: it rebuilds the git tree
+from the committed files, leaves the Orcel-owned files out, puts the removed
+files and the patched file back as their upstream blobs, and requires tree
 `995d1616`. With `--upstream` it also reads that id from GitHub. The record is
 the `fixtures` entry of `docs/orcel/cua_driver_provenance.json`.
+
+## Patched files
+
+One copied file differs from upstream. The check requires its current blob to be
+the `patched_blob_sha` recorded in the provenance file, so any further edit
+fails until the record and this note are updated.
+
+- `apps/cross-platform/electron/package-lock.json` (upstream blob `24db1b58`,
+  patched blob `e02579ee`): `cross-spawn` 7.0.6 to 7.1.2 for advisory
+  GHSA-ghv9-86vm-4v8m. Only the `version`, `resolved` and `integrity` lines of
+  the single `node_modules/cross-spawn` entry changed; the integrity is the
+  registry's `dist.integrity` for 7.1.2.
 
 ## Removed files
 
