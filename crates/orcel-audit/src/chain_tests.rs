@@ -4473,3 +4473,105 @@ fn chain_a_rename_that_landed_before_a_failure_names_the_kept_chain() -> TestRes
     );
     Ok(())
 }
+
+/// A writer refuses a chain file that has a name in another folder (whose
+/// lock would be another file) and appends nothing, also through that other
+/// name, until that name is gone. A second name beside the chain, which a
+/// crash in the middle of a replacement leaves, does not stop it.
+#[test]
+fn chain_a_writer_refuses_a_chain_named_in_another_folder() -> TestResult {
+    let dir = sandbox("named-elsewhere")?;
+    let other = sandbox("named-elsewhere-other")?;
+    let path = dir.join("audit-chain.jsonl");
+    let writer = write(&path, 2)?;
+    let beside = dir.join("audit-chain.jsonl.quarantine-reset-1-2-left");
+    std::fs::hard_link(&path, &beside).map_err(|e| e.to_string())?;
+    writer.append(draft(2)).map_err(|e| e.to_string())?;
+    let elsewhere = other.join("audit-chain.jsonl");
+    std::fs::hard_link(&path, &elsewhere).map_err(|e| e.to_string())?;
+    let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let refused = writer.append(draft(3));
+    assert!(
+        matches!(&refused, Err(ChainError::Io(reason)) if reason.contains("another folder")),
+        "{refused:?}"
+    );
+    for given in [&path, &elsewhere] {
+        let fresh = ChainWriter::open(given, ORCELD_LOG).map_err(|e| e.to_string())?;
+        assert!(fresh.append(draft(3)).is_err(), "{}", given.display());
+    }
+    assert_eq!(std::fs::read(&path).map_err(|e| e.to_string())?, before);
+    std::fs::remove_file(&elsewhere).map_err(|e| e.to_string())?;
+    writer.append(draft(3)).map_err(|e| e.to_string())?;
+    let verdict = verify_file(&path).map_err(|e| e.to_string())?.verdict;
+    assert_eq!(verdict, Verdict::Intact);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(other);
+    Ok(())
+}
+
+/// A writer that waits for the chain's lock while a replacement holds it,
+/// with the old file under its kept name too, is not refused for that name:
+/// it appends once the replacement is done.
+#[test]
+fn chain_a_writer_waiting_on_a_replacement_is_not_refused_for_its_kept_name() -> TestResult {
+    type Waiting = std::thread::JoinHandle<Result<(), String>>;
+    let dir = sandbox("waits-on-replacement")?;
+    let path = dir.join("audit-chain.jsonl");
+    write(&path, 2)?;
+    let waiting: Arc<std::sync::Mutex<Option<Waiting>>> = Arc::default();
+    let (given, slot) = (path.clone(), Arc::clone(&waiting));
+    let fault = Fault::run("kept", move || {
+        // The old file has its kept name too, and the lock is held.
+        let given = given.clone();
+        let writer = std::thread::spawn(move || {
+            let writer = ChainWriter::open(&given, ORCELD_LOG).map_err(|e| e.to_string())?;
+            writer.append(draft(9)).map(drop).map_err(|e| e.to_string())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(writer);
+        Ok(())
+    });
+    let moved = move_aside(&path, ORCELD_LOG).map_err(|e| e.to_string());
+    drop(fault);
+    let writer = waiting
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .ok_or("no writer waited")?;
+    let appended = writer.join().map_err(|_| "the writer panicked")?;
+    moved?;
+    appended?;
+    assert_eq!(kept_files(&dir)?.len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+/// A writer given the short (8.3) name of a chain, whose lock would be
+/// another file than other writers', is refused when it is made, and makes
+/// no lock.
+#[cfg(windows)]
+#[test]
+fn chain_a_writer_given_a_short_name_is_refused() -> TestResult {
+    let dir = sandbox("writer-short-name")?;
+    let path = dir.join("audit-chain.jsonl");
+    write(&path, 1)?;
+    let short = short_path(&path);
+    if short.file_name() == path.file_name() {
+        // This volume makes no short names.
+        let _ = std::fs::remove_dir_all(dir);
+        return Ok(());
+    }
+    let refused = ChainWriter::open(&short, ORCELD_LOG).map(drop);
+    assert!(refused.is_err(), "{refused:?}");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["audit-chain.jsonl", "audit-chain.jsonl.lock"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

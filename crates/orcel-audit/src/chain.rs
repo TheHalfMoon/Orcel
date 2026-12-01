@@ -39,7 +39,11 @@
 //! file that cannot be opened to be flushed and replaced (a read-only one, or
 //! one that another program has open without sharing it for writing and
 //! deletion). A chain or lock in a cloud-synced folder whose files carry
-//! reparse tags (online-only or synced placeholders) is refused too.
+//! reparse tags (online-only or synced placeholders) is refused too. A
+//! writer refuses a short 8.3 name when it is made, and before each append a
+//! chain file with a name in another folder (a hard link there would have a
+//! lock of its own); more names beside the chain (what a crash in the middle
+//! of a replacement leaves) are no reason to refuse.
 //! [`prepare_reset`] does every step of a reset but writing the
 //! new file's opening record and the rename, so that what would fail fails
 //! before the reset is asked for. A link at the lock's path is refused by
@@ -48,7 +52,9 @@
 //! Appending takes an OS lock on `<chain>.lock` (several orcelds append to
 //! one file), waiting for it at most [`LOCK_WAIT`] (opening the lock or the
 //! chain file is not bounded: a program running as the same user can make
-//! it wait without limit with an opportunistic lock it never lets go),
+//! it wait without limit with an opportunistic lock it never lets go; so can
+//! [`prepare_reset`] and [`move_aside`], also at the link, the rename and
+//! the deletions that replace the file),
 //! brings this writer's view up to the file's end (verifying
 //! what other writers added, and following a linked replacement), writes
 //! one whole line and `sync_data`s it before returning. A file that shrank,
@@ -194,6 +200,11 @@ pub enum ChainError {
     /// The event could not be encoded, or is too large even without its
     /// detail.
     Encode(String),
+    /// A replacement kept the old file as a copy (the filesystem has no hard
+    /// links) and found it changed after it was copied: nothing was
+    /// replaced, and the copy, the only whole one of the file as it was,
+    /// stays. Its text reads as [`Self::Io`]'s.
+    OldChanged(String),
 }
 
 /// How each [`ChainError`] text starts.
@@ -205,7 +216,7 @@ const ENCODE_TEXT: &str = "audit chain encoding: ";
 impl fmt::Display for ChainError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(message) => write!(f, "{IO_TEXT}{message}"),
+            Self::Io(message) | Self::OldChanged(message) => write!(f, "{IO_TEXT}{message}"),
             Self::Busy => write!(f, "{BUSY_TEXT}another writer held its lock"),
             Self::Broken { seq, reason } => write!(
                 f,
@@ -1205,7 +1216,7 @@ fn finish(
                 })?;
             Ok((name, file_id))
         }
-        Err((error, true)) => {
+        Err((error, true, _)) => {
             let kept = match ready.landed() {
                 Some(name) => {
                     format!("; the old chain's only name is now {name}, beside it: keep that file")
@@ -1216,25 +1227,38 @@ fn finish(
                 "{IN_PLACE} is not there now ({error}){kept}; {NEXT}"
             )))
         }
-        Err((error, false)) => Err(ready.undone(error)),
+        Err((error, false, false)) => Err(ready.undone(error)),
+        Err((error, false, true)) => {
+            // Its text, said once, as it reads.
+            let told = match ready.undone(error) {
+                ChainError::Io(message) => message,
+                other => other.to_string(),
+            };
+            Err(ChainError::OldChanged(told))
+        }
     }
 }
 
-/// The new file's id, or an error and whether the rename was made.
+/// The new file's id, or an error, whether the rename was made, and whether
+/// the old file, kept as a copy, was found changed since it was copied.
 fn write_and_swap(
     place: &Place,
     ready: &mut Ready,
     opening: Opening<'_>,
-) -> Result<String, (ChainError, bool)> {
+) -> Result<String, (ChainError, bool, bool)> {
     const ACTION: &str = "open the new chain file";
     let Opening { log, link, reset } = opening;
     let head = link.map_or(GENESIS_PREV_DIGEST, |link| &link.previous_head_digest);
     let draft = opening_draft(log, link, ready.moved.clone(), reset);
-    let (event, line) = event_line(draft, 0, head).map_err(|error| (error, false))?;
+    let (event, line) = event_line(draft, 0, head).map_err(|error| (error, false, false))?;
     let old = ready.old.take();
     let kept = ready.kept.as_ref().map(|(_, kept)| kept);
     let Some((_, staged)) = ready.staged.as_mut() else {
-        return Err((io_error(ACTION, io::ErrorKind::NotFound.into()), false));
+        return Err((
+            io_error(ACTION, io::ErrorKind::NotFound.into()),
+            false,
+            false,
+        ));
     };
     let swapped = staged
         .write(&line)
@@ -1242,11 +1266,16 @@ fn write_and_swap(
         .map_err(|error| SwapError {
             error,
             landed: false,
+            changed: false,
         })
         .and_then(|()| place.swap(staged, old.zip(kept)));
     match swapped {
         Ok(()) => Ok(event.digest),
-        Err(SwapError { error, landed }) => Err((io_error(ACTION, error), landed)),
+        Err(SwapError {
+            error,
+            landed,
+            changed,
+        }) => Err((io_error(ACTION, error), landed, changed)),
     }
 }
 
@@ -1267,11 +1296,19 @@ impl ChainWriter {
     /// example `orceld`). Creates missing parent directories (owner only on
     /// Unix); the file itself is read and created at the first append.
     /// Anchors are local, unanchored markers until [`Self::set_anchorer`].
+    /// On Windows a short 8.3 name of an existing file is refused: the lock
+    /// named after it would be another file than other writers' lock.
     pub fn open(path: impl Into<PathBuf>, log: &str) -> io::Result<Self> {
         let path = path.into();
         if let Some(parent) = path.parent() {
             crate::create_parent_dirs(parent)?;
         }
+        orcel_platform::swap::is_own_name(&path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("the audit chain {}: {error}", path.display()),
+            )
+        })?;
         Ok(Self {
             lock_path: lock_path_of(&path),
             path,
@@ -1587,6 +1624,13 @@ impl ChainWriter {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(io_error("open the chain", error)),
         };
+        // A name in another folder would have a lock of its own. Checked
+        // under the lock, which a replacement holds while the old file has
+        // its kept name too.
+        if let Some(file) = &file {
+            orcel_platform::swap::named_only_in_its_folder(file, &self.path)
+                .map_err(|error| io_error("open the chain", error))?;
+        }
         let end = match &file {
             Some(file) => file
                 .metadata()

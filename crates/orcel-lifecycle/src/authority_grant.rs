@@ -587,30 +587,63 @@ pub fn reset_chain(
             return Err(error);
         }
     };
-    let opened = open_ready_chain(chain, ready, &status).map_err(|mut error| {
-        let changed = error
-            .message
-            .contains("changed the file after it was copied");
-        if reset_of(&status).is_ok() && changed {
-            error.message = format!(
-                "the authority service reset its anchor, but the new chain file was not opened: \
-                 {}. Another program changed the old chain after this reset copied it, so it is \
-                 not as this reset found it; the kept copy is what it was. Find out what changed \
-                 it and run `orceld audit-verify` before running `orcel audit reset-anchor` again",
-                error.message
-            );
-        } else if reset_of(&status).is_ok() {
-            error.message = format!(
-                "the authority service reset its anchor, but opening the new chain file failed: \
-                 {}. Unless that says the new file was put in place, the old chain is \
-                 unchanged: fix the cause, then run `orcel audit reset-anchor` again, which \
-                 finds the reset and opens the file",
-                error.message
-            );
-        }
-        error
-    })?;
+    let opened = open_ready_chain(chain, ready, &status)
+        .map_err(|unopened| after_reset(reset_of(&status).is_ok(), unopened))?;
     Ok((status, opened))
+}
+
+/// Why [`open_ready_chain`] opened no file.
+#[derive(Debug)]
+struct Unopened {
+    error: LifecycleError,
+    /// The old chain, kept as a copy, was found changed after it was copied
+    /// ([`orcel_audit::ChainError::OldChanged`]).
+    old_changed: bool,
+}
+
+impl From<LifecycleError> for Unopened {
+    fn from(error: LifecycleError) -> Self {
+        Self {
+            error,
+            old_changed: false,
+        }
+    }
+}
+
+impl From<orcel_audit::ChainError> for Unopened {
+    fn from(error: orcel_audit::ChainError) -> Self {
+        Self {
+            old_changed: matches!(error, orcel_audit::ChainError::OldChanged(_)),
+            error: LifecycleError::state(error.to_string()),
+        }
+    }
+}
+
+/// What the owner is told when no file opened, once the service was asked:
+/// `reset_made` when it reports the reset.
+fn after_reset(reset_made: bool, unopened: Unopened) -> LifecycleError {
+    let Unopened {
+        mut error,
+        old_changed,
+    } = unopened;
+    if reset_made && old_changed {
+        error.message = format!(
+            "the authority service reset its anchor, but the new chain file was not opened: {}. \
+             Another program changed the old chain after this reset copied it, so it is not as \
+             this reset found it; the kept copy is what it was. Find out what changed it and \
+             run `orceld audit-verify` before running `orcel audit reset-anchor` again",
+            error.message
+        );
+    } else if reset_made {
+        error.message = format!(
+            "the authority service reset its anchor, but opening the new chain file failed: {}. \
+             Unless that says the new file was put in place, the old chain is unchanged: fix \
+             the cause, then run `orcel audit reset-anchor` again, which finds the reset and \
+             opens the file",
+            error.message
+        );
+    }
+    error
 }
 
 /// After a confirmed anchor reset: opens the new first chain file at
@@ -622,7 +655,7 @@ pub fn open_reset_chain(chain: &std::path::Path, status: &Value) -> Result<Value
     reset_of(status)?;
     let ready = orcel_audit::prepare_reset(chain, orcel_audit::ORCELD_LOG)
         .map_err(|error| LifecycleError::state(error.to_string()))?;
-    open_ready_chain(chain, ready, status)
+    open_ready_chain(chain, ready, status).map_err(|unopened| unopened.error)
 }
 
 /// The reset record `status` reports.
@@ -640,19 +673,17 @@ fn open_ready_chain(
     chain: &std::path::Path,
     ready: orcel_audit::ResetReady,
     status: &Value,
-) -> Result<Value, LifecycleError> {
+) -> Result<Value, Unopened> {
     let reset = match reset_of(status) {
         Ok(reset) => reset,
         Err(mut error) => {
             if let Err(left) = ready.abandon() {
                 error.message = format!("{}; {left}", error.message);
             }
-            return Err(error);
+            return Err(error.into());
         }
     };
-    let opened = ready
-        .open(reset.clone())
-        .map_err(|error| LifecycleError::state(error.to_string()))?;
+    let opened = ready.open(reset.clone())?;
     Ok(serde_json::json!({
         "chain": chain.display().to_string(),
         "new_file_id": opened.file_id,
@@ -888,6 +919,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }
+    /// A reset that found the old chain changed after it copied it is told
+    /// so from the chain's typed error, not from its text; any other failure
+    /// after the service reset says the old chain is unchanged; before the
+    /// service reset, the error is as it was.
+    #[test]
+    fn a_reset_that_found_the_old_chain_changed_says_so_from_the_typed_error() {
+        let changed = orcel_audit::ChainError::OldChanged("nothing was replaced".to_owned());
+        let told = after_reset(true, Unopened::from(changed.clone())).message;
+        assert!(
+            told.contains("Another program changed the old chain"),
+            "{told}"
+        );
+        assert!(told.contains("nothing was replaced"), "{told}");
+        // The same text without the type is no such case.
+        let plain = orcel_audit::ChainError::Io(
+            "another program changed the file after it was copied".to_owned(),
+        );
+        let told = after_reset(true, Unopened::from(plain)).message;
+        assert!(
+            !told.contains("Another program changed the old chain"),
+            "{told}"
+        );
+        assert!(told.contains("the old chain is unchanged"), "{told}");
+        let told = after_reset(false, Unopened::from(changed.clone())).message;
+        assert_eq!(told, changed.to_string());
+        let other = LifecycleError::state("no reset");
+        assert!(!Unopened::from(other).old_changed);
+    }
+
     #[test]
     fn standing_grant_requests_are_checked_as_the_service_checks_them() {
         let client = format!("cl-{}", "ab".repeat(16));
