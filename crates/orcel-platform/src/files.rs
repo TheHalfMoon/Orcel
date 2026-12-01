@@ -35,16 +35,53 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Writes `bytes` to `path` only when nothing is there yet (#358 item 4):
-/// the bytes go to a fresh owner-only temp file, which is then hard-linked
-/// to `path`. The link fails with [`io::ErrorKind::AlreadyExists`] when
-/// another writer got there first, so a concurrent creator never overwrites
-/// it, and a reader never sees a partly written file.
+/// the bytes go to a fresh owner-only temp file, which is then put at
+/// `path` without replacing anything. That fails with
+/// [`io::ErrorKind::AlreadyExists`] when another writer got there first, so
+/// a concurrent creator never overwrites it, and a reader never sees a
+/// partly written file.
+///
+/// On Linux and macOS the temp file is moved to `path` by
+/// [`rename_no_replace`], one step in the kernel, so the file never has two
+/// names: the Unix install check (`orcel-lifecycle` `unix_install`) refuses
+/// a file with a second name, and orceld writes new files into the install
+/// tree while that check runs. Only a filesystem without an exclusive
+/// rename, or another Unix, gets a moment with both names (see
+/// [`rename_no_replace`]), and a crash at that moment leaves both. On
+/// Windows the temp file is hard-linked to `path` and then removed, as
+/// before.
 pub fn write_private_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_private_new_with(path, bytes, |_| {})
+}
+
+/// [`write_private_new`], calling `placed` once the file is at `path` and
+/// before anything else happens; tests look at the folder there.
+fn write_private_new_with(path: &Path, bytes: &[u8], placed: impl FnOnce(&Path)) -> io::Result<()> {
     let (temp, mut file) = create_private_temp(path)?;
     let synced = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    let linked = synced.and_then(|()| std::fs::hard_link(&temp, path));
-    let _ = std::fs::remove_file(&temp);
+    let moved = synced.and_then(|()| place_new(&temp, path));
+    match moved {
+        Ok(()) => placed(path),
+        // Nothing was placed: the temp file is still the caller's own.
+        Err(_) => {
+            let _ = std::fs::remove_file(&temp);
+        }
+    }
+    moved
+}
+
+/// Puts the written temp file at `path`, never replacing anything there.
+#[cfg(not(windows))]
+fn place_new(temp: &Path, path: &Path) -> io::Result<()> {
+    rename_no_replace(temp, path)
+}
+
+/// Windows keeps the hard link and the removal it has always used.
+#[cfg(windows)]
+fn place_new(temp: &Path, path: &Path) -> io::Result<()> {
+    let linked = std::fs::hard_link(temp, path);
+    let _ = std::fs::remove_file(temp);
     linked
 }
 
@@ -724,6 +761,55 @@ mod tests {
             .map(|entry| entry.expect("entry").file_name())
             .collect();
         assert_eq!(names, vec![std::ffi::OsString::from("authority.key")]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// How many names the file at `path` has.
+    fn link_count(path: &Path) -> u64 {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::symlink_metadata(path).expect("meta").nlink()
+        }
+        #[cfg(windows)]
+        {
+            u64::from(crate::acl::hard_link_count(path).expect("links"))
+        }
+    }
+
+    /// The Unix install check refuses any file with a second name, and
+    /// orceld writes its new files into the install tree while that check
+    /// runs. So the moment a new file is placed, it has its own name only:
+    /// the temp name is gone and nothing else names the file. This is also
+    /// all a writer that stops right there leaves behind. A name that is
+    /// taken still fails, keeps the file there, and leaves no temp file.
+    #[test]
+    fn a_new_file_has_one_name_from_the_moment_it_is_placed() {
+        let dir = sandbox("new-one-name");
+        let path = dir.join("resume.key");
+        let mut seen = Vec::new();
+        write_private_new_with(&path, b"first", |placed| {
+            for entry in std::fs::read_dir(&dir).expect("dir") {
+                let entry = entry.expect("entry").path();
+                let links = link_count(&entry);
+                seen.push((entry, links));
+            }
+            assert_eq!(placed, path);
+        })
+        .expect("first");
+        assert_eq!(seen, vec![(path.clone(), 1)]);
+        let mut placed_again = false;
+        let error =
+            write_private_new_with(&path, b"second", |_| placed_again = true).expect_err("second");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!placed_again, "placed over a file");
+        assert_eq!(std::fs::read(&path).expect("read"), b"first");
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .expect("dir")
+            .map(|entry| entry.expect("entry").path())
+            .collect();
+        assert_eq!(names, vec![path.clone()]);
+        assert_eq!(link_count(&path), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
