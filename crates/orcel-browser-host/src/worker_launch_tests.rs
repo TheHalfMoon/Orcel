@@ -161,6 +161,29 @@ fn job_pids(worker: &BrowserWorker) -> Vec<u32> {
         .collect()
 }
 
+/// A job member's process type (`--utility-sub-type=` or `--type=`), else
+/// its image file name (the worker or the browser's main process).
+fn member_kind(process: &JobProcess) -> String {
+    process
+        .argv
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--utility-sub-type="))
+        .or_else(|| {
+            process
+                .argv
+                .iter()
+                .find_map(|arg| arg.strip_prefix("--type="))
+        })
+        .map(str::to_owned)
+        .or_else(|| {
+            process
+                .image
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "unknown".into())
+}
+
 /// #324: a socket as the OS connection tables report it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Endpoint {
@@ -327,11 +350,31 @@ fn a_confined_lifetime_holds_no_network_endpoint_but_loopback() {
     worker
         .navigate("https://fixture.test/reports")
         .expect("the fixture is reachable through the admitted path");
-    let seen = endpoints_over(Duration::from_secs(90), || job_pids(&worker));
-    println!("SG108-EVIDENCE confined idle endpoints over 90 s: {seen:?}");
+    // Which job member each pid was (process type or image name only; other
+    // arguments hold the profile path), so an endpoint names its holder.
+    let kinds = std::cell::RefCell::new(std::collections::BTreeMap::<u32, String>::new());
+    let seen = endpoints_over(Duration::from_secs(90), || {
+        let processes = worker.job_processes().expect("job snapshot");
+        let mut kinds = kinds.borrow_mut();
+        for process in &processes {
+            kinds
+                .entry(process.pid)
+                .or_insert_with(|| member_kind(process));
+        }
+        processes.iter().map(|process| process.pid).collect()
+    });
+    let holders: Vec<String> = seen
+        .iter()
+        .map(|endpoint| {
+            let kinds = kinds.borrow();
+            let kind = kinds.get(&endpoint.pid).map_or("unknown", String::as_str);
+            format!("pid {} is {kind}", endpoint.pid)
+        })
+        .collect();
+    println!("SG108-EVIDENCE confined idle endpoints over 90 s: {seen:?} {holders:?}");
     assert!(
         seen.is_empty(),
-        "the idle confined lifetime holds a network endpoint: {seen:?}"
+        "the idle confined lifetime holds a network endpoint: {seen:?} {holders:?}"
     );
     worker
         .ping("after-endpoints")
