@@ -379,7 +379,8 @@ First try to keep the trail:
    `orceld audit-move-aside` keeps it and opens a new file linked to its last verifiable record; the service
    accepts that continuation, no reset needed.
    Both this and the reset below refuse a chain path that is a link or another reparse point (an online-only
-   or deduplicated file), or that has a junction or a substituted or mapped drive on it (use the real path), a
+   or deduplicated file; so a chain or lock in a cloud-synced folder whose files carry reparse tags is
+   refused), or that has a junction or a substituted or mapped drive on it (use the real path), a
    read-only file (clear the attribute), a file that another program has open without sharing it for writing
    or deletion (close that program), a file given by its short 8.3 name (use its full name), a folder in which
    no new names can be made, a chain name too long for the names it would be kept and staged under, and a file
@@ -387,14 +388,19 @@ First try to keep the trail:
    the service, the reset does every step except the last, under the chain's lock: it opens the old file to be
    replaced, keeps it under its `quarantine-reset-*` name and creates the new file beside it. So each of these
    is found before the service is asked. If that fails, or the service refuses, those names are removed again
-   (on a volume without hard links a whole copy of the old file stays) and nothing is reset. Once the service
-   has answered, only writing the new file's first record and one rename are left. If either operation says the new
-   file was put in place but something failed after that, run `orceld audit-verify` before another try.
+   (on a volume without hard links a whole copy of the old file stays) and nothing is reset; a name that
+   cannot be removed is named in the message and can be deleted. The chain's lock stays held while the
+   Orcel Authority box is open (up to about 7 minutes), so an Orcel client still running waits about 10
+   seconds and then refuses with busy. Once the service has answered, only writing the new file's first
+   record and one rename are left. If that fails (the folder's rights changed meanwhile, say), the old chain
+   is unchanged: fix the cause and run the reset again, which finds the reset the service already made and
+   opens the file. If either operation says the new file was put in place but something failed after that,
+   run `orceld audit-verify` before another try.
 2. If the original file still exists somewhere, restore it instead, with every client stopped. It can be a
    backup, or a whole chain file kept beside the chain as `audit-chain.jsonl.quarantine-moved-*` or
-   `audit-chain.jsonl.quarantine-reset-*`. A name with only digits after `quarantine-`
-   (`audit-chain.jsonl.quarantine-<time>-...`) is the torn end of one record and no chain file: never restore
-   it. In PowerShell, in the state folder:
+   `audit-chain.jsonl.quarantine-reset-*`. A name whose part after `quarantine-` starts with a digit, not
+   with `moved-` or `reset-` (`audit-chain.jsonl.quarantine-<time>-<pid>-<token>`), is the torn end of one
+   record and no chain file: never restore it. In PowerShell, in the state folder:
    - First keep the file that is at the chain path, under a name nothing has:
      `[IO.File]::Move("$PWD\audit-chain.jsonl", "$PWD\audit-chain.jsonl.quarantine-kept-1")` (it never overwrites; if
      that name is taken, use the next number).

@@ -77,6 +77,22 @@ fn keep_copy(place: &Place, file: &File, to: &Path) -> io::Result<Kept> {
 
 type Keep = fn(&Place, &File, &Path) -> io::Result<Kept>;
 
+/// Lets go of the lock that keeps others from writing to a copied file, as
+/// nothing but a test does, so that a change can reach it.
+fn let_go(kept: &Kept) {
+    #[cfg(windows)]
+    if let Some(file) = kept
+        .locked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        super::win::unlock(&file).expect("unlocked");
+    }
+    #[cfg(not(windows))]
+    let _ = kept;
+}
+
 /// Both ways to keep a file: a hard link, and the copy a filesystem without
 /// hard links gets.
 const KEEPERS: [Keep; 2] = [Place::keep, keep_copy];
@@ -405,6 +421,8 @@ fn a_file_that_changed_since_it_was_copied_is_not_replaced() {
     for (round, changes) in [true, false].into_iter().enumerate() {
         let file = old(&place);
         let kept = keep_copy(&place, &file, &dir.at(&format!("kept-{round}"))).expect("keep");
+        // So that the file can be changed at all.
+        let_go(&kept);
         let staged = staged(&dir, &place);
         if changes {
             let modified = file.metadata().expect("meta").modified().expect("modified");
@@ -986,6 +1004,8 @@ fn a_copy_is_compared_by_content_not_by_length_and_time() {
     let place = dir.place();
     let file = old(&place);
     let kept = keep_copy(&place, &file, &dir.at("kept")).expect("keep");
+    // So that the file can be changed at all.
+    let_go(&kept);
     let staged = staged(&dir, &place);
     let modified = file.metadata().expect("meta").modified().expect("modified");
     {
@@ -1016,6 +1036,8 @@ fn a_copy_changed_through_an_open_handle_is_not_replaced() {
     let place = dir.place();
     let file = old(&place);
     let kept = keep_copy(&place, &file, &dir.at("kept")).expect("keep");
+    // So that the file can be changed at all.
+    let_go(&kept);
     let staged = staged(&dir, &place);
     let writer = OpenOptions::new()
         .write(true)
@@ -1086,4 +1108,83 @@ fn a_file_open_without_sharing_deletion_is_refused_when_opened() {
     place.swap(&staged, Some((file, &kept))).expect("swap");
     assert_eq!(dir.read("name"), b"new");
     assert_eq!(dir.read("kept"), b"one");
+}
+
+/// Sets or clears the read-only attribute of `path`.
+#[cfg(windows)]
+fn set_read_only(path: &Path, on: bool) {
+    let mut permissions = std::fs::metadata(path).expect("meta").permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(on);
+    std::fs::set_permissions(path, permissions).expect("permissions");
+}
+
+/// Where the file is copied, no other handle can write to it from before the
+/// copy is made until it is replaced, so nothing written meanwhile is lost;
+/// dropped unswapped, the copy lets it go again.
+#[cfg(windows)]
+#[test]
+fn a_copied_file_cannot_be_written_elsewhere_until_it_is_replaced() {
+    let dir = Dir::new("copy-locked");
+    let place = dir.place();
+    let file = old(&place);
+    let writer = OpenOptions::new()
+        .write(true)
+        .open(dir.at("name"))
+        .expect("writer");
+    let kept = keep_copy(&place, &file, &dir.at("kept")).expect("keep");
+    assert!((&writer).write_all(b"Z").is_err(), "written while kept");
+    let staged = staged(&dir, &place);
+    place.swap(&staged, Some((file, &kept))).expect("swap");
+    assert_eq!(dir.read("kept"), b"one");
+    assert_eq!(dir.read("name"), b"new");
+    drop(kept);
+    // Not swapped: the old file can be written again.
+    let file = old(&place);
+    let kept = keep_copy(&place, &file, &dir.at("kept-2")).expect("keep");
+    let writer = OpenOptions::new()
+        .write(true)
+        .open(dir.at("name"))
+        .expect("writer");
+    assert!((&writer).write_all(b"N").is_err(), "written while kept");
+    drop(kept);
+    (&writer).write_all(b"N").expect("written once let go");
+}
+
+/// A file made read-only after it was opened to be replaced is replaced all
+/// the same.
+#[cfg(windows)]
+#[test]
+fn a_file_made_read_only_after_it_was_opened_is_replaced() {
+    for keep in KEEPERS {
+        let dir = Dir::new("read-only-later");
+        let place = dir.place();
+        let file = old(&place);
+        let kept = keep(&place, &file, &dir.at("kept")).expect("keep");
+        let staged = staged(&dir, &place);
+        set_read_only(&dir.at("name"), true);
+        place.swap(&staged, Some((file, &kept))).expect("swap");
+        assert_eq!(dir.read("name"), b"new");
+        assert_eq!(dir.read("kept"), b"one");
+        set_read_only(&dir.at("kept"), false);
+    }
+}
+
+/// A kept name of a file made read-only meanwhile is taken away again, and
+/// so is a staged file.
+#[cfg(windows)]
+#[test]
+fn a_read_only_file_loses_its_spare_names() {
+    let dir = Dir::new("read-only-spare");
+    let place = dir.place();
+    let file = old(&place);
+    let kept = place.keep(&file, &dir.at("kept")).expect("keep");
+    set_read_only(&dir.at("name"), true);
+    kept.try_remove_spare().expect("taken away");
+    let staged = staged(&dir, &place);
+    set_read_only(&dir.at("staged"), true);
+    staged.try_discard().expect("discarded");
+    set_read_only(&dir.at("name"), false);
+    assert_eq!(dir.names(), ["name"]);
+    assert_eq!(dir.read("name"), b"one");
 }

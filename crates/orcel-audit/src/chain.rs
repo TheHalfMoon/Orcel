@@ -38,7 +38,9 @@
 //! file's own (a short 8.3 name, whose lock would be another file), and a
 //! file that cannot be opened to be flushed and replaced (a read-only one, or
 //! one that another program has open without sharing it for writing and
-//! deletion). [`prepare_reset`] does every step of a reset but writing the
+//! deletion). A chain or lock in a cloud-synced folder whose files carry
+//! reparse tags (online-only or synced placeholders) is refused too.
+//! [`prepare_reset`] does every step of a reset but writing the
 //! new file's opening record and the rename, so that what would fail fails
 //! before the reset is asked for. A link at the lock's path is refused by
 //! writers too.
@@ -810,24 +812,43 @@ fn process_turn(lock_path: &Path) -> &'static Mutex<()> {
 }
 
 /// The chain's lock: this process's turn, then the file's OS lock, waiting
-/// up to [`LOCK_WAIT`] for other processes; released when dropped,
-/// including when the process dies.
+/// up to [`LOCK_WAIT`] for both together; released when dropped, including
+/// when the process dies. On Windows the lock file is open to nobody who
+/// would delete or rename it meanwhile, so no other lock file can take its
+/// name while it is held.
 struct Held {
     file: File,
     _turn: MutexGuard<'static, ()>,
 }
 
 fn lock(lock_path: &Path) -> Result<Held, ChainError> {
-    let turn = process_turn(lock_path)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let file = os_lock(lock_path)?;
+    let deadline = Instant::now() + LOCK_WAIT;
+    let turns = process_turn(lock_path);
+    let turn = loop {
+        match turns.try_lock() {
+            Ok(turn) => break turn,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return Err(ChainError::Busy),
+        }
+    };
+    let file = os_lock(lock_path, deadline)?;
     Ok(Held { file, _turn: turn })
 }
-fn os_lock(lock_path: &Path) -> Result<File, ChainError> {
-    let file = open_itself(crate::open_options().read(true), lock_path)
+
+fn os_lock(lock_path: &Path, deadline: Instant) -> Result<File, ChainError> {
+    let mut options = crate::open_options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        // FILE_SHARE_READ | FILE_SHARE_WRITE: not FILE_SHARE_DELETE.
+        const READ_AND_WRITE: u32 = 0x1 | 0x2;
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, READ_AND_WRITE);
+    }
+    let file = open_itself(&mut options, lock_path)
         .map_err(|error| io_error("open the chain lock", error))?;
-    let deadline = Instant::now() + LOCK_WAIT;
     loop {
         match fs4::FileExt::try_lock(&file) {
             Ok(()) => return Ok(file),
@@ -1071,7 +1092,7 @@ struct Ready {
     /// The old file, open to be replaced.
     old: Option<File>,
     kept: Option<(String, Kept)>,
-    staged: Option<Staged>,
+    staged: Option<(String, Staged)>,
     /// The opening record's `moved_aside`.
     moved: Option<Value>,
 }
@@ -1082,16 +1103,44 @@ impl Ready {
         self.staged = None;
         self.kept.take().map(|(name, _)| name)
     }
+
+    /// Takes the names made ready away again. Returns what could not be
+    /// taken away, if anything, to be told.
+    fn undo(&mut self) -> Option<String> {
+        let mut left = Vec::new();
+        if let Some((name, staged)) = self.staged.take() {
+            if let Err(error) = staged.try_discard() {
+                left.push(format!("{name} ({error})"));
+            }
+        }
+        // Closed first, so that nothing of ours keeps the kept name.
+        self.old = None;
+        if let Some((name, kept)) = self.kept.take() {
+            if let Err(error) = kept.try_remove_spare() {
+                left.push(format!("{name} ({error})"));
+            }
+        }
+        (!left.is_empty()).then(|| {
+            format!(
+                "these names made ready beside the chain could not be removed again, and can be \
+                 deleted (the chain itself is unchanged): {}",
+                left.join(", ")
+            )
+        })
+    }
+
+    /// `error`, telling also what [`Self::undo`] left.
+    fn undone(mut self, error: ChainError) -> ChainError {
+        match self.undo() {
+            Some(left) => ChainError::Io(format!("{error}; {left}")),
+            None => error,
+        }
+    }
 }
 
 impl Drop for Ready {
     fn drop(&mut self) {
-        if let Some(staged) = self.staged.take() {
-            staged.discard();
-        }
-        if let Some((_, kept)) = self.kept.take() {
-            kept.remove_spare();
-        }
+        let _ = self.undo();
     }
 }
 
@@ -1115,10 +1164,16 @@ fn prepare(place: &Place, path: &Path, old: Option<Old>) -> Result<Ready, ChainE
         ready.kept = Some((name, kept));
         ready.old = Some(old.file);
     }
-    step("kept").map_err(|error| io_error(ACTION, error))?;
-    let (_, staged) = keep_aside(path, "recovering-", ACTION, |to| place.stage(to))?;
-    ready.staged = Some(staged);
-    Ok(ready)
+    let staged = step("kept")
+        .map_err(|error| io_error(ACTION, error))
+        .and_then(|()| keep_aside(path, "recovering-", ACTION, |to| place.stage(to)));
+    match staged {
+        Ok(staged) => {
+            ready.staged = Some(staged);
+            Ok(ready)
+        }
+        Err(error) => Err(ready.undone(error)),
+    }
 }
 
 /// Writes the new file's opening record into what [`prepare`] made ready and
@@ -1149,8 +1204,7 @@ fn finish(
                 "{IN_PLACE} is not there now ({error}); {NEXT}"
             )))
         }
-        // Dropping `ready` takes its names away.
-        Err((error, false)) => Err(error),
+        Err((error, false)) => Err(ready.undone(error)),
     }
 }
 
@@ -1167,7 +1221,7 @@ fn write_and_swap(
     let (event, line) = event_line(draft, 0, head).map_err(|error| (error, false))?;
     let old = ready.old.take();
     let kept = ready.kept.as_ref().map(|(_, kept)| kept);
-    let Some(staged) = ready.staged.as_mut() else {
+    let Some((_, staged)) = ready.staged.as_mut() else {
         return Err((io_error(ACTION, io::ErrorKind::NotFound.into()), false));
     };
     let swapped = staged
@@ -1989,6 +2043,22 @@ impl ResetReady {
         };
         let (moved_to, file_id) = finish(&place, &path, ready, opening)?;
         Ok(ResetOpened { moved_to, file_id })
+    }
+
+    /// Gives the reset up (it was not asked for, or refused): takes the
+    /// names made ready away again. An error tells which could not be.
+    pub fn abandon(self) -> Result<(), ChainError> {
+        let Self {
+            mut ready,
+            place,
+            _lock,
+            ..
+        } = self;
+        let left = ready.undo();
+        drop(ready);
+        drop(_lock);
+        drop(place);
+        left.map_or(Ok(()), |left| Err(ChainError::Io(left)))
     }
 }
 

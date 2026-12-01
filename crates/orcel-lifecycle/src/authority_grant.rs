@@ -567,8 +567,10 @@ pub fn opening_anchor(opened: &Value) -> Result<orcel_contracts::event::AnchorRe
 /// name, the new one created beside it); `reset` asks the service (or finds
 /// that it did reset already) only once that worked. The chain's lock is
 /// held meanwhile, so writers that still run wait, then refuse. If `reset`
-/// fails, the prepared names are taken away again; if it answers, only
-/// writing the opening record and one rename are left.
+/// fails, the prepared names are taken away again (any that cannot be are
+/// named in the error); if it answers, only writing the opening record and
+/// one rename are left. Should those fail, the chain is as it was and a
+/// second run, which finds the reset the service already made, opens it.
 pub fn reset_chain(
     chain: &std::path::Path,
     reset: impl FnOnce() -> Result<Value, LifecycleError>,
@@ -576,8 +578,27 @@ pub fn reset_chain(
     let ready = orcel_audit::prepare_reset(chain, orcel_audit::ORCELD_LOG).map_err(|error| {
         LifecycleError::state(format!("nothing was reset or asked for: {error}"))
     })?;
-    let status = reset()?;
-    let opened = open_ready_chain(chain, ready, &status)?;
+    let status = match reset() {
+        Ok(status) => status,
+        Err(mut error) => {
+            if let Err(left) = ready.abandon() {
+                error.message = format!("{}; {left}", error.message);
+            }
+            return Err(error);
+        }
+    };
+    let opened = open_ready_chain(chain, ready, &status).map_err(|mut error| {
+        if reset_of(&status).is_ok() {
+            error.message = format!(
+                "the authority service reset its anchor, but opening the new chain file failed: \
+                 {}. Unless that says the new file was put in place, the old chain is \
+                 unchanged: fix the cause, then run `orcel audit reset-anchor` again, which \
+                 finds the reset and opens the file",
+                error.message
+            );
+        }
+        error
+    })?;
     Ok((status, opened))
 }
 
@@ -609,7 +630,15 @@ fn open_ready_chain(
     ready: orcel_audit::ResetReady,
     status: &Value,
 ) -> Result<Value, LifecycleError> {
-    let reset = reset_of(status)?;
+    let reset = match reset_of(status) {
+        Ok(reset) => reset,
+        Err(mut error) => {
+            if let Err(left) = ready.abandon() {
+                error.message = format!("{}; {left}", error.message);
+            }
+            return Err(error);
+        }
+    };
     let opened = ready
         .open(reset.clone())
         .map_err(|error| LifecycleError::state(error.to_string()))?;
@@ -1148,22 +1177,77 @@ mod reset_chain_tests {
         let dir = sandbox("acl");
         let chain = chain_in(&dir, "audit-chain.jsonl");
         let before = names(&dir);
-        let icacls = |args: &[&str]| {
-            std::process::Command::new("icacls")
-                .arg(&dir)
-                .args(args)
-                .stdout(std::process::Stdio::null())
-                .status()
-                .expect("icacls")
-                .success()
-        };
-        assert!(icacls(&["/deny", "*S-1-1-0:(WD)"]));
+        let no_new_names = NoNewNames::on(&dir);
         let bytes = std::fs::read(&chain).ok();
         let (asked, failed) = reset_with(&chain, Ok(status()));
-        assert!(icacls(&["/remove:d", "*S-1-1-0"]));
+        drop(no_new_names);
         assert!(!asked && failed.is_some(), "{asked} {failed:?}");
         assert_eq!(names(&dir), before);
         assert_eq!(std::fs::read(&chain).ok(), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Denies everyone adding files to `dir` (the test's own folder) until
+    /// dropped, also when an assertion fails meanwhile.
+    #[cfg(windows)]
+    struct NoNewNames(std::path::PathBuf);
+
+    #[cfg(windows)]
+    impl NoNewNames {
+        fn on(dir: &std::path::Path) -> Self {
+            let guard = Self(dir.to_path_buf());
+            assert!(guard.icacls(&["/deny", "*S-1-1-0:(WD)"]), "deny new names");
+            guard
+        }
+
+        fn icacls(&self, args: &[&str]) -> bool {
+            std::process::Command::new("icacls")
+                .arg(&self.0)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for NoNewNames {
+        fn drop(&mut self) {
+            let _ = self.icacls(&["/remove:d", "*S-1-1-0"]);
+        }
+    }
+
+    /// When the last step fails after the service answered (here the folder
+    /// stops taking new names meanwhile), the chain stays as it was, the
+    /// error says to run the reset again, and a second run, finding the
+    /// reset the service already made, opens the new file.
+    #[cfg(windows)]
+    #[test]
+    fn a_reset_that_fails_after_the_answer_finishes_when_run_again() {
+        let dir = sandbox("resume");
+        let chain = chain_in(&dir, "audit-chain.jsonl");
+        let before = names(&dir);
+        let bytes = std::fs::read(&chain).expect("chain");
+        let closed = std::cell::RefCell::new(None);
+        let first = reset_chain(&chain, || {
+            *closed.borrow_mut() = Some(NoNewNames::on(&dir));
+            Ok(status())
+        });
+        drop(closed.take());
+        let error = first.expect_err("the folder took no new names").message;
+        assert!(
+            error.contains("run `orcel audit reset-anchor` again"),
+            "{error}"
+        );
+        assert_eq!(names(&dir), before);
+        assert_eq!(std::fs::read(&chain).expect("chain"), bytes);
+        // The rerun: the service already reports the reset.
+        let (told, opened) = reset_chain(&chain, || Ok(status())).expect("resumed");
+        assert_eq!(told, status());
+        let kept = opened["abandoned_file_kept_as"].as_str().expect("kept");
+        assert_eq!(std::fs::read(dir.join(kept)).expect("kept"), bytes);
+        let report = orcel_audit::verify_file(&chain).expect("verify");
+        assert_eq!(report.verdict, orcel_audit::Verdict::ResetByOwner);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

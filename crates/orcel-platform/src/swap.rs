@@ -50,6 +50,25 @@ pub struct Kept {
     linked: Option<Identity>,
     /// The copy, if this is a copy of the file.
     copied: Option<Copied>,
+    /// For a copy, on Windows: a handle of the old file, whose bytes are
+    /// locked against writing from before the copy is made until
+    /// they are replaced or this is dropped.
+    #[cfg(windows)]
+    locked: std::sync::Mutex<Option<File>>,
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(file) = self
+            .locked
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = win::unlock(&file);
+        }
+    }
 }
 
 /// A copy [`Place::keep`] made, and what it holds.
@@ -228,6 +247,8 @@ impl Place {
             to: to.to_path_buf(),
             linked: None,
             copied: None,
+            #[cfg(windows)]
+            locked: std::sync::Mutex::new(None),
         };
         let flushed = match link(file, &self.path, to) {
             Ok(()) => {
@@ -237,6 +258,16 @@ impl Place {
                 is_at(file, to).and_then(|()| flush(file))
             }
             Err(error) if hard_links_unsupported(&error) => {
+                // No other handle may change the file from before it is
+                // copied until it is replaced.
+                #[cfg(windows)]
+                {
+                    let locked = win::lock(file)?;
+                    *kept
+                        .locked
+                        .get_mut()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(locked);
+                }
                 kept.copied = Some(self.copy(file, to, || {})?);
                 Ok(())
             }
@@ -340,26 +371,32 @@ impl Place {
 
     fn rename(&self, staged: &Staged, old: Option<(File, &Kept)>) -> io::Result<()> {
         let replace = old.is_some();
-        let old = match old {
-            Some((old, kept)) => {
-                is_at(&old, &self.path)?;
-                kept.holds(&old)?;
-                Some(old)
-            }
-            None => None,
-        };
+        let mut open = Vec::new();
+        if let Some((old, kept)) = old {
+            is_at(&old, &self.path)?;
+            kept.holds(&old)?;
+            #[cfg(windows)]
+            open.extend(
+                kept.locked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take(),
+            );
+            open.push(old);
+        }
         #[cfg(windows)]
         {
             // The old file stays open (and, opened to be deleted, open to
-            // nobody who does not share it for deletion) while it is
-            // replaced, where the filesystem can do that.
-            win::rename(&staged.file, &self.path, replace, old)
+            // nobody who does not share it for deletion, and, if it was
+            // copied, locked) while it is replaced, where the filesystem can
+            // do that.
+            win::rename(&staged.file, &self.path, replace, open)
         }
         #[cfg(not(windows))]
         {
             // Closed before it is replaced, as not every filesystem replaces
             // an open file.
-            drop(old);
+            drop(open);
             is_at(&staged.file, &staged.path)?;
             if replace {
                 std::fs::rename(&staged.path, &self.path)
@@ -391,11 +428,21 @@ impl Staged {
 
     /// Deletes the file, and nothing that took its name.
     pub fn discard(self) {
+        let _ = self.try_discard();
+    }
+
+    /// [`Self::discard`], with the error if the file could not be deleted.
+    pub fn try_discard(self) -> io::Result<()> {
         #[cfg(windows)]
-        let _ = win::delete(&self.file);
+        {
+            win::delete(&self.file)
+        }
         #[cfg(not(windows))]
-        if is_at(&self.file, &self.path).is_ok() {
-            let _ = std::fs::remove_file(&self.path);
+        {
+            if is_at(&self.file, &self.path).is_ok() {
+                std::fs::remove_file(&self.path)?;
+            }
+            Ok(())
         }
     }
 }
@@ -410,28 +457,51 @@ impl Kept {
         if kept.is_none() || identity_at(&self.to).ok() != kept {
             return Err(io::Error::other("another file took the kept name"));
         }
-        match &self.copied {
-            Some(copied) if self.linked.is_none() && content(old)? != copied.content => {
-                Err(io::Error::other("the file changed since it was copied"))
-            }
-            _ => Ok(()),
+        let Some(copied) = self.copied.as_ref().filter(|_| self.linked.is_none()) else {
+            return Ok(());
+        };
+        // Where nothing locks it (on Unix), a change while it is read shows
+        // in its length or last write.
+        let before = stamp(old)?;
+        let now = content(old)?;
+        if now != copied.content || stamp(old)? != before {
+            return Err(io::Error::other("the file changed since it was copied"));
         }
+        Ok(())
     }
 
     /// Takes the kept name away again, unless it may be the file's only one:
     /// it stays when the file is no longer at the place, and so does a copy,
     /// which cannot be told from the only one.
     pub fn remove_spare(self) {
-        let Some(file) = self.linked else { return };
+        let _ = self.try_remove_spare();
+    }
+
+    /// [`Self::remove_spare`], with the error if the kept name should have
+    /// been taken away and could not be.
+    pub fn try_remove_spare(self) -> io::Result<()> {
+        let Some(file) = self.linked else {
+            return Ok(());
+        };
         if identity_at(&self.from).ok() != Some(file) {
-            return;
+            return Ok(());
         }
         #[cfg(windows)]
-        let _ = win::delete_if(&self.to, file);
-        #[cfg(not(windows))]
-        if identity_at(&self.to).ok() == Some(file) {
-            let _ = std::fs::remove_file(&self.to);
+        {
+            win::delete_if(&self.to, file)
         }
+        #[cfg(not(windows))]
+        {
+            if identity_at(&self.to).ok() == Some(file) {
+                std::fs::remove_file(&self.to)?;
+            }
+            Ok(())
+        }
+    }
+
+    /// The kept name.
+    pub fn name(&self) -> &Path {
+        &self.to
     }
 }
 
@@ -571,23 +641,27 @@ mod win {
     use windows::core::PCWSTR;
     use windows::Wdk::Storage::FileSystem::{
         FileLinkInformation, FileRenameInformation, FileRenameInformationEx, NtSetInformationFile,
-        FILE_INFORMATION_CLASS, FILE_RENAME_INFORMATION, FILE_RENAME_POSIX_SEMANTICS,
-        FILE_RENAME_REPLACE_IF_EXISTS,
+        FILE_INFORMATION_CLASS, FILE_RENAME_IGNORE_READONLY_ATTRIBUTE, FILE_RENAME_INFORMATION,
+        FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS,
     };
     use windows::Win32::Foundation::{
         RtlNtStatusToDosError, BOOLEAN, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
         ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION, HANDLE,
     };
     use windows::Win32::Storage::FileSystem::{
-        FileDispositionInfo, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        GetFinalPathNameByHandleW, GetLongPathNameW, SetFileInformationByHandle,
-        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+        FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetLongPathNameW, LockFileEx,
+        SetFileInformationByHandle, UnlockFileEx, BY_HANDLE_FILE_INFORMATION, DELETE,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH,
         FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_LIST_DIRECTORY,
         FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        GETFINALPATHNAMEBYHANDLE_FLAGS, VOLUME_NAME_DOS,
+        FILE_WRITE_ATTRIBUTES, GETFINALPATHNAMEBYHANDLE_FLAGS, LOCKFILE_FAIL_IMMEDIATELY,
+        VOLUME_NAME_DOS,
     };
-    use windows::Win32::System::IO::IO_STATUS_BLOCK;
+    use windows::Win32::System::IO::{IO_STATUS_BLOCK, OVERLAPPED};
 
     /// No path is longer than this, NUL included.
     const MAX_PATH_UNITS: usize = 0x8000;
@@ -601,6 +675,47 @@ mod win {
         options
             .access_mode(FILE_GENERIC_WRITE.0 | FILE_READ_ATTRIBUTES.0 | DELETE.0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_WRITE_THROUGH.0);
+    }
+
+    /// Locks all bytes of `file` against writing through any handle (its own
+    /// included; reading stays open), at once or not at all. Returns a handle
+    /// with which [`unlock`] lets them go.
+    pub(super) fn lock(file: &File) -> io::Result<File> {
+        let mut overlapped = OVERLAPPED::default();
+        // SAFETY: the handle is open for the call, as `file` outlives it;
+        // `overlapped` (offset 0) outlives the call, which does not wait.
+        unsafe {
+            LockFileEx(
+                HANDLE(file.as_raw_handle()),
+                LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut overlapped,
+            )
+        }
+        .map_err(|error| {
+            io::Error::other(format!(
+                "it cannot be locked while it is copied: {}",
+                windows_error(error)
+            ))
+        })?;
+        file.try_clone()
+    }
+
+    pub(super) fn unlock(file: &File) -> io::Result<()> {
+        let mut overlapped = OVERLAPPED::default();
+        // SAFETY: as in `lock`.
+        unsafe {
+            UnlockFileEx(
+                HANDLE(file.as_raw_handle()),
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut overlapped,
+            )
+        }
+        .map_err(windows_error)
     }
 
     /// For the old file: it is read, flushed and replaced (which deletes it).
@@ -798,23 +913,19 @@ mod win {
     /// Renames `file` to the name of `to` in its own directory. `old`, the
     /// file at `to` if it is replaced, is closed only where the filesystem
     /// cannot replace an open file.
-    pub(super) fn rename(
-        file: &File,
-        to: &Path,
-        replace: bool,
-        old: Option<File>,
-    ) -> io::Result<()> {
+    pub(super) fn rename(file: &File, to: &Path, replace: bool, open: Vec<File>) -> io::Result<()> {
         let replace = if replace {
             FILE_RENAME_REPLACE_IF_EXISTS
         } else {
             0
         };
-        // With these semantics also while others have the file at `to` open.
-        let flags = replace | FILE_RENAME_POSIX_SEMANTICS;
+        // With these semantics also while others have the file at `to` open,
+        // and also when it was made read-only meanwhile.
+        let flags = replace | FILE_RENAME_POSIX_SEMANTICS | FILE_RENAME_IGNORE_READONLY_ATTRIBUTE;
         match set_name(file, FileRenameInformationEx, flags, to) {
             // A filesystem without them.
             Err(error) if unsupported(&error) => {
-                drop(old);
+                drop(open);
                 set_name(file, FileRenameInformation, replace, to)
             }
             done => done,
@@ -878,8 +989,36 @@ mod win {
         Err(io::Error::from_raw_os_error(code as i32))
     }
 
-    /// Deletes the name `file`, opened to be deleted, was opened at.
+    /// Deletes the name `file`, opened to be deleted and to write its
+    /// attributes, was opened at: at once, also while others have the file
+    /// open or mapped, and also when it is read-only, where the filesystem
+    /// can do that.
     pub(super) fn delete(file: &File) -> io::Result<()> {
+        let info = FILE_DISPOSITION_INFO_EX {
+            Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
+                FILE_DISPOSITION_FLAG_DELETE.0
+                    | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
+                    | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
+            ),
+        };
+        // SAFETY: the handle is open for the call, as `file` outlives it, and
+        // `info` is one FILE_DISPOSITION_INFO_EX.
+        let done = unsafe {
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileDispositionInfoEx,
+                std::ptr::from_ref(&info).cast(),
+                size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+            )
+        }
+        .map_err(windows_error);
+        match done {
+            Err(error) if unsupported(&error) => delete_plainly(file),
+            done => done,
+        }
+    }
+
+    fn delete_plainly(file: &File) -> io::Result<()> {
         let info = FILE_DISPOSITION_INFO {
             DeleteFile: BOOLEAN::from(true),
         };
@@ -898,7 +1037,7 @@ mod win {
 
     /// Deletes the name `path` if it is one of the file `wanted`.
     pub(super) fn delete_if(path: &Path, wanted: Identity) -> io::Result<()> {
-        let file = open_to_compare(path, DELETE.0)?;
+        let file = open_to_compare(path, DELETE.0 | FILE_WRITE_ATTRIBUTES.0)?;
         if identity(&file)? == wanted {
             delete(&file)?;
         }
