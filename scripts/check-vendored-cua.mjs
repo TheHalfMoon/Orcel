@@ -182,6 +182,15 @@ function mktree(files) {
 }
 
 /**
+ * The mode a patched file must have now: `patched_mode` when recorded,
+ * otherwise its upstream mode, otherwise 100644. The upstream mode is what the
+ * rebuilt tree uses, so without this check a mode change would go unseen.
+ */
+export function expectedPatchedMode(patched) {
+  return patched.patched_mode ?? patched.upstream_mode ?? "100644";
+}
+
+/**
  * XP-08: puts the recorded upstream blob back for every patched fixture file,
  * so the tree rebuilt from `files` (relative path -> { mode, sha }, mutated)
  * can still be compared with the pinned upstream tree. Same rules as a patched
@@ -189,7 +198,17 @@ function mktree(files) {
  * recorded `patched_blob_sha`, and be named in the tree's notes. A fixture
  * file that differs from upstream and is not listed still fails the tree check.
  */
-export function applyFixturePatches({ prefix, files, patchedFiles = [], notes, notesName, own = new Set(), errors }) {
+export function applyFixturePatches({
+  prefix,
+  files,
+  patchedFiles = [],
+  notes,
+  notesName,
+  own = new Set(),
+  removedFiles = [],
+  errors,
+}) {
+  const removedPaths = new Set(removedFiles.map((file) => file.path));
   const seen = new Set();
   for (const patched of patchedFiles) {
     const full = `${prefix}${patched.path}`;
@@ -201,6 +220,10 @@ export function applyFixturePatches({ prefix, files, patchedFiles = [], notes, n
     const entry = files.get(patched.path);
     if (own.has(patched.path)) {
       errors.push(`${full}: patched file cannot also be Orcel-owned`);
+      continue;
+    }
+    if (removedPaths.has(patched.path)) {
+      errors.push(`${full}: patched file cannot also be listed as removed`);
       continue;
     }
     if (!entry) {
@@ -225,8 +248,11 @@ export function applyFixturePatches({ prefix, files, patchedFiles = [], notes, n
     if (!notes.includes(patched.path)) {
       errors.push(`${full}: patched but not named in ${notesName}`);
     }
+    if (entry.mode !== expectedPatchedMode(patched)) {
+      errors.push(`${full}: mode ${entry.mode} is not the recorded mode ${expectedPatchedMode(patched)}`);
+    }
     entry.sha = patched.upstream_blob_sha;
-    entry.mode = patched.upstream_mode ?? entry.mode;
+    entry.mode = patched.upstream_mode ?? "100644";
   }
 }
 
@@ -332,6 +358,10 @@ export async function check({ upstream = false, anchor = "origin/main", requireA
     for (const patched of crate.patched_files ?? []) {
       const entry = files.get(patched.path);
       const full = `${prefix}${patched.path}`;
+      if (removed.has(patched.path) || (crate.added_files ?? []).some((added) => added.path === patched.path)) {
+        errors.push(`${full}: patched file cannot also be listed as removed or added`);
+        continue;
+      }
       if (!entry) {
         errors.push(`${full}: listed as patched but absent`);
         continue;
@@ -350,8 +380,11 @@ export async function check({ upstream = false, anchor = "origin/main", requireA
       if (!patches.includes(`${crate.name}/${patched.path}`)) {
         errors.push(`${full}: patched but not named in PATCHES.md`);
       }
+      if (entry.mode !== expectedPatchedMode(patched)) {
+        errors.push(`${full}: mode ${entry.mode} is not the recorded mode ${expectedPatchedMode(patched)}`);
+      }
       entry.sha = patched.upstream_blob_sha;
-      entry.mode = patched.upstream_mode ?? entry.mode;
+      entry.mode = patched.upstream_mode ?? "100644";
     }
     const tree = files.size ? mktree(files) : "(empty)";
     if (tree !== crate.tree_sha) {
@@ -407,6 +440,7 @@ export async function check({ upstream = false, anchor = "origin/main", requireA
       notes,
       notesName: tree.notes,
       own,
+      removedFiles: tree.removed_files,
       errors,
     });
     // The MIT notice travels with the copy: the license is upstream's blob.
