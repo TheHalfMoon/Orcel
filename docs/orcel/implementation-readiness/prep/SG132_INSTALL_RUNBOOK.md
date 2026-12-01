@@ -403,14 +403,17 @@ First try to keep the trail:
    volume without hard links the old file is locked against writing from before it is copied until it is
    replaced, but its length can still be changed, and a program that mapped it for writing before can still
    change it; the reset then finds the change and refuses. A program running as you can also make a writer,
-   or the reset while it is made ready, wait without limit, by holding an opportunistic lock on the chain or
-   its lock file and never letting it go; stop it to go on. The chain's lock stays held while the Orcel Authority box is
+   the reset while it is made ready, the rename that ends it, or the deletes that take its names away
+   again after a failure, wait without limit, by holding an
+   opportunistic lock on the chain or its lock file and never letting it go; stop it to go on. The chain's lock stays held while the Orcel Authority box is
    open (up to about 7 minutes), so an Orcel client still running waits about 10 seconds and then refuses
    with busy. That wait is bounded within one process too, so under heavy contention a writer queued behind
-   others in the same orceld can also get busy. The lock belongs to the chain's path: a second name of the chain file
-   made outside Orcel (a hard link in another folder) has a lock of its own, so a writer given that name is
-   not held back by the reset, and its records go into the file being replaced. Do not link the chain file
-   elsewhere. Once the service has answered, only writing the new file's first
+   others in the same orceld can also get busy. The lock belongs to the chain's path, so a writer refuses a
+   chain file that has a name in another folder (a hard link made outside Orcel, which would have a lock of
+   its own): every record is refused until that name is deleted (`fsutil hardlink list` shows the names). A
+   writer also refuses the chain's short 8.3 name when it starts. Names beside the chain, such as a kept
+   `quarantine-reset-*` name, are no reason to refuse. Do not link the chain file elsewhere. Once the
+   service has answered, only writing the new file's first
    record and one rename are left. If that fails (the folder's rights changed meanwhile, say), the old chain
    is unchanged: fix the cause and run the reset again, which finds the reset the service already made and
    opens the file. If either operation says the new file was put in place but something failed after that,
@@ -465,7 +468,7 @@ Only when the file the service holds anchors of is gone for good, reset the anch
    when it is proven redundant: another hard link of the chain file or of a file you keep (`fsutil hardlink
    list <name>` lists both names), or byte for byte the same as one you keep (`fc.exe /b`: in PowerShell `fc`
    alone is another command). A second name of the chain file blocks the migration wherever on the drive it is
-   moved, so that one, proven, is deleted.
+   moved, and in another folder it also stops orceld from writing, so that one, proven, is deleted.
 7. Once `orceld audit-verify`, with the authority service running, exits 8, start your client again. It
    reports `reset_by_owner` (exit code 8), never a silent `intact`, and names the reset record; the next
    anchors the service holds are of the new file. The abandoned file stays refused by id.

@@ -1904,3 +1904,235 @@ mod held_state {
         }
     }
 }
+
+/// Changes the old file "name" (kept as a copy) in place, keeping its
+/// length.
+fn change_old(dir: &Dir) {
+    let writer = OpenOptions::new()
+        .write(true)
+        .open(dir.at("name"))
+        .expect("writer");
+    (&writer).write_all(b"ONE").expect("same length");
+    writer.sync_all().expect("sync");
+}
+
+/// An old file changed after it was copied is told even when a check that
+/// used to run before its comparison refuses the swap too: the copy is
+/// never called spare while the old file differs.
+#[test]
+fn a_changed_old_file_is_told_whatever_else_refuses_the_swap() {
+    let dir = Dir::new("changed-first");
+    let place = dir.place();
+    let file = old(&place);
+    let kept = keep_copy(&place, &file, &dir.at("kept")).expect("keep");
+    let_go(&kept);
+    let mut staged = staged(&dir, &place);
+    // The new file is not as it was written, which is checked first.
+    staged.file.write_all(b"more").expect("more");
+    change_old(&dir);
+    let error = place
+        .swap(&staged, Some((file, &kept)))
+        .expect_err("swapped");
+    assert!(!error.landed);
+    assert!(error.changed, "{}", error.error);
+    assert!(kept.changed());
+    assert!(found_changed(&error.error), "{}", error.error);
+    staged.discard();
+    let left = kept.try_remove_spare().expect_err("the copy stays");
+    assert!(found_changed(&left), "{left}");
+    assert!(left.to_string().contains("keep it"), "{left}");
+    assert!(!left.to_string().contains("can be deleted"), "{left}");
+    assert_eq!(dir.read("kept"), b"one");
+}
+
+/// Without a swap, a copy is still compared with the old file before it is
+/// called spare: changed, it is to be kept; unchanged, it can be deleted.
+/// A copy of a file no longer at its place may be the only one.
+#[test]
+fn a_copy_is_compared_before_it_is_called_spare() {
+    for case in ["same", "changed", "gone"] {
+        let dir = Dir::new("copy-spare");
+        let place = dir.place();
+        let file = old(&place);
+        let kept = keep_copy(&place, &file, &dir.at("kept")).expect("keep");
+        let_go(&kept);
+        drop(file);
+        match case {
+            "changed" => change_old(&dir),
+            "gone" => std::fs::remove_file(dir.at("name")).expect("gone"),
+            _ => {}
+        }
+        let left = kept.try_remove_spare().expect_err("the copy stays");
+        // Only a change found is told as one, by the error's type.
+        assert_eq!(found_changed(&left), case == "changed", "{case}: {left}");
+        let left = left.to_string();
+        let spare = case == "same";
+        assert_eq!(left.contains("keep it"), !spare, "{case}: {left}");
+        assert_eq!(left.contains("can be deleted"), spare, "{case}: {left}");
+        assert_eq!(dir.read("kept"), b"one", "{case}");
+    }
+}
+
+/// A failed swap of an old file that did not change does not say it did.
+#[test]
+fn a_swap_refused_for_another_reason_is_not_told_as_changed() {
+    let dir = Dir::new("not-changed");
+    let place = dir.place();
+    let file = old(&place);
+    let kept = keep_copy(&place, &file, &dir.at("kept")).expect("keep");
+    let mut staged = staged(&dir, &place);
+    staged.file.write_all(b"more").expect("more");
+    let error = place
+        .swap(&staged, Some((file, &kept)))
+        .expect_err("swapped");
+    assert!(!error.landed && !error.changed, "{}", error.error);
+    assert!(
+        error.error.to_string().contains("written"),
+        "{}",
+        error.error
+    );
+    staged.discard();
+}
+
+/// A file with a second name in its own folder passes; one with a name in
+/// another folder does not.
+#[test]
+fn a_name_in_another_folder_is_found() {
+    let dir = Dir::new("names-here");
+    let other = Dir::new("names-other");
+    let path = dir.at("name");
+    let file = File::open(&path).expect("open");
+    named_only_in_its_folder(&file, &path).expect("one name");
+    std::fs::hard_link(&path, dir.at("kept")).expect("a name beside it");
+    named_only_in_its_folder(&file, &path).expect("two names in one folder");
+    std::fs::hard_link(&path, other.at("alias")).expect("a name elsewhere");
+    let error = named_only_in_its_folder(&file, &path).expect_err("a name elsewhere");
+    assert!(error.to_string().contains("another folder"), "{error}");
+    std::fs::remove_file(other.at("alias")).expect("alias");
+    named_only_in_its_folder(&file, &path).expect("back in one folder");
+}
+
+/// On Unix a staged file moved away before it is discarded is not deleted,
+/// and that is told.
+#[cfg(not(windows))]
+#[test]
+fn a_staged_file_moved_away_is_told_when_discarded() {
+    let dir = Dir::new("discard-moved");
+    let place = dir.place();
+    let new = staged(&dir, &place);
+    std::fs::rename(dir.at("staged"), dir.at("staged-away")).expect("moved");
+    let left = new.try_discard().expect_err("told");
+    assert!(left.to_string().contains("not deleted"), "{left}");
+    assert_eq!(dir.read("staged-away"), b"new");
+}
+
+#[cfg(windows)]
+mod followups {
+    use super::*;
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FileBasicInfo, SetFileInformationByHandle, FILE_BASIC_INFO,
+    };
+
+    const NORMAL: u32 = 0x80;
+    const PINNED: u32 = 0x8_0000;
+    const DIRECTORY: u32 = 0x10;
+
+    /// Sets the attributes of what is at `path` to `attributes` through an
+    /// attribute-only handle, and returns those it then has.
+    fn set_attributes(path: &Path, attributes: u32) -> u32 {
+        // READ_ATTRIBUTES | WRITE_ATTRIBUTES, shared with all; a folder
+        // itself (backup semantics), never what a link leads to.
+        let handle = OpenOptions::new()
+            .access_mode(0x80 | 0x100)
+            .share_mode(7)
+            .custom_flags(0x0200_0000 | 0x0020_0000)
+            .open(path)
+            .expect("attribute handle");
+        let info = FILE_BASIC_INFO {
+            FileAttributes: attributes,
+            ..FILE_BASIC_INFO::default()
+        };
+        // SAFETY: the handle is open; `info` is one FILE_BASIC_INFO, whose
+        // zero times leave the file's times as they are.
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(handle.as_raw_handle()),
+                FileBasicInfo,
+                std::ptr::from_ref(&info).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        }
+        .expect("attributes set");
+        handle.metadata().expect("meta").file_attributes()
+    }
+
+    /// Another program clearing the archive bit of the new file or of the
+    /// kept copy while it is staged (which leaves NORMAL) is no change that
+    /// refuses the swap.
+    #[test]
+    fn a_cleared_archive_bit_does_not_refuse_the_swap() {
+        for on in ["kept", "staged"] {
+            let dir = Dir::new("archive");
+            let place = dir.place();
+            let file = old(&place);
+            let kept = keep_copy(&place, &file, &dir.at("kept")).expect("keep");
+            let staged = staged(&dir, &place);
+            assert_eq!(set_attributes(&dir.at(on), NORMAL), NORMAL, "{on}");
+            let swapped = place.swap(&staged, Some((file, &kept)));
+            assert!(swapped.is_ok(), "{on}: {:?}", swapped.err());
+            assert_eq!(dir.read("name"), b"new", "{on}");
+            assert_eq!(dir.read("kept"), b"one", "{on}");
+        }
+    }
+
+    /// A copy refused as soon as it is made (its folder gives new files an
+    /// attribute none should have) is called the copy, not the new file.
+    #[test]
+    fn a_copy_refused_when_it_is_made_is_called_the_copy() {
+        let dir = Dir::new("pinned");
+        let place = dir.place();
+        let file = old(&place);
+        set_attributes(&dir.dir, DIRECTORY | PINNED);
+        let Err(refused) = place.stage(&dir.at("probe")) else {
+            // This filesystem gives new files no such attribute.
+            set_attributes(&dir.dir, DIRECTORY);
+            return;
+        };
+        assert!(refused.to_string().contains("the new file"), "{refused}");
+        let error = keep_copy(&place, &file, &dir.at("kept")).expect_err("a copy was kept");
+        assert!(error.to_string().contains("the copy"), "{error}");
+        assert!(!error.to_string().contains("the new file"), "{error}");
+        set_attributes(&dir.dir, DIRECTORY);
+        assert_eq!(dir.names(), ["name"]);
+    }
+
+    /// A security descriptor reported as empty, or as longer than what was
+    /// written, is an error.
+    #[test]
+    fn a_security_descriptor_of_no_length_is_an_error() {
+        let buffer = [0_u64; 4];
+        assert!(super::super::win::descriptor(&buffer, 0).is_err());
+        assert!(super::super::win::descriptor(&buffer, 33).is_err());
+        let described = super::super::win::descriptor(&buffer, 20).map(|bytes| bytes.len());
+        assert_eq!(described.ok(), Some(20));
+    }
+
+    /// The short 8.3 name of an existing file is not its own.
+    #[test]
+    fn a_short_name_is_not_a_files_own() {
+        let dir = Dir::new("own-name");
+        let long = dir.at("audit-chain.jsonl");
+        std::fs::write(&long, b"one").expect("file");
+        is_own_name(&long).expect("its own name");
+        is_own_name(&dir.at("missing.jsonl")).expect("nothing has that name");
+        let short = short_path(&long);
+        if short.file_name() == long.file_name() {
+            // This volume makes no short names.
+            return;
+        }
+        assert!(is_own_name(&short).is_err());
+    }
+}
