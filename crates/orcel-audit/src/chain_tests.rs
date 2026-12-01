@@ -4436,3 +4436,40 @@ fn chain_threads_sharing_a_writer_give_up_busy_after_about_10_s() -> TestResult 
     );
     Ok(())
 }
+
+/// When the rename landed but the step after it failed (a sync, here a
+/// test fault), the error names the old chain's kept name, and a rerun
+/// finishes.
+#[test]
+fn chain_a_rename_that_landed_before_a_failure_names_the_kept_chain() -> TestResult {
+    let dir = sandbox("landed-then-failed")?;
+    let path = dir.join("audit-chain.jsonl");
+    drop(write(&path, 3)?);
+    let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let reset = json!({"event_digest": "e".repeat(64), "authority_seq": 3});
+    let failed = {
+        let _fault = Fault::at("swapped", false);
+        crate::open_after_reset(&path, ORCELD_LOG, reset.clone())
+    };
+    let message = failed.err().map(|e| e.to_string()).unwrap_or_default();
+    let kept: Vec<String> = std::fs::read_dir(&dir)
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("quarantine-reset-"))
+        .collect();
+    let kept_bytes = kept
+        .first()
+        .and_then(|name| std::fs::read(dir.join(name)).ok());
+    let again = crate::open_after_reset(&path, ORCELD_LOG, reset).map_err(|e| e.to_string());
+    let verdict = verify_file(&path).map(|r| r.verdict);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(kept_bytes.as_deref(), Some(before.as_slice()));
+    again?;
+    assert_eq!(verdict.map_err(|e| e.to_string())?, Verdict::ResetByOwner);
+    assert!(
+        kept.iter().any(|name| message.contains(name.as_str())),
+        "the error does not name the old chain's kept name: {message}"
+    );
+    Ok(())
+}

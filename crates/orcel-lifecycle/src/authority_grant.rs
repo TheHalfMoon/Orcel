@@ -588,7 +588,18 @@ pub fn reset_chain(
         }
     };
     let opened = open_ready_chain(chain, ready, &status).map_err(|mut error| {
-        if reset_of(&status).is_ok() {
+        let changed = error
+            .message
+            .contains("changed the file after it was copied");
+        if reset_of(&status).is_ok() && changed {
+            error.message = format!(
+                "the authority service reset its anchor, but the new chain file was not opened: \
+                 {}. Another program changed the old chain after this reset copied it, so it is \
+                 not as this reset found it; the kept copy is what it was. Find out what changed \
+                 it and run `orceld audit-verify` before running `orcel audit reset-anchor` again",
+                error.message
+            );
+        } else if reset_of(&status).is_ok() {
             error.message = format!(
                 "the authority service reset its anchor, but opening the new chain file failed: \
                  {}. Unless that says the new file was put in place, the old chain is \

@@ -440,7 +440,7 @@ fn a_file_that_changed_since_it_was_copied_is_not_replaced() {
                 .swap(&staged, Some((file, &kept)))
                 .expect_err("changed");
             assert!(!error.landed);
-            assert!(error.error.to_string().contains("since it was copied"));
+            assert!(error.error.to_string().contains("after it was copied"));
             assert_eq!(dir.read("name"), b"two");
             staged.discard();
         } else {
@@ -640,9 +640,10 @@ fn a_copy_of_a_file_that_changed_meanwhile_is_removed() {
             .expect_err("changed");
         assert!(error.to_string().contains("changed"), "{error}");
         assert!(!dir.at("to").exists(), "{now}");
-        place
+        let (_, copy) = place
             .copy(&file, &dir.at("to"), || {})
             .expect("the next try");
+        drop(copy);
         assert_eq!(dir.read("to"), now.as_bytes());
         std::fs::remove_file(dir.at("to")).expect("to");
     }
@@ -1090,7 +1091,7 @@ fn a_copy_is_compared_by_content_not_by_length_and_time() {
         .swap(&staged, Some((file, &kept)))
         .expect_err("changed");
     assert!(!error.landed);
-    assert!(error.error.to_string().contains("since it was copied"));
+    assert!(error.error.to_string().contains("after it was copied"));
     staged.discard();
     assert_eq!(dir.read("name"), b"ONE");
     assert_eq!(dir.read("kept"), b"one");
@@ -1488,7 +1489,7 @@ fn a_kept_copy_that_changed_is_not_swapped() {
     assert!(rewritten.is_err(), "the copy was opened for writing");
     if rewritten.is_err() {
         // Changed all the same, through the handle that keeps it.
-        let mut copy = kept.copy.as_ref().expect("the copy's handle");
+        let mut copy = &kept.copy.as_ref().expect("the copy's handle").file;
         copy.rewind().expect("rewind");
         copy.write_all(b"two").expect("written");
     }
@@ -1626,5 +1627,280 @@ fn an_old_file_moved_out_at_the_last_moment_is_still_kept() {
         assert_eq!(dir.read("kept"), b"one", "round {round}");
         drop(staged);
         drop(kept);
+    }
+}
+
+/// What other programs can change on a staged or copied file without
+/// writing its data (on Windows): each refuses the swap.
+#[cfg(windows)]
+mod held_state {
+    use super::*;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::fs::MetadataExt as _;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::IO::DeviceIoControl;
+
+    const SHARE_ALL: u32 = 7;
+    const READ_ATTRIBUTES: u32 = 0x80;
+    const WRITE_ATTRIBUTES: u32 = 0x100;
+    const WRITE_EA: u32 = 0x10;
+    const READ_EA: u32 = 0x8;
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    const FSCTL_SET_ZERO_DATA: u32 = 0x0009_80C8;
+
+    #[repr(C)]
+    struct IoStatus {
+        status: usize,
+        information: usize,
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtSetEaFile(
+            handle: *mut std::ffi::c_void,
+            status: *mut IoStatus,
+            buffer: *const std::ffi::c_void,
+            length: u32,
+        ) -> i32;
+    }
+
+    /// An attribute-only (plus `extra`) handle of `path`: sharing does not
+    /// govern such access.
+    fn attribute_handle(path: &Path, extra: u32) -> io::Result<File> {
+        OpenOptions::new()
+            .access_mode(READ_ATTRIBUTES | WRITE_ATTRIBUTES | extra)
+            .share_mode(SHARE_ALL)
+            .custom_flags(OPEN_REPARSE_POINT)
+            .open(path)
+    }
+
+    /// Gives `file` one extended attribute.
+    fn set_extended_attribute(file: &File) -> i32 {
+        // FILE_FULL_EA_INFORMATION: next, flags, name length, value length,
+        // name, NUL, value.
+        let (name, value) = (b"ORCELTEST", b"value");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.push(0);
+        bytes.push(name.len() as u8);
+        bytes.extend_from_slice(&(value.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(name);
+        bytes.push(0);
+        bytes.extend_from_slice(value);
+        let mut buffer = vec![0_u32; bytes.len().div_ceil(4)];
+        // SAFETY: `buffer` holds at least `bytes.len()` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.as_mut_ptr().cast(), bytes.len());
+        }
+        let mut status = IoStatus {
+            status: 0,
+            information: 0,
+        };
+        // SAFETY: the handle is open; the buffer holds one entry.
+        unsafe {
+            NtSetEaFile(
+                file.as_raw_handle(),
+                &mut status,
+                buffer.as_ptr().cast(),
+                (buffer.len() * 4) as u32,
+            )
+        }
+    }
+
+    /// Puts a (test) reparse point on `path` through an attribute-only
+    /// handle; whether the filesystem took it.
+    fn set_reparse_point(path: &Path) -> bool {
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(&0x0000_7ABC_u32.to_le_bytes());
+        buffer.extend_from_slice(&4_u32.to_le_bytes());
+        buffer.extend_from_slice(&[0x5A; 16]);
+        buffer.extend_from_slice(b"data");
+        let handle = attribute_handle(path, 0).expect("attribute handle");
+        let mut returned = 0;
+        // SAFETY: the handle is open, `buffer` holds what is named.
+        unsafe {
+            DeviceIoControl(
+                HANDLE(handle.as_raw_handle()),
+                FSCTL_SET_REPARSE_POINT,
+                Some(buffer.as_ptr().cast()),
+                buffer.len() as u32,
+                None,
+                0,
+                Some(&mut returned),
+                None,
+            )
+        }
+        .is_ok()
+    }
+
+    /// The swap of `staged` with no old file refuses, and nothing lands.
+    fn refused_alone(dir: &Dir, place: &Place, staged: Staged, what: &str) {
+        let error = place.swap(&staged, None).expect_err(what);
+        assert!(!error.landed, "{what}");
+        assert!(
+            error.error.to_string().contains("new file"),
+            "{what}: {}",
+            error.error
+        );
+        staged.discard();
+        assert!(!dir.at("name").exists(), "{what}");
+    }
+
+    /// The byte lock on a copied old file does not stop another handle
+    /// from changing its length; the swap then refuses, and the copy, the
+    /// only whole one of the file as it was, is to be kept.
+    #[test]
+    fn a_copied_file_whose_length_changes_elsewhere_is_not_replaced_and_its_copy_kept() {
+        for new_length in [2_u64, 64] {
+            let dir = Dir::new("copy-length");
+            dir.write("name", b"line-1\nline-2\n");
+            let place = dir.place();
+            let file = old(&place);
+            let other = OpenOptions::new()
+                .write(true)
+                .open(dir.at("name"))
+                .expect("other writer");
+            let kept = keep_copy(&place, &file, &dir.at("kept")).expect("keep");
+            other.set_len(new_length).expect("length changed");
+            let staged = staged(&dir, &place);
+            let error = place
+                .swap(&staged, Some((file, &kept)))
+                .expect_err("swapped over a changed file");
+            assert!(!error.landed);
+            assert!(
+                error.error.to_string().contains("changed the file"),
+                "{}",
+                error.error
+            );
+            staged.discard();
+            let left = kept.try_remove_spare().expect_err("the copy stays");
+            assert!(left.to_string().contains("keep it"), "{left}");
+            assert!(!left.to_string().contains("can be deleted"), "{left}");
+            assert_eq!(dir.read("kept"), b"line-1\nline-2\n");
+        }
+    }
+
+    /// A range of a copied old file cannot be zeroed through another handle.
+    #[test]
+    fn a_copied_file_cannot_be_zeroed_elsewhere() {
+        let dir = Dir::new("copy-zero");
+        dir.write("name", b"line-1\nline-2\n");
+        let place = dir.place();
+        let file = old(&place);
+        let other = OpenOptions::new()
+            .write(true)
+            .open(dir.at("name"))
+            .expect("other writer");
+        let kept = keep_copy(&place, &file, &dir.at("kept")).expect("keep");
+        let range: [i64; 2] = [0, 4];
+        let mut returned = 0;
+        // SAFETY: the handle is open; `range` is one FILE_ZERO_DATA_INFORMATION.
+        let zeroed = unsafe {
+            DeviceIoControl(
+                HANDLE(other.as_raw_handle()),
+                FSCTL_SET_ZERO_DATA,
+                Some(range.as_ptr().cast()),
+                16,
+                None,
+                0,
+                Some(&mut returned),
+                None,
+            )
+        };
+        assert!(zeroed.is_err(), "zeroed");
+        assert_eq!(dir.read("name"), b"line-1\nline-2\n");
+        drop(kept);
+    }
+
+    /// A staged file given an extended attribute is not swapped in.
+    #[test]
+    fn a_staged_file_given_an_extended_attribute_is_not_swapped() {
+        let dir = Dir::new("staged-ea");
+        std::fs::remove_file(dir.at("name")).expect("rm");
+        let place = dir.place();
+        let staged = staged(&dir, &place);
+        let handle = attribute_handle(&dir.at("staged"), WRITE_EA | READ_EA).expect("EA handle");
+        assert!(set_extended_attribute(&handle) >= 0, "set");
+        drop(handle);
+        refused_alone(&dir, &place, staged, "an extended attribute");
+    }
+
+    /// A staged file given attributes no check names (not indexed, no
+    /// scrub) is not swapped in: what it was made with is compared.
+    #[test]
+    fn a_staged_file_given_any_other_attribute_is_not_swapped() {
+        for bit in [0x2000_u32, 0x2_0000] {
+            let dir = Dir::new("staged-attribute");
+            std::fs::remove_file(dir.at("name")).expect("rm");
+            let place = dir.place();
+            let staged = staged(&dir, &place);
+            let path: Vec<u16> = dir
+                .at("staged")
+                .as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            let base = staged.file.metadata().expect("meta").file_attributes();
+            // SAFETY: `path` is NUL-terminated.
+            unsafe {
+                windows::Win32::Storage::FileSystem::SetFileAttributesW(
+                    windows::core::PCWSTR(path.as_ptr()),
+                    windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(base | bit),
+                )
+            }
+            .expect("set");
+            refused_alone(&dir, &place, staged, &format!("attribute 0x{bit:x}"));
+        }
+    }
+
+    /// A staged file whose access control list another program changed is
+    /// not swapped in.
+    #[test]
+    fn a_staged_file_whose_access_changed_is_not_swapped() {
+        let dir = Dir::new("staged-dacl");
+        std::fs::remove_file(dir.at("name")).expect("rm");
+        let place = dir.place();
+        let staged = staged(&dir, &place);
+        let granted = std::process::Command::new("icacls")
+            .arg(dir.at("staged"))
+            .args(["/grant", "*S-1-1-0:(R)"])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        assert!(granted, "icacls");
+        refused_alone(&dir, &place, staged, "a changed access control list");
+    }
+
+    /// A reparse point put on the kept copy, or on the staged file, through
+    /// an attribute-only handle refuses the swap, and the old file stays.
+    #[test]
+    fn a_reparse_point_on_the_copy_or_the_new_file_refuses_the_swap() {
+        for on in ["kept", "staged"] {
+            let dir = Dir::new("reparse-held");
+            let place = dir.place();
+            let file = old(&place);
+            let kept = keep_copy(&place, &file, &dir.at("kept")).expect("keep");
+            let staged = staged(&dir, &place);
+            if !set_reparse_point(&dir.at(on)) {
+                // This filesystem takes no such reparse point.
+                staged.discard();
+                continue;
+            }
+            let error = place
+                .swap(&staged, Some((file, &kept)))
+                .expect_err("swapped");
+            assert!(!error.landed, "{on}");
+            assert!(
+                error.error.to_string().contains("0x400"),
+                "{on}: {}",
+                error.error
+            );
+            staged.discard();
+            drop(kept);
+            assert_eq!(dir.read("name"), b"one", "{on}");
+        }
     }
 }

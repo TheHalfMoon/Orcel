@@ -390,14 +390,21 @@ First try to keep the trail:
    is found before the service is asked. If that fails, or the service refuses, those names are removed again
    and nothing is reset. A name that stays is named in the message with what to do: a second name that could
    not be deleted can be deleted; a whole copy of the old file (on a volume without hard links) can be
-   deleted once the chain verifies; a kept name of a chain that is no longer at its path may be its only
-   name, so keep it. While the reset waits, nobody else can write its new file's data, move it or delete
-   it; another program can still set its attributes, add a named stream or give it another name (a hard
-   link), so just before the rename the reset checks for each and refuses if it finds one. On a volume
-   without hard links the kept copy is held the same way and its bytes are checked before the rename, and
-   the old file is locked against writing from before it is
-   copied until it is replaced, but a program that mapped it for writing before can still change it; the
-   reset then finds the change and refuses. The chain's lock stays held while the Orcel Authority box is
+   deleted once the chain verifies, unless the message says another program changed the old file after it
+   was copied: then the copy is the only whole one of the file as it was, so keep it; a kept name of a
+   chain that is no longer at its path may be its only name, so keep it too. While the reset waits, nobody
+   else can write its new file's data, move it or delete it. Another program can still change what a file
+   carries besides its data, so the new file (and on a volume without hard links the kept copy, held the
+   same way, whose bytes are also compared) is checked when it is made and again just before the rename:
+   it must have exactly one name, none of the attributes read-only, hidden, system, temporary, sparse,
+   offline, reparse point or a cloud state, the same attributes otherwise as when it was made, no extended
+   attributes, no named stream, and the same owner, group and access control list. Each check holds at the
+   moment it runs; nothing else about the file (its audit list, timestamps, object id) is checked. On a
+   volume without hard links the old file is locked against writing from before it is copied until it is
+   replaced, but its length can still be changed, and a program that mapped it for writing before can still
+   change it; the reset then finds the change and refuses. A program running as you can also make a writer,
+   or the reset while it is made ready, wait without limit, by holding an opportunistic lock on the chain or
+   its lock file and never letting it go; stop it to go on. The chain's lock stays held while the Orcel Authority box is
    open (up to about 7 minutes), so an Orcel client still running waits about 10 seconds and then refuses
    with busy. That wait is bounded within one process too, so under heavy contention a writer queued behind
    others in the same orceld can also get busy. The lock belongs to the chain's path: a second name of the chain file

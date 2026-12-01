@@ -46,7 +46,10 @@
 //! writers too.
 //!
 //! Appending takes an OS lock on `<chain>.lock` (several orcelds append to
-//! one file), brings this writer's view up to the file's end (verifying
+//! one file), waiting for it at most [`LOCK_WAIT`] (opening the lock or the
+//! chain file is not bounded: a program running as the same user can make
+//! it wait without limit with an opportunistic lock it never lets go),
+//! brings this writer's view up to the file's end (verifying
 //! what other writers added, and following a linked replacement), writes
 //! one whole line and `sync_data`s it before returning. A file that shrank,
 //! was replaced by an unlinked file, or whose added records do not chain,
@@ -1113,12 +1116,10 @@ impl Ready {
     /// taken away, if anything, to be told.
     fn undo(&mut self) -> Option<String> {
         let mut left = Vec::new();
-        if let Some((name, staged)) = self.staged.take() {
+        if let Some((_, staged)) = self.staged.take() {
+            // It names the file and says what happened to it.
             if let Err(error) = staged.try_discard() {
-                left.push(format!(
-                    "{name} stays: a new file made ready that could not be deleted ({error}); \
-                     it can be deleted"
-                ));
+                left.push(error.to_string());
             }
         }
         // Closed first, so that nothing of ours keeps the kept name.
@@ -1197,7 +1198,10 @@ fn finish(
             step("swapped")
                 .and_then(|()| sync_parent_dir(path))
                 .map_err(|error| {
-                    ChainError::Io(format!("{IN_PLACE} not synced: {error}; {NEXT}"))
+                    let kept = name.as_deref().map_or(String::new(), |name| {
+                        format!("; the old chain is kept as {name}, beside it: keep that file")
+                    });
+                    ChainError::Io(format!("{IN_PLACE} not synced: {error}{kept}; {NEXT}"))
                 })?;
             Ok((name, file_id))
         }

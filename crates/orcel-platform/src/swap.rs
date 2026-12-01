@@ -10,9 +10,13 @@
 //! name goes, and each handle, the lock's included, must be in the directory
 //! (checked again just before the rename), which is held open so that it can
 //! be neither renamed nor deleted meanwhile. Nobody else can write the new
-//! file's data, rename it or delete it while it is staged; what others can
-//! still do to it (its attributes, a named stream, another name) is checked
-//! before the rename. On Unix, where no elevated command does this, names
+//! file's data, rename it or delete it while it is staged. What others can
+//! still change (its names, attributes, extended attributes, named streams,
+//! owner, group and DACL) is checked when it is made and again just before
+//! the rename; each check holds when it runs, and nothing else about it
+//! (its SACL, timestamps, object id) is checked. Opening a file can wait
+//! without limit on an opportunistic lock that another program running as
+//! the same user holds and never lets go. On Unix, where no elevated command does this, names
 //! are checked just before they are used. A process that writes to the
 //! directory without taking the lock can still interfere; what it puts at
 //! one of the names is neither copied nor linked nor deleted nor taken for
@@ -41,10 +45,13 @@ pub struct Place {
 #[derive(Debug)]
 pub struct Staged {
     file: File,
-    #[cfg(not(windows))]
     path: PathBuf,
     /// How many bytes were written through `file`.
     written: u64,
+    /// On Windows, what others could change without writing its data, as it
+    /// was when it was made.
+    #[cfg(windows)]
+    born: win::Birth,
 }
 
 /// The old file kept under a second name, by [`Place::keep`].
@@ -60,12 +67,16 @@ pub struct Kept {
     /// The copy, open through the handle that wrote it until this is
     /// dropped: on Windows nobody else can write to it, rename it or delete
     /// it meanwhile, and its bytes are compared before the rename.
-    copy: Option<File>,
+    copy: Option<Staged>,
+    /// The old file was found changed after it was copied: the copy is then
+    /// the only whole one of the file as it was.
+    changed: std::sync::atomic::AtomicBool,
     /// For a copy, on Windows: a handle of the old file, whose bytes are
     /// locked against writing from before the copy is made until they are
-    /// replaced or this is dropped. A byte lock does not stop a program that
-    /// mapped the file for writing before: what it writes is found when the
-    /// content is compared before the rename, which then refuses.
+    /// replaced or this is dropped. A byte lock stops neither a change of
+    /// the file's length nor a program that mapped the file for writing
+    /// before: either is found when the content is compared before the
+    /// rename, which then refuses and says to keep the copy.
     #[cfg(windows)]
     locked: std::sync::Mutex<Option<File>>,
 }
@@ -296,6 +307,7 @@ impl Place {
             linked: None,
             copied: None,
             copy: None,
+            changed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(windows)]
             locked: std::sync::Mutex::new(None),
         };
@@ -360,7 +372,7 @@ impl Place {
     /// on Unix, and flushes it. A partial copy is removed, and so is one of a
     /// file that changed (`read` runs when the bytes have been read).
     /// Returns what the copy holds, and the copy's handle.
-    fn copy(&self, source: &File, to: &Path, read: impl FnOnce()) -> io::Result<(Copied, File)> {
+    fn copy(&self, source: &File, to: &Path, read: impl FnOnce()) -> io::Result<(Copied, Staged)> {
         let mut copy = self.stage(to)?;
         let mut source = source;
         let before = stamp(source)?;
@@ -385,17 +397,10 @@ impl Place {
             })
         });
         match filled {
-            Ok(copied) => Ok((copied, copy.file)),
+            Ok(copied) => Ok((copied, copy)),
             Err(error) => Err(match copy.try_discard() {
                 Ok(()) => error,
-                Err(left) => io::Error::new(
-                    error.kind(),
-                    format!(
-                        "{error}; the partial copy {} stays: it could not be deleted ({left}); it \
-                         can be deleted",
-                        to.display()
-                    ),
-                ),
+                Err(left) => io::Error::new(error.kind(), format!("{error}; {left}")),
             }),
         }
     }
@@ -405,8 +410,11 @@ impl Place {
     /// ([`io::ErrorKind::AlreadyExists`]). On Windows it is open to others
     /// for reading only: nobody else can write its data, rename it or delete
     /// it while it is staged, nor, once swapped in, until it is dropped.
-    /// Others can still set its attributes, add a named stream or give it
-    /// another name; [`Self::swap`] checks for each and refuses.
+    /// Others can still change its names, attributes, extended attributes,
+    /// named streams, owner, group and DACL; on Windows it is refused here if
+    /// it was made with odd attributes, extended attributes or a stream
+    /// (inherited from its folder, say), and [`Self::swap`] refuses any change
+    /// to these since.
     pub fn stage(&self, to: &Path) -> io::Result<Staged> {
         let mut options = OpenOptions::new();
         // Read too, so that a copy made through it can be compared.
@@ -416,23 +424,38 @@ impl Place {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         #[cfg(windows)]
         win::write_through_and_delete(&mut options);
+        let file = options.open(to)?;
+        #[cfg(windows)]
+        let born = match win::birth(&file) {
+            Ok(born) => born,
+            Err(error) => {
+                // Deleted through the handle that made it.
+                let left = win::delete(&file);
+                return Err(io::Error::new(
+                    error.kind(),
+                    match left {
+                        Ok(()) => format!("the new file {}: {error}", to.display()),
+                        Err(left) => format!(
+                            "the new file {}: {error}; it stays: it could not be deleted \
+                             ({left}); it can be deleted",
+                            to.display()
+                        ),
+                    },
+                ));
+            }
+        };
         let staged = Staged {
-            file: options.open(to)?,
-            #[cfg(not(windows))]
+            file,
             path: to.to_path_buf(),
             written: 0,
+            #[cfg(windows)]
+            born,
         };
         match self.contains(&staged.file) {
             Ok(()) => Ok(staged),
             Err(error) => Err(match staged.try_discard() {
                 Ok(()) => error,
-                Err(left) => io::Error::new(
-                    error.kind(),
-                    format!(
-                        "{error}; {} stays: it could not be deleted ({left}); it can be deleted",
-                        to.display()
-                    ),
-                ),
+                Err(left) => io::Error::new(error.kind(), format!("{error}; {left}")),
             }),
         }
     }
@@ -476,7 +499,12 @@ impl Place {
                 "the new file is not as it was written; nothing was replaced",
             ));
         }
-        staged.alone()?;
+        staged.alone().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("the new file: {error}; nothing was replaced"),
+            )
+        })?;
         let mut open = Vec::new();
         if let Some((old, kept)) = old {
             self.contains(&old).map_err(|_| {
@@ -544,39 +572,58 @@ impl Staged {
     /// [`Self::discard`], with the error if the file could not be deleted, or
     /// if it had another name, which stays (where, cannot be found cheaply).
     pub fn try_discard(self) -> io::Result<()> {
+        let path = self.path.display().to_string();
         let names = links(&self.file);
         #[cfg(windows)]
-        win::delete(&self.file)?;
+        let deleted = win::delete(&self.file);
         #[cfg(not(windows))]
-        if is_at(&self.file, &self.path).is_ok() {
-            std::fs::remove_file(&self.path)?;
+        let deleted = if is_at(&self.file, &self.path).is_ok() {
+            std::fs::remove_file(&self.path)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = deleted {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("{path} stays: it could not be deleted ({error}); it can be deleted"),
+            ));
         }
         match names {
-            Ok(1) => Ok(()),
+            Ok(0 | 1) => Ok(()),
             Ok(names) => Err(io::Error::other(format!(
-                "it was deleted, but it had {} other name(s), made by another program, which \
-                 stay",
-                names - 1
+                "{path} was deleted, but another program had given it {} other name(s), which \
+                 stay and cannot be found from here",
+                names.saturating_sub(1)
             ))),
-            Err(error) => Err(error),
+            Err(error) => Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "{path} was deleted; whether another program had given it other names \
+                     could not be read ({error})"
+                ),
+            )),
         }
     }
 
-    /// An error unless the file has no other name and, on Windows, none of
-    /// the attributes others can set on it that a new file should not have
-    /// (read-only, hidden, system, temporary, sparse, offline, a reparse
-    /// point or a cloud state).
+    /// An error unless the file has exactly one name and, on Windows, what
+    /// others could change without writing its data is as it was when it was
+    /// made: its attributes (none of read-only, hidden, system, temporary,
+    /// sparse, offline, a reparse point or a cloud state at all), no
+    /// extended attributes, no named stream, and its owner, group and DACL.
+    /// Each holds when it is checked, not after.
     fn alone(&self) -> io::Result<()> {
-        let names = links(&self.file)?;
-        if names != 1 {
-            return Err(io::Error::other(format!(
-                "the new file was given {} other name(s) by another program; nothing was \
-                 replaced",
-                names - 1
-            )));
+        match links(&self.file)? {
+            1 => {}
+            0 => return Err(io::Error::other("it has no name any more")),
+            names => {
+                return Err(io::Error::other(format!(
+                    "another program gave it {} other name(s)",
+                    names.saturating_sub(1)
+                )))
+            }
         }
         #[cfg(windows)]
-        win::plain_attributes(&self.file)?;
+        win::still(&self.file, &self.born)?;
         Ok(())
     }
 }
@@ -594,12 +641,23 @@ impl Kept {
         let Some(copied) = self.copied.as_ref().filter(|_| self.linked.is_none()) else {
             return Ok(());
         };
-        // The copy itself still holds what was written to it.
-        let copy_ok = match &self.copy {
-            Some(copy) => identity(copy)? == copied.file && content(copy)? == copied.content,
-            None => false,
+        // The copy itself is still as it was made, and holds what was
+        // written to it.
+        let Some(copy) = &self.copy else {
+            return Err(io::Error::other(
+                "the copy is not held; nothing was replaced",
+            ));
         };
-        if !copy_ok {
+        copy.alone().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "the copy {}: {error}; nothing was replaced",
+                    self.to.display()
+                ),
+            )
+        })?;
+        if identity(&copy.file)? != copied.file || content(&copy.file)? != copied.content {
             return Err(io::Error::other(format!(
                 "the copy {} is not what was copied; nothing was replaced",
                 self.to.display()
@@ -610,7 +668,13 @@ impl Kept {
         let before = stamp(old)?;
         let now = content(old)?;
         if now != copied.content || stamp(old)? != before {
-            return Err(io::Error::other("the file changed since it was copied"));
+            self.changed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return Err(io::Error::other(format!(
+                "another program changed the file after it was copied; nothing was replaced, \
+                 and {} keeps it as it was",
+                self.to.display()
+            )));
         }
         Ok(())
     }
@@ -628,7 +692,12 @@ impl Kept {
     pub fn try_remove_spare(self) -> io::Result<()> {
         let to = self.to.display().to_string();
         let Some(file) = self.linked else {
+            let changed = self.changed.load(std::sync::atomic::Ordering::Relaxed);
             return match self.copied {
+                Some(_) if changed => Err(io::Error::other(format!(
+                    "{to} stays: it is the only whole copy of the file as it was before another \
+                     program changed it; keep it"
+                ))),
                 Some(_) => Err(io::Error::other(format!(
                     "{to} stays: it is a whole copy of the file (the filesystem has no hard \
                      links); it can be deleted once the chain verifies"
@@ -787,13 +856,18 @@ mod win {
     use std::path::{Component, Path, PathBuf, Prefix};
     use windows::core::PCWSTR;
     use windows::Wdk::Storage::FileSystem::{
-        FileLinkInformation, FileRenameInformation, FileRenameInformationEx, NtSetInformationFile,
-        FILE_INFORMATION_CLASS, FILE_RENAME_IGNORE_READONLY_ATTRIBUTE, FILE_RENAME_INFORMATION,
+        FileEaInformation, FileLinkInformation, FileRenameInformation, FileRenameInformationEx,
+        NtQueryInformationFile, NtSetInformationFile, FILE_EA_INFORMATION, FILE_INFORMATION_CLASS,
+        FILE_RENAME_IGNORE_READONLY_ATTRIBUTE, FILE_RENAME_INFORMATION,
         FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS,
     };
     use windows::Win32::Foundation::{
         RtlNtStatusToDosError, BOOLEAN, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
         ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION, HANDLE,
+    };
+    use windows::Win32::Security::{
+        GetKernelObjectSecurity, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
     };
     use windows::Win32::Storage::FileSystem::{
         FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FileStandardInfo, FileStreamInfo,
@@ -889,35 +963,143 @@ mod win {
         Ok(u64::from(info.NumberOfLinks))
     }
 
-    /// An error if `file` has an attribute that others may set and a new file
-    /// should not have.
-    pub(super) fn plain_attributes(file: &File) -> io::Result<()> {
-        // READONLY, HIDDEN, SYSTEM, TEMPORARY, SPARSE_FILE, REPARSE_POINT,
-        // OFFLINE, PINNED, UNPINNED, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS.
-        const ODD: u32 = 0x1
-            | 0x2
-            | 0x4
-            | 0x100
-            | 0x200
-            | 0x400
-            | 0x1000
-            | 0x8_0000
-            | 0x10_0000
-            | 0x4_0000
-            | 0x40_0000;
-        let attributes = file.metadata()?.file_attributes();
-        if attributes & ODD != 0 {
+    /// What others can change on a file without writing its data, as it
+    /// was when it was made.
+    #[derive(Debug)]
+    pub(super) struct Birth {
+        /// Its attributes but ARCHIVE, which the system sets on a write.
+        attributes: u32,
+        /// Its owner, group and DACL, as a self-relative descriptor.
+        security: Vec<u8>,
+    }
+
+    /// READONLY, HIDDEN, SYSTEM, TEMPORARY, SPARSE_FILE, REPARSE_POINT,
+    /// OFFLINE, PINNED, UNPINNED, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS: none
+    /// of these is right on a new file, whoever set it.
+    const ODD: u32 = 0x1
+        | 0x2
+        | 0x4
+        | 0x100
+        | 0x200
+        | 0x400
+        | 0x1000
+        | 0x8_0000
+        | 0x10_0000
+        | 0x4_0000
+        | 0x40_0000;
+    const ARCHIVE: u32 = 0x20;
+
+    /// What `file`, just made, is; an error if it has an odd attribute, an
+    /// extended attribute or a named stream already (from its folder, say).
+    pub(super) fn birth(file: &File) -> io::Result<Birth> {
+        let born = Birth {
+            attributes: file.metadata()?.file_attributes() & !ARCHIVE,
+            security: security(file)?,
+        };
+        plain_state(file, born.attributes)?;
+        Ok(born)
+    }
+
+    /// An error unless what others could change on `file` without writing
+    /// its data is as `born` says.
+    pub(super) fn still(file: &File, born: &Birth) -> io::Result<()> {
+        let attributes = file.metadata()?.file_attributes() & !ARCHIVE;
+        if attributes != born.attributes {
             return Err(io::Error::other(format!(
-                "another program set attributes 0x{:x} on the new file; nothing was replaced",
-                attributes & ODD
+                "another program changed its attributes from 0x{:x} to 0x{attributes:x}",
+                born.attributes
             )));
         }
-        if streams(file)? > 1 {
+        plain_state(file, attributes)?;
+        if security(file)? != born.security {
             return Err(io::Error::other(
-                "another program added a stream to the new file; nothing was replaced",
+                "another program changed its owner, group or access control list",
             ));
         }
         Ok(())
+    }
+
+    fn plain_state(file: &File, attributes: u32) -> io::Result<()> {
+        if attributes & ODD != 0 {
+            return Err(io::Error::other(format!(
+                "it has attributes 0x{:x}, which a new file should not have",
+                attributes & ODD
+            )));
+        }
+        if extended_attributes(file)? != 0 {
+            return Err(io::Error::other("it has extended attributes"));
+        }
+        if streams(file)? > 1 {
+            return Err(io::Error::other("it has a named stream"));
+        }
+        Ok(())
+    }
+
+    /// The size of `file`'s extended attributes, or 0 where the filesystem
+    /// has none.
+    fn extended_attributes(file: &File) -> io::Result<u32> {
+        let mut info = FILE_EA_INFORMATION::default();
+        let mut status = IO_STATUS_BLOCK::default();
+        // SAFETY: the handle is open for the call, as `file` outlives it;
+        // `info` is one FILE_EA_INFORMATION and `status` a valid out pointer.
+        let done = unsafe {
+            NtQueryInformationFile(
+                HANDLE(file.as_raw_handle()),
+                &mut status,
+                std::ptr::from_mut(&mut info).cast(),
+                size_of::<FILE_EA_INFORMATION>() as u32,
+                FileEaInformation,
+            )
+        };
+        if done.is_ok() {
+            return Ok(info.EaSize);
+        }
+        // SAFETY: it only translates a number.
+        let error = io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(done) } as i32);
+        if unsupported(&error) {
+            Ok(0)
+        } else {
+            Err(error)
+        }
+    }
+
+    /// `file`'s owner, group and DACL, as a self-relative descriptor, or
+    /// nothing where the filesystem has none.
+    fn security(file: &File) -> io::Result<Vec<u8>> {
+        let wanted = OWNER_SECURITY_INFORMATION.0
+            | GROUP_SECURITY_INFORMATION.0
+            | DACL_SECURITY_INFORMATION.0;
+        let mut buffer = vec![0_u64; 512];
+        loop {
+            let size = size_of_val(buffer.as_slice()) as u32;
+            let mut needed = 0_u32;
+            // SAFETY: the handle is open for the call, as `file` outlives it;
+            // `buffer` holds `size` writable bytes, aligned for a descriptor.
+            let done = unsafe {
+                GetKernelObjectSecurity(
+                    HANDLE(file.as_raw_handle()),
+                    wanted,
+                    PSECURITY_DESCRIPTOR(buffer.as_mut_ptr().cast()),
+                    size,
+                    &mut needed,
+                )
+            }
+            .map_err(windows_error);
+            match done {
+                Ok(()) => {
+                    let used = (needed as usize).clamp(1, size as usize);
+                    let bytes: Vec<u8> =
+                        buffer.iter().flat_map(|word| word.to_le_bytes()).collect();
+                    return Ok(bytes[..used].to_vec());
+                }
+                // ERROR_INSUFFICIENT_BUFFER
+                Err(error) if error.raw_os_error() == Some(122) && needed > size => {
+                    buffer = vec![0_u64; (needed as usize).div_ceil(8)];
+                }
+                Err(error) if unsupported(&error) => return Ok(Vec::new()),
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// How many data streams `file` has (more than its own when another
