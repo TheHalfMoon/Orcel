@@ -798,9 +798,11 @@ mod tests {
         })
         .expect("first");
         assert_eq!(seen, vec![(path.clone(), 1)]);
-        let error = write_private_new_with(&path, b"second", |_| panic!("placed over a file"))
-            .expect_err("second");
+        let mut placed_again = false;
+        let error =
+            write_private_new_with(&path, b"second", |_| placed_again = true).expect_err("second");
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!placed_again, "placed over a file");
         assert_eq!(std::fs::read(&path).expect("read"), b"first");
         let names: Vec<_> = std::fs::read_dir(&dir)
             .expect("dir")
