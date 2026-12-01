@@ -4637,19 +4637,22 @@ fn chain_a_turn_serves_its_waiters_in_order() -> TestResult {
 }
 
 /// A waiter whose deadline passes gives up with `Busy` then, not before,
-/// and leaves the line: the one behind it is served next.
+/// and leaves the line: the one behind it is served next. The first
+/// waiter's deadline is long enough (5 s) that the second is in line behind
+/// it well before it gives up, even on a busy machine.
 #[test]
 fn chain_a_turn_waiter_that_gives_up_leaves_the_line() -> TestResult {
+    const IMPATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
     let turn = Arc::new(FairTurn::new());
     let now = std::time::Instant::now;
     let held = turn
-        .take(now() + std::time::Duration::from_secs(10))
+        .take(now() + std::time::Duration::from_secs(60))
         .map_err(|e| e.to_string())?;
     let impatient = {
         let turn = Arc::clone(&turn);
         std::thread::spawn(move || {
             let started = now();
-            let result = turn.take(started + std::time::Duration::from_millis(200));
+            let result = turn.take(started + IMPATIENCE);
             (started.elapsed(), matches!(result, Err(ChainError::Busy)))
         })
     };
@@ -4657,7 +4660,7 @@ fn chain_a_turn_waiter_that_gives_up_leaves_the_line() -> TestResult {
     let patient = {
         let turn = Arc::clone(&turn);
         std::thread::spawn(move || {
-            turn.take(now() + std::time::Duration::from_secs(10))
+            turn.take(now() + std::time::Duration::from_secs(60))
                 .map(drop)
                 .map_err(|e| e.to_string())
         })
@@ -4665,7 +4668,7 @@ fn chain_a_turn_waiter_that_gives_up_leaves_the_line() -> TestResult {
     until("both in line", || turn.waiting() == 2)?;
     let (took, busy) = impatient.join().map_err(|_| "the impatient one panicked")?;
     assert!(busy, "it got the turn while it was held");
-    assert!(took >= std::time::Duration::from_millis(200), "{took:?}");
+    assert!(took >= IMPATIENCE, "{took:?}");
     assert_eq!(turn.waiting(), 1);
     drop(held);
     patient.join().map_err(|_| "the patient one panicked")??;

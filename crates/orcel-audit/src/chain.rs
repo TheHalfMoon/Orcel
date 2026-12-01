@@ -904,7 +904,10 @@ impl FairTurn {
 const HANDOFF: Duration = Duration::from_millis(3);
 /// How long this process passes the OS lock straight on from writer to
 /// writer before it leaves it free for a moment, so writers in other
-/// processes (which poll it) get it too.
+/// processes (which poll it) get it too. This process cannot tell whether
+/// anyone else is waiting, so the pause is paid whether or not anyone is:
+/// a writer appending back to back, even a single thread in a tight loop,
+/// loses about 4 to 6 ms in every 50 ms (roughly 10%).
 const PASS_ON_BUDGET: Duration = Duration::from_millis(50);
 
 /// One chain's turn in this process, and how this process has been passing
@@ -988,7 +991,8 @@ fn lock_until(lock_path: &Path, deadline: Instant) -> Result<Held, ChainError> {
     // The OS lock is not served in order: a writer here that takes it the
     // moment the last one let go wins against writers in other processes,
     // which poll it. So after passing it straight on for a while, this
-    // process leaves it free for longer than they sleep between tries.
+    // process leaves it free for longer than they sleep between tries,
+    // also when nobody else is waiting (see PASS_ON_BUDGET).
     let passed_on = {
         let passing = path_turn.passing();
         passing.released.is_some_and(|at| at.elapsed() < HANDOFF)
