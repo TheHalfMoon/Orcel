@@ -812,7 +812,8 @@ fn process_turn(lock_path: &Path) -> &'static Mutex<()> {
 }
 
 /// The chain's lock: this process's turn, then the file's OS lock, waiting
-/// up to [`LOCK_WAIT`] for both together; released when dropped, including
+/// up to [`LOCK_WAIT`] for both together (so a writer queued behind others in
+/// this process can get [`ChainError::Busy`] too); released when dropped, including
 /// when the process dies. On Windows the lock file is open to nobody who
 /// would delete or rename it meanwhile, so no other lock file can take its
 /// name while it is held.
@@ -1110,23 +1111,21 @@ impl Ready {
         let mut left = Vec::new();
         if let Some((name, staged)) = self.staged.take() {
             if let Err(error) = staged.try_discard() {
-                left.push(format!("{name} ({error})"));
+                left.push(format!(
+                    "{name} stays: a new file made ready that could not be deleted ({error}); \
+                     it can be deleted"
+                ));
             }
         }
         // Closed first, so that nothing of ours keeps the kept name.
         self.old = None;
-        if let Some((name, kept)) = self.kept.take() {
+        if let Some((_, kept)) = self.kept.take() {
+            // It says which name stays, and why.
             if let Err(error) = kept.try_remove_spare() {
-                left.push(format!("{name} ({error})"));
+                left.push(error.to_string());
             }
         }
-        (!left.is_empty()).then(|| {
-            format!(
-                "these names made ready beside the chain could not be removed again, and can be \
-                 deleted (the chain itself is unchanged): {}",
-                left.join(", ")
-            )
-        })
+        (!left.is_empty()).then(|| format!("names beside the chain: {}", left.join("; ")))
     }
 
     /// `error`, telling also what [`Self::undo`] left.

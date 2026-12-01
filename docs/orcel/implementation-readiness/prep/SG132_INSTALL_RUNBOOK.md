@@ -388,10 +388,16 @@ First try to keep the trail:
    the service, the reset does every step except the last, under the chain's lock: it opens the old file to be
    replaced, keeps it under its `quarantine-reset-*` name and creates the new file beside it. So each of these
    is found before the service is asked. If that fails, or the service refuses, those names are removed again
-   (on a volume without hard links a whole copy of the old file stays) and nothing is reset; a name that
-   cannot be removed is named in the message and can be deleted. The chain's lock stays held while the
-   Orcel Authority box is open (up to about 7 minutes), so an Orcel client still running waits about 10
-   seconds and then refuses with busy. Once the service has answered, only writing the new file's first
+   and nothing is reset. A name that stays is named in the message with what to do: a second name that could
+   not be deleted can be deleted; a whole copy of the old file (on a volume without hard links) can be
+   deleted once the chain verifies; a kept name of a chain that is no longer at its path may be its only
+   name, so keep it. While the reset waits, its new file is open to nobody else for writing, moving or
+   deleting. On a volume without hard links the old file is locked against writing from before it is
+   copied until it is replaced, but a program that mapped it for writing before can still change it; the
+   reset then finds the change and refuses. The chain's lock stays held while the Orcel Authority box is
+   open (up to about 7 minutes), so an Orcel client still running waits about 10 seconds and then refuses
+   with busy. That wait is bounded within one process too, so under heavy contention a writer queued behind
+   others in the same orceld can also get busy. Once the service has answered, only writing the new file's first
    record and one rename are left. If that fails (the folder's rights changed meanwhile, say), the old chain
    is unchanged: fix the cause and run the reset again, which finds the reset the service already made and
    opens the file. If either operation says the new file was put in place but something failed after that,

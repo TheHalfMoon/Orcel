@@ -562,13 +562,23 @@ fn a_read_only_file_is_refused_with_its_remedy() {
     std::fs::set_permissions(dir.at("name"), writable).expect("writable");
     old(&place);
     // Another cause gets no such advice.
-    let denied = std::process::Command::new("icacls")
-        .arg(dir.at("name"))
-        .args(["/deny", "*S-1-1-0:(WD)"])
-        .stdout(std::process::Stdio::null())
-        .status()
-        .expect("icacls");
-    assert!(denied.success());
+    let icacls = |args: &[&str]| {
+        std::process::Command::new("icacls")
+            .arg(dir.at("name"))
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    /// Takes the deny rule away again, also when an assertion fails.
+    struct Undeny<F: Fn(&[&str]) -> bool>(F);
+    impl<F: Fn(&[&str]) -> bool> Drop for Undeny<F> {
+        fn drop(&mut self) {
+            (self.0)(&["/remove:d", "*S-1-1-0"]);
+        }
+    }
+    assert!(icacls(&["/deny", "*S-1-1-0:(WD)"]));
+    let _undeny = Undeny(icacls);
     let error = place.open().expect_err("denied");
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     assert!(!error.to_string().contains("attribute"), "{error}");
@@ -597,7 +607,7 @@ fn a_kept_file_is_flushed_before_its_name() {
         place.keep_with(
             &file,
             &to,
-            hard_link,
+            |file: &File, from: &Path, to: &Path| place.hard_link(file, from, to),
             |_| done("flush", flushes),
             |synced| {
                 assert_eq!(synced, to);
@@ -711,26 +721,24 @@ fn a_swap_puts_no_other_file_in_place() {
     let dir = Dir::new("swap-staged");
     let place = dir.place();
     let new = staged(&dir, &place);
-    dir.take("staged");
+    // Nothing can take the staged file's name from it.
+    assert!(std::fs::rename(dir.at("staged"), dir.at("staged-away")).is_err());
     let file = old(&place);
     let kept = place.keep(&file, &dir.at("kept")).expect("keep");
-    match place.swap(&new, Some((file, &kept))) {
-        Ok(()) => assert_eq!(dir.read("name"), b"new"),
-        Err(error) => {
-            assert!(!error.landed);
-            assert_eq!(dir.read("name"), b"one");
-        }
-    }
-    assert_eq!(dir.read("staged"), b"taken");
+    place.swap(&new, Some((file, &kept))).expect("swap");
+    assert_eq!(dir.read("name"), b"new");
+    assert_eq!(dir.names(), ["kept", "name"]);
     let dir = Dir::new("discard-staged");
     let place = dir.place();
     let new = staged(&dir, &place);
-    dir.take("staged");
+    assert!(std::fs::rename(dir.at("staged"), dir.at("staged-away")).is_err());
     new.discard();
-    assert_eq!(dir.read("staged"), b"taken");
+    assert_eq!(dir.names(), ["name"]);
 }
 
 /// What took the place right after the rename is not taken for the new file.
+/// (On Windows nothing can take it while the staged handle is open.)
+#[cfg(not(windows))]
 #[test]
 fn a_swap_is_checked_once_it_is_made() {
     let dir = Dir::new("swap-landed");
@@ -743,6 +751,27 @@ fn a_swap_is_checked_once_it_is_made() {
         .expect_err("another file");
     assert!(error.landed);
     assert_eq!(dir.read("name"), b"taken");
+}
+
+/// On Windows the new file's name cannot be taken right after the rename.
+#[cfg(windows)]
+#[test]
+fn a_swapped_file_keeps_its_name_while_it_is_held() {
+    let dir = Dir::new("swap-landed");
+    let place = dir.place();
+    let staged = staged(&dir, &place);
+    let file = old(&place);
+    let kept = place.keep(&file, &dir.at("kept")).expect("keep");
+    let taken = std::cell::Cell::new(None);
+    place
+        .swap_with(&staged, Some((file, &kept)), || {
+            taken.set(Some(
+                std::fs::rename(dir.at("name"), dir.at("name-away")).is_ok(),
+            ));
+        })
+        .expect("swap");
+    assert_eq!(taken.get(), Some(false));
+    assert_eq!(dir.read("name"), b"new");
 }
 
 /// The handle-based calls on Windows take names longer than MAX_PATH, and
@@ -777,8 +806,15 @@ fn the_plain_rename_replaces_only_when_told() {
     let dir = Dir::new("plain");
     let place = dir.place();
     let new = staged(&dir, &place);
-    let rename =
-        |flag| super::win::set_name(&new.file, FileRenameInformation, flag, &dir.at("name"));
+    let rename = |flag| {
+        super::win::set_name(
+            &new.file,
+            None,
+            FileRenameInformation,
+            flag,
+            &dir.at("name"),
+        )
+    };
     let taken = rename(0).expect_err("taken");
     assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(dir.read("name"), b"one");
@@ -825,6 +861,7 @@ fn the_held_folder_and_those_above_it_stay_during_swaps() {
         })
     };
     place.swap(&staged, Some((file, &kept))).expect("swap");
+    drop(staged);
     for round in 0..50 {
         let file = place.open().expect("open").expect("file");
         let kept = place
@@ -833,6 +870,7 @@ fn the_held_folder_and_those_above_it_stay_during_swaps() {
         let mut staged = place.stage(&b.join("staged")).expect("stage");
         staged.write(b"again").expect("write");
         place.swap(&staged, Some((file, &kept))).expect("swap");
+        drop(staged);
     }
     stop.store(true, Ordering::Relaxed);
     racer.join().expect("racer");
@@ -1136,6 +1174,7 @@ fn a_copied_file_cannot_be_written_elsewhere_until_it_is_replaced() {
     assert!((&writer).write_all(b"Z").is_err(), "written while kept");
     let staged = staged(&dir, &place);
     place.swap(&staged, Some((file, &kept))).expect("swap");
+    drop(staged);
     assert_eq!(dir.read("kept"), b"one");
     assert_eq!(dir.read("name"), b"new");
     drop(kept);
@@ -1187,4 +1226,212 @@ fn a_read_only_file_loses_its_spare_names() {
     set_read_only(&dir.at("name"), false);
     assert_eq!(dir.names(), ["name"]);
     assert_eq!(dir.read("name"), b"one");
+}
+
+/// A staged file can be neither moved, renamed, deleted nor written by
+/// another handle, and the swap then puts it at the place, in its folder.
+#[cfg(windows)]
+#[test]
+fn a_staged_file_is_closed_to_others_until_it_is_swapped() {
+    let dir = Dir::new("staged-closed");
+    let other = Dir::new("staged-closed-other");
+    let place = dir.place();
+    let file = old(&place);
+    let kept = place.keep(&file, &dir.at("kept")).expect("keep");
+    let staged = staged(&dir, &place);
+    assert!(std::fs::rename(dir.at("staged"), other.at("name")).is_err());
+    assert!(std::fs::remove_file(dir.at("staged")).is_err());
+    let writer = OpenOptions::new().write(true).open(dir.at("staged"));
+    assert!(writer.is_err(), "opened for writing");
+    place.swap(&staged, Some((file, &kept))).expect("swap");
+    assert_eq!(dir.names(), ["kept", "name"]);
+    assert_eq!(dir.read("name"), b"new");
+    assert_eq!(other.names(), ["name"]);
+    assert_eq!(other.read("name"), b"one");
+}
+
+/// A link made through a handle goes into the held folder, never into the
+/// folder the file is in now.
+#[cfg(windows)]
+#[test]
+fn a_link_is_made_in_the_held_folder() {
+    let dir = Dir::new("link-held");
+    let other = Dir::new("link-held-other");
+    let place = dir.place();
+    let elsewhere = File::open(other.at("name")).expect("open");
+    super::win::link(&elsewhere, &place.directory, &dir.at("linked")).expect("link");
+    assert_eq!(dir.names(), ["linked", "name"]);
+    assert_eq!(other.names(), ["name"]);
+}
+
+/// An old file moved to another folder after it was opened is not kept, and
+/// no name is made for it in either folder.
+#[cfg(windows)]
+#[test]
+fn an_old_file_moved_away_after_it_was_opened_is_not_kept() {
+    let dir = Dir::new("old-moved");
+    let other = Dir::new("old-moved-other");
+    let place = dir.place();
+    let file = old(&place);
+    std::fs::rename(dir.at("name"), other.at("moved")).expect("moved");
+    let error = place
+        .keep(&file, &dir.at("kept"))
+        .expect_err("kept a file that left the folder");
+    assert!(error.to_string().contains("directory"), "{error}");
+    assert_eq!(dir.names(), Vec::<String>::new());
+    assert_eq!(other.names(), ["moved", "name"]);
+}
+
+/// A file held open without sharing deletion, as the chain's lock is, keeps
+/// its name against a POSIX rename, a replacing link, a rename by path and a
+/// POSIX delete.
+#[cfg(windows)]
+#[test]
+fn a_file_held_without_delete_sharing_keeps_its_name() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows::Wdk::Storage::FileSystem::{
+        FileLinkInformation, FileRenameInformationEx, FILE_RENAME_IGNORE_READONLY_ATTRIBUTE,
+        FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS,
+    };
+    const READ_AND_WRITE: u32 = 0x1 | 0x2;
+    const DELETE_AND_WRITE_ATTRIBUTES: u32 = 0x0001_0000 | 0x100;
+    let dir = Dir::new("held-lock");
+    dir.write("lock", b"");
+    let held = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .share_mode(READ_AND_WRITE)
+        .open(dir.at("lock"))
+        .expect("held");
+    let place = dir.place();
+    let other = place.stage(&dir.at("other")).expect("other file");
+    let flags = FILE_RENAME_REPLACE_IF_EXISTS
+        | FILE_RENAME_POSIX_SEMANTICS
+        | FILE_RENAME_IGNORE_READONLY_ATTRIBUTE;
+    let lock = dir.at("lock");
+    let renamed = super::win::set_name(&other.file, None, FileRenameInformationEx, flags, &lock);
+    let linked = super::win::set_name(&other.file, None, FileLinkInformation, 1, &lock);
+    let deleted = OpenOptions::new()
+        .access_mode(DELETE_AND_WRITE_ATTRIBUTES)
+        .open(&lock)
+        .and_then(|it| super::win::delete(&it));
+    let same = identity(&held).ok() == identity_at(&lock).ok();
+    drop(held);
+    other.discard();
+    assert!(renamed.is_err(), "renamed over");
+    assert!(linked.is_err(), "linked over");
+    assert!(deleted.is_err(), "deleted");
+    assert!(same, "the name lost its file");
+}
+
+/// A program that mapped the old file for writing before it was copied can
+/// still write through the mapping (a byte lock does not stop that); the
+/// content compared before the rename then stops the swap, and the copy and
+/// the changed file both stay.
+#[cfg(windows)]
+#[test]
+fn a_write_through_an_earlier_mapping_stops_the_swap() {
+    let dir = Dir::new("mapped-write");
+    let control = Dir::new("mapped-write-control");
+    let (go, done, ready) = (control.at("go"), control.at("done"), control.at("ready"));
+    let script = "$ErrorActionPreference='Stop'; \
+        $fs=[System.IO.File]::Open($env:MAP_FILE,'Open','ReadWrite','ReadWrite, Delete'); \
+        $m=[System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateFromFile($fs,[NullString]::Value,0,'ReadWrite',$null,'None',$false); \
+        $v=$m.CreateViewAccessor(0,0,'ReadWrite'); \
+        [System.IO.File]::WriteAllText($env:MAP_READY,'x'); \
+        while (-not [System.IO.File]::Exists($env:MAP_GO)) { Start-Sleep -Milliseconds 20 }; \
+        $v.Write(0,[byte]88); $v.Flush(); \
+        [System.IO.File]::WriteAllText($env:MAP_DONE,'x'); \
+        Start-Sleep -Seconds 3; $v.Dispose(); $m.Dispose(); $fs.Dispose()";
+    let mut child = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("MAP_FILE", dir.at("name"))
+        .env("MAP_READY", &ready)
+        .env("MAP_GO", &go)
+        .env("MAP_DONE", &done)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("powershell");
+    let wait = |path: &Path| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        path.exists()
+    };
+    if !wait(&ready) {
+        let _ = child.kill();
+        panic!("the mapper did not start");
+    }
+    let place = dir.place();
+    let file = old(&place);
+    let kept = keep_copy(&place, &file, &dir.at("kept")).expect("keep");
+    std::fs::write(&go, b"x").expect("go");
+    let wrote = wait(&done);
+    let staged = staged(&dir, &place);
+    let swapped = place.swap(&staged, Some((file, &kept)));
+    let _ = child.wait();
+    if swapped.is_err() {
+        staged.discard();
+    }
+    if wrote && dir.read("name") != b"one" {
+        let error = swapped.expect_err("swapped although the file changed");
+        assert!(!error.landed);
+        assert!(
+            error.error.to_string().contains("changed"),
+            "{}",
+            error.error
+        );
+        assert_eq!(dir.read("kept"), b"one");
+    }
+}
+
+/// A copy that stays is named when it is to be taken away.
+#[test]
+fn a_copy_that_stays_is_named() {
+    let dir = Dir::new("copy-stays");
+    let place = dir.place();
+    let file = old(&place);
+    let kept = keep_copy(&place, &file, &dir.at("kept")).expect("keep");
+    drop(file);
+    let error = kept.try_remove_spare().expect_err("a copy stays");
+    assert!(error.to_string().contains("kept"), "{error}");
+    assert_eq!(dir.names(), ["kept", "name"]);
+}
+
+/// A kept name of a file no longer at its place stays, as it may be the
+/// file's only name, and is named.
+#[test]
+fn a_kept_name_of_a_file_gone_from_its_place_is_named() {
+    let dir = Dir::new("kept-of-gone");
+    let place = dir.place();
+    let file = old(&place);
+    let kept = place.keep(&file, &dir.at("kept")).expect("keep");
+    drop(file);
+    std::fs::remove_file(dir.at("name")).expect("gone");
+    let error = kept.try_remove_spare().expect_err("the kept name stays");
+    assert!(error.to_string().contains("kept"), "{error}");
+    assert_eq!(dir.names(), ["kept"]);
+    assert_eq!(dir.read("kept"), b"one");
+}
+
+/// A staged file that grew behind the swap's back is not put in place.
+#[test]
+fn a_staged_file_not_as_it_was_written_is_not_swapped() {
+    let dir = Dir::new("staged-grown");
+    let place = dir.place();
+    let mut staged = staged(&dir, &place);
+    // As if written by someone else: the count of what was written is not
+    // told about it.
+    staged.file.write_all(b"more").expect("more");
+    let error = place.swap(&staged, None).expect_err("swapped");
+    assert!(!error.landed);
+    assert!(
+        error.error.to_string().contains("written"),
+        "{}",
+        error.error
+    );
+    staged.discard();
+    assert_eq!(dir.names(), ["name"]);
 }

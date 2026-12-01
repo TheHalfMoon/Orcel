@@ -3448,10 +3448,15 @@ fn chain_resets_under_several_spellings_run_one_after_another() -> TestResult {
     write(&path, 3)?;
     let before = std::fs::read(&path).map_err(|e| e.to_string())?;
     let dotted = dir.join(".").join("audit-chain.jsonl");
-    let mut spellings = vec![path.clone(), dotted];
     // Another letter case is the same name only where names ignore it.
     #[cfg(windows)]
-    spellings.push(PathBuf::from(path.to_string_lossy().to_uppercase()));
+    let spellings = [
+        path.clone(),
+        dotted,
+        PathBuf::from(path.to_string_lossy().to_uppercase()),
+    ];
+    #[cfg(not(windows))]
+    let spellings = [path.clone(), dotted];
     let results: Vec<_> = std::thread::scope(|scope| {
         let handles: Vec<_> = spellings
             .iter()
@@ -4100,5 +4105,293 @@ fn chain_device_like_names_are_refused_or_plain_files() -> TestResult {
         let _ = std::fs::remove_dir_all(&dir);
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// The `.recovering-*` (staged) names in `dir`.
+#[cfg(windows)]
+fn staged_names(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if entry.file_name().to_string_lossy().contains(".recovering-") {
+            names.push(entry.path());
+        }
+    }
+    Ok(names)
+}
+
+/// While a reset waits, its new file can be neither moved elsewhere nor
+/// written by another program; the reset then opens it in place and a
+/// file of the chain's name in another folder stays as it was.
+#[cfg(windows)]
+#[test]
+fn chain_the_new_file_is_closed_to_others_while_the_reset_waits() -> TestResult {
+    let dir = sandbox("new-file-closed")?;
+    let other = sandbox("new-file-closed-other")?;
+    let path = dir.join("audit-chain.jsonl");
+    let elsewhere = other.join("audit-chain.jsonl");
+    write(&path, 3)?;
+    write(&elsewhere, 2)?;
+    let elsewhere_before = std::fs::read(&elsewhere).map_err(|e| e.to_string())?;
+    let ready = crate::prepare_reset(&path, ORCELD_LOG).map_err(|e| e.to_string())?;
+    let staged = staged_names(&dir)?;
+    let [staged] = staged.as_slice() else {
+        return Err(format!("staged: {staged:?}"));
+    };
+    let moved = std::fs::rename(staged, other.join("moved"));
+    let written = std::fs::OpenOptions::new().write(true).open(staged);
+    let opened = ready.open(reset_record());
+    let elsewhere_after = std::fs::read(&elsewhere).map_err(|e| e.to_string())?;
+    let verdict = verify_file(&path).map(|report| report.verdict);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&other);
+    assert!(moved.is_err(), "moved");
+    assert!(written.is_err(), "opened for writing");
+    opened.map_err(|e| e.to_string())?;
+    assert_eq!(elsewhere_after, elsewhere_before);
+    assert_eq!(verdict.map_err(|e| e.to_string())?, Verdict::ResetByOwner);
+    Ok(())
+}
+
+/// The child half of the test below; does nothing in a normal run.
+#[test]
+fn chain_child_appender() -> TestResult {
+    let (Some(path), Some(out)) = (
+        std::env::var_os("ORCEL_TEST_CHILD_CHAIN"),
+        std::env::var_os("ORCEL_TEST_CHILD_OUT"),
+    ) else {
+        return Ok(());
+    };
+    let started = std::time::Instant::now();
+    let writer = ChainWriter::open(Path::new(&path), ORCELD_LOG).map_err(|e| e.to_string())?;
+    let result = writer.append(draft(77));
+    let kind = match &result {
+        Ok(_) => "ok".to_owned(),
+        Err(ChainError::Busy) => "busy".to_owned(),
+        Err(other) => format!("error {other}"),
+    };
+    std::fs::write(
+        Path::new(&out),
+        format!("{} {kind}", started.elapsed().as_millis()),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// A writer in another process, while a reset holds the lock, gives up as
+/// `Busy` after about [`LOCK_WAIT`] and changes nothing.
+#[test]
+fn chain_a_writer_in_another_process_gives_up_busy() -> TestResult {
+    let dir = sandbox("child-busy")?;
+    let path = dir.join("audit-chain.jsonl");
+    write(&path, 3)?;
+    let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let out_dir = sandbox("child-busy-out")?;
+    let out = out_dir.join("out");
+    let ready = crate::prepare_reset(&path, ORCELD_LOG).map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut child = std::process::Command::new(&exe)
+        .args([
+            "--exact",
+            "chain_tests::chain_child_appender",
+            "--test-threads=1",
+        ])
+        .env("ORCEL_TEST_CHILD_CHAIN", &path)
+        .env("ORCEL_TEST_CHILD_OUT", &out)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    let status = loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            break Some(status);
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    drop(ready);
+    let wrong = left_over(&dir, &path, &before);
+    let said = std::fs::read_to_string(&out).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&out_dir);
+    let status = status.ok_or("the child was still waiting after 40 s")?;
+    assert!(status.success(), "{status}");
+    let (ms, kind) = said.split_once(' ').ok_or("no answer from the child")?;
+    let ms: u64 = ms.parse().map_err(|_| "elapsed")?;
+    assert_eq!(kind, "busy");
+    assert!((8_000..=14_000).contains(&ms), "{ms} ms");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// A second reset under another spelling, waiting while the first is given
+/// up, goes on once the lock is free and keeps the original exactly once.
+#[test]
+fn chain_a_waiting_reset_goes_on_once_the_first_is_given_up() -> TestResult {
+    let dir = sandbox("second-waits")?;
+    let path = dir.join("audit-chain.jsonl");
+    write(&path, 3)?;
+    let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let first = crate::prepare_reset(&path, ORCELD_LOG).map_err(|e| e.to_string())?;
+    let dotted = dir.join(".").join("audit-chain.jsonl");
+    let second = std::thread::spawn(move || {
+        let reset = json!({"event_digest": "d".repeat(64), "authority_seq": 7});
+        crate::open_after_reset(&dotted, ORCELD_LOG, reset)
+            .map(|opened| opened.moved_to)
+            .map_err(|e| e.to_string())
+    });
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let abandoned = first.abandon().map_err(|e| e.to_string());
+    let second = second.join().map_err(|_| "the second reset panicked")?;
+    let kept = kept_files(&dir)?;
+    let staged = staged_files(&dir)?;
+    let verdict = verify_file(&path).map(|report| report.verdict);
+    let mut originals = 0;
+    for name in &kept {
+        if std::fs::read(dir.join(name)).map_err(|e| e.to_string())? == before {
+            originals += 1;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    abandoned?;
+    second?;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(originals, 1);
+    assert_eq!(staged, 0);
+    assert_eq!(verdict.map_err(|e| e.to_string())?, Verdict::ResetByOwner);
+    Ok(())
+}
+
+/// A panic while a reset waits (in the service call, say) unwinds through
+/// the reset made ready: nothing is left and the lock is free at once.
+#[test]
+fn chain_a_panic_while_a_reset_waits_leaves_nothing() -> TestResult {
+    let dir = sandbox("panic")?;
+    let path = dir.join("audit-chain.jsonl");
+    let writer = write(&path, 3)?;
+    let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ready = crate::prepare_reset(&path, ORCELD_LOG);
+        std::panic::panic_any("the service call panicked");
+    }));
+    assert!(caught.is_err());
+    let wrong = left_over(&dir, &path, &before);
+    let started = std::time::Instant::now();
+    let appended = writer.append(draft(50)).map(|_| ());
+    let took = started.elapsed();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    appended.map_err(|e| e.to_string())?;
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+    Ok(())
+}
+
+/// When the chain is no longer at its path when a reset is given up or
+/// opened, its kept name stays (it may be the file's only name) and the
+/// error names it; no new file is left.
+#[cfg(windows)]
+#[test]
+fn chain_a_kept_name_that_stays_is_named() -> TestResult {
+    let mut wrong = Vec::new();
+    for open in [false, true] {
+        let dir = sandbox("kept-stays")?;
+        let other = sandbox("kept-stays-other")?;
+        let path = dir.join("audit-chain.jsonl");
+        write(&path, 3)?;
+        let ready = crate::prepare_reset(&path, ORCELD_LOG).map_err(|e| e.to_string())?;
+        std::fs::rename(&path, other.join("moved")).map_err(|e| e.to_string())?;
+        let result = if open {
+            ready.open(reset_record()).map(|_| ())
+        } else {
+            ready.abandon()
+        };
+        let kept = kept_files(&dir)?;
+        let text = result.map_err(|e| e.to_string());
+        if kept.len() != 1 {
+            wrong.push(format!("open={open}: kept {kept:?}"));
+        }
+        for name in &kept {
+            if !text
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.contains(name.as_str()))
+            {
+                wrong.push(format!("open={open}: {name} not named ({text:?})"));
+            }
+        }
+        if staged_files(&dir)? != 0 {
+            wrong.push(format!("open={open}: a new file is left"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// While another thread keeps moving the chain to another folder and back,
+/// resets made ready and given up make no name in the other folder, and a
+/// reset given up without an error leaves no kept name.
+#[cfg(windows)]
+#[test]
+fn chain_a_chain_moved_back_and_forth_leaves_no_name_unreported() -> TestResult {
+    use std::sync::atomic::AtomicBool;
+    let dir = sandbox("moved-back-and-forth")?;
+    let other = sandbox("moved-back-and-forth-other")?;
+    let path = dir.join("audit-chain.jsonl");
+    write(&path, 3)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let mover = {
+        let (stop, path, away) = (stop.clone(), path.clone(), other.join("away"));
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                if std::fs::rename(&path, &away).is_ok() {
+                    while std::fs::rename(&away, &path).is_err() {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        })
+    };
+    let back = |path: &Path| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !path.exists() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+    };
+    let mut silent = Vec::new();
+    for _ in 0..300 {
+        let given_up = crate::prepare_reset(&path, ORCELD_LOG).map(|ready| ready.abandon());
+        back(&path);
+        let kept = kept_files(&dir)?;
+        if matches!(given_up, Ok(Ok(()))) {
+            silent.extend(kept.iter().cloned());
+        }
+        // Names that were reported are cleared for the next round.
+        for name in kept {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    mover.join().map_err(|_| "mover")?;
+    let other_names: Vec<String> = std::fs::read_dir(&other)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "away")
+        .collect();
+    let verdict = verify_file(&path).map(|report| report.verdict);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&other);
+    assert!(
+        other_names.is_empty(),
+        "names in the other folder: {other_names:?}"
+    );
+    assert!(silent.is_empty(), "kept names left after an Ok: {silent:?}");
+    assert_eq!(verdict.map_err(|e| e.to_string())?, Verdict::Intact);
     Ok(())
 }

@@ -5,10 +5,12 @@
 //! can work in a directory of the unelevated user), so a file is worked on
 //! through the handle it was opened or created with, which is opened without
 //! following a link, and a name counts only while that file has it. On
-//! Windows the link, the rename and every delete go through such a handle
-//! and cannot leave its directory, and each handle, the lock's included, must
-//! be in the directory, which is held open so that it can be neither renamed
-//! nor deleted meanwhile. On Unix, where no elevated command does this, names
+//! Windows the link, the rename and every delete go through such a handle,
+//! the link and the rename name the held directory itself as where the new
+//! name goes, and each handle, the lock's included, must be in the directory
+//! (checked again just before the rename), which is held open so that it can
+//! be neither renamed nor deleted meanwhile. The new file is open to nobody
+//! else for writing, renaming or deleting while it is staged. On Unix, where no elevated command does this, names
 //! are checked just before they are used. A process that writes to the
 //! directory without taking the lock can still interfere; what it puts at
 //! one of the names is neither copied nor linked nor deleted nor taken for
@@ -24,9 +26,10 @@ use std::path::{Path, PathBuf};
 #[derive(Debug)]
 pub struct Place {
     path: PathBuf,
-    /// Held without sharing it for deletion.
+    /// Held without sharing it for deletion; where links and renames put
+    /// their names.
     #[cfg(windows)]
-    _directory: File,
+    directory: File,
     #[cfg(windows)]
     id: Identity,
 }
@@ -38,6 +41,8 @@ pub struct Staged {
     file: File,
     #[cfg(not(windows))]
     path: PathBuf,
+    /// How many bytes were written through `file`.
+    written: u64,
 }
 
 /// The old file kept under a second name, by [`Place::keep`].
@@ -51,8 +56,10 @@ pub struct Kept {
     /// The copy, if this is a copy of the file.
     copied: Option<Copied>,
     /// For a copy, on Windows: a handle of the old file, whose bytes are
-    /// locked against writing from before the copy is made until
-    /// they are replaced or this is dropped.
+    /// locked against writing from before the copy is made until they are
+    /// replaced or this is dropped. A byte lock does not stop a program that
+    /// mapped the file for writing before: what it writes is found when the
+    /// content is compared before the rename, which then refuses.
     #[cfg(windows)]
     locked: std::sync::Mutex<Option<File>>,
 }
@@ -156,7 +163,7 @@ impl Place {
             let id = identity(&held)?;
             Ok(Self {
                 path,
-                _directory: held,
+                directory: held,
                 id,
             })
         }
@@ -231,7 +238,24 @@ impl Place {
     /// followed ([`io::ErrorKind::AlreadyExists`]). On an error nothing is
     /// kept, or at most a whole copy.
     pub fn keep(&self, file: &File, to: &Path) -> io::Result<Kept> {
-        self.keep_with(file, to, hard_link, File::sync_all, sync_parent_dir)
+        let link = |file: &File, from: &Path, to: &Path| self.hard_link(file, from, to);
+        self.keep_with(file, to, link, File::sync_all, sync_parent_dir)
+    }
+
+    /// Gives `file` the name `to` too. On Windows the link is made of the
+    /// handle, in the held directory; elsewhere of what is at `from`, which
+    /// the caller then compares.
+    fn hard_link(&self, file: &File, from: &Path, to: &Path) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            let _ = from;
+            win::link(file, &self.directory, to)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = file;
+            std::fs::hard_link(from, to)
+        }
     }
 
     fn keep_with(
@@ -250,13 +274,36 @@ impl Place {
             #[cfg(windows)]
             locked: std::sync::Mutex::new(None),
         };
+        // The file must still be in the held directory: a link of a file
+        // moved elsewhere would keep nothing of the place.
+        self.contains(file)?;
         let flushed = match link(file, &self.path, to) {
-            Ok(()) => {
-                // Whatever it is that was linked.
-                kept.linked = identity_at(to).ok();
-                // The linked file's bytes may not be on disk yet.
-                is_at(file, to).and_then(|()| flush(file))
-            }
+            Ok(()) => match (identity(file), identity_at(to)) {
+                (Ok(ours), Ok(found)) if ours == found => {
+                    kept.linked = Some(ours);
+                    // Moved meanwhile: the link is taken away below.
+                    self.contains(file).and_then(|()| {
+                        // The linked file's bytes may not be on disk yet.
+                        flush(file)
+                    })
+                }
+                (Ok(_), Ok(found)) => {
+                    // Linked by name (Unix): taken away below if it is a
+                    // second name of what is at the place now.
+                    kept.linked = Some(found);
+                    Err(io::Error::other("another file took the file's place"))
+                }
+                (Err(error), _) | (_, Err(error)) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!(
+                            "{} was made as a second name of the file but cannot be checked \
+                             ({error}); if it is one, it can be deleted",
+                            to.display()
+                        ),
+                    ));
+                }
+            },
             Err(error) if hard_links_unsupported(&error) => {
                 // No other handle may change the file from before it is
                 // copied until it is replaced.
@@ -275,10 +322,10 @@ impl Place {
         };
         match flushed.and_then(|()| sync(to)) {
             Ok(()) => Ok(kept),
-            Err(error) => {
-                kept.remove_spare();
-                Err(error)
-            }
+            Err(error) => match kept.try_remove_spare() {
+                Ok(()) => Err(error),
+                Err(left) => Err(io::Error::new(error.kind(), format!("{error}; {left}"))),
+            },
         }
     }
 
@@ -318,7 +365,9 @@ impl Place {
 
     /// Creates the file `to` beside the place, owner-only on Unix. Whatever
     /// is at `to` is never replaced or followed
-    /// ([`io::ErrorKind::AlreadyExists`]).
+    /// ([`io::ErrorKind::AlreadyExists`]). On Windows it is open to others
+    /// for reading only: nobody else can write to it, rename it or delete it
+    /// while it is staged, nor, once swapped in, until it is dropped.
     pub fn stage(&self, to: &Path) -> io::Result<Staged> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -331,6 +380,7 @@ impl Place {
             file: options.open(to)?,
             #[cfg(not(windows))]
             path: to.to_path_buf(),
+            written: 0,
         };
         match self.contains(&staged.file) {
             Ok(()) => Ok(staged),
@@ -371,8 +421,20 @@ impl Place {
 
     fn rename(&self, staged: &Staged, old: Option<(File, &Kept)>) -> io::Result<()> {
         let replace = old.is_some();
+        // The new file is still where it was made, and as it was written.
+        self.contains(&staged.file).map_err(|_| {
+            io::Error::other("the new file is no longer in its folder; nothing was replaced")
+        })?;
+        if staged.file.metadata()?.len() != staged.written {
+            return Err(io::Error::other(
+                "the new file is not as it was written; nothing was replaced",
+            ));
+        }
         let mut open = Vec::new();
         if let Some((old, kept)) = old {
+            self.contains(&old).map_err(|_| {
+                io::Error::other("the old file is no longer in its folder; nothing was replaced")
+            })?;
             is_at(&old, &self.path)?;
             kept.holds(&old)?;
             #[cfg(windows)]
@@ -390,7 +452,7 @@ impl Place {
             // nobody who does not share it for deletion, and, if it was
             // copied, locked) while it is replaced, where the filesystem can
             // do that.
-            win::rename(&staged.file, &self.path, replace, open)
+            win::rename(&staged.file, &self.directory, &self.path, replace, open)
         }
         #[cfg(not(windows))]
         {
@@ -423,6 +485,7 @@ impl Staged {
     /// Writes `bytes` and flushes them to disk.
     pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.file.write_all(bytes)?;
+        self.written += bytes.len() as u64;
         self.file.sync_all()
     }
 
@@ -477,26 +540,44 @@ impl Kept {
         let _ = self.try_remove_spare();
     }
 
-    /// [`Self::remove_spare`], with the error if the kept name should have
-    /// been taken away and could not be.
+    /// [`Self::remove_spare`]. An error names the kept name when it stays:
+    /// as the file's possibly only name, as a copy, or because it could not
+    /// be deleted.
     pub fn try_remove_spare(self) -> io::Result<()> {
+        let to = self.to.display().to_string();
         let Some(file) = self.linked else {
-            return Ok(());
+            return match self.copied {
+                Some(_) => Err(io::Error::other(format!(
+                    "{to} stays: it is a whole copy of the file (the filesystem has no hard \
+                     links); it can be deleted once the chain verifies"
+                ))),
+                None => Ok(()),
+            };
         };
         if identity_at(&self.from).ok() != Some(file) {
-            return Ok(());
+            return Err(io::Error::other(format!(
+                "{to} stays: the file is no longer at {}, so it may be the file's only name; \
+                 keep it",
+                self.from.display()
+            )));
         }
         #[cfg(windows)]
-        {
-            win::delete_if(&self.to, file)
-        }
+        let deleted = win::delete_if(&self.to, file);
         #[cfg(not(windows))]
-        {
-            if identity_at(&self.to).ok() == Some(file) {
-                std::fs::remove_file(&self.to)?;
-            }
+        let deleted = if identity_at(&self.to).ok() == Some(file) {
+            std::fs::remove_file(&self.to)
+        } else {
             Ok(())
-        }
+        };
+        deleted.map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "{to} stays: it could not be deleted ({error}); it is a second name of the \
+                     file and can be deleted"
+                ),
+            )
+        })
     }
 
     /// The kept name.
@@ -541,22 +622,6 @@ fn itself(options: &mut OpenOptions) {
     win::not_through_a_link(options);
     #[cfg(not(any(unix, windows)))]
     let _ = options;
-}
-
-/// Gives `file` the name `to` too. On Windows the link is made of the handle,
-/// in the directory it was opened in; elsewhere of what is at `from`, which
-/// the caller then compares.
-fn hard_link(file: &File, from: &Path, to: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        let _ = from;
-        win::link(file, to)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = file;
-        std::fs::hard_link(from, to)
-    }
 }
 
 /// Whether the error says that the filesystem has no hard links, as against
@@ -674,6 +739,8 @@ mod win {
     pub(super) fn write_through_and_delete(options: &mut OpenOptions) {
         options
             .access_mode(FILE_GENERIC_WRITE.0 | FILE_READ_ATTRIBUTES.0 | DELETE.0)
+            // Others may read it, not write, rename or delete it.
+            .share_mode(FILE_SHARE_READ.0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_WRITE_THROUGH.0);
     }
 
@@ -910,10 +977,16 @@ mod win {
         )
     }
 
-    /// Renames `file` to the name of `to` in its own directory. `old`, the
-    /// file at `to` if it is replaced, is closed only where the filesystem
-    /// cannot replace an open file.
-    pub(super) fn rename(file: &File, to: &Path, replace: bool, open: Vec<File>) -> io::Result<()> {
+    /// Renames `file` to the name of `to` in `directory`. `open`, handles of
+    /// the file at `to` if it is replaced, are closed only where the
+    /// filesystem cannot replace an open file.
+    pub(super) fn rename(
+        file: &File,
+        directory: &File,
+        to: &Path,
+        replace: bool,
+        open: Vec<File>,
+    ) -> io::Result<()> {
         let replace = if replace {
             FILE_RENAME_REPLACE_IF_EXISTS
         } else {
@@ -922,27 +995,29 @@ mod win {
         // With these semantics also while others have the file at `to` open,
         // and also when it was made read-only meanwhile.
         let flags = replace | FILE_RENAME_POSIX_SEMANTICS | FILE_RENAME_IGNORE_READONLY_ATTRIBUTE;
-        match set_name(file, FileRenameInformationEx, flags, to) {
+        match set_name(file, Some(directory), FileRenameInformationEx, flags, to) {
             // A filesystem without them.
             Err(error) if unsupported(&error) => {
                 drop(open);
-                set_name(file, FileRenameInformation, replace, to)
+                set_name(file, Some(directory), FileRenameInformation, replace, to)
             }
             done => done,
         }
     }
 
-    /// Gives `file` the name of `to` in its own directory too, unless
-    /// something has it.
-    pub(super) fn link(file: &File, to: &Path) -> io::Result<()> {
-        set_name(file, FileLinkInformation, 0, to)
+    /// Gives `file` the name of `to` in `directory` too, unless something
+    /// has it.
+    pub(super) fn link(file: &File, directory: &File, to: &Path) -> io::Result<()> {
+        set_name(file, Some(directory), FileLinkInformation, 0, to)
     }
 
-    /// The system call itself: unlike the Win32 one it takes a bare name as
-    /// one in the file's own directory, so no path is resolved.
-    /// `FILE_LINK_INFORMATION` has the layout of `FILE_RENAME_INFORMATION`.
+    /// The system call itself: unlike the Win32 one it takes a bare name, in
+    /// `directory` (held open by its handle) or, without one, in the file's
+    /// own directory, so no path is resolved. `FILE_LINK_INFORMATION` has the
+    /// layout of `FILE_RENAME_INFORMATION`.
     pub(super) fn set_name(
         file: &File,
+        directory: Option<&File>,
         class: FILE_INFORMATION_CLASS,
         flags: u32,
         to: &Path,
@@ -958,9 +1033,12 @@ mod win {
         let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
         // SAFETY: `buffer` is zeroed, aligned for FILE_RENAME_INFORMATION and
         // holds at least `size` bytes: the fields and, from `name_at`, all of
-        // `name`. A zero root directory is none.
+        // `name`. A zero root directory is none; `directory` outlives the call.
         unsafe {
             (*info).Anonymous.Flags = flags;
+            if let Some(directory) = directory {
+                (*info).RootDirectory = HANDLE(directory.as_raw_handle());
+            }
             (*info).FileNameLength = (name.len() * 2) as u32;
             std::ptr::copy_nonoverlapping(
                 name.as_ptr(),
