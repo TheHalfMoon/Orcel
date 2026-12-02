@@ -1151,10 +1151,12 @@ fn denied_shapes_are_closed_in_every_registry() {
     assert!(!is_live_exposed("browser.snapshot"));
 }
 
+/// Every crate source, keyed by its path relative to `src/` with `/`
+/// separators (so a file in a subdirectory never matches a root-level name).
 fn crate_sources() -> Vec<(String, String)> {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut out = Vec::new();
-    let mut stack = vec![root];
+    let mut stack = vec![root.clone()];
     while let Some(dir) = stack.pop() {
         let entries = std::fs::read_dir(&dir).expect("src must be readable");
         for entry in entries {
@@ -1163,16 +1165,142 @@ fn crate_sources() -> Vec<(String, String)> {
                 stack.push(path);
             } else if path.extension().map(|ext| ext == "rs").unwrap_or(false) {
                 let text = std::fs::read_to_string(&path).expect("source must be readable");
-                out.push((
-                    path.file_name().unwrap().to_string_lossy().into_owned(),
-                    text,
-                ));
+                let relative = path
+                    .strip_prefix(&root)
+                    .expect("a crate source lies under src/")
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push((relative, text));
             }
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
+
+/// A test-only module admitted to spawn processes by a recorded rule change.
+/// It is admitted only while all of these hold:
+/// - the declaring file (a root-level source) declares it exactly as
+///   `cfg`, then the optional `#[path = "..."]`, then `mod <module>;`, each
+///   at the start of its own line (a commented-out `// #[cfg(...)]` does not
+///   match);
+/// - the module identifier appears exactly once in the declaring file, and
+///   so does the `#[path]` file name when there is one (a second
+///   `#[path = "..."] mod other;` or a `pub mod` would add one);
+/// - no other source has a `#[path` attribute or an `include!` that names
+///   the module's file stem;
+/// - the admitted file is that exact relative path, never another file with
+///   the same base name.
+///
+/// Known limit: a file name assembled at compile time (`concat!`, a macro
+/// expanding to `#[path]`) is not recognised.
+struct TestOnlyModule<'a> {
+    declaring: &'a str,
+    cfg: &'a str,
+    path: Option<&'a str>,
+    module: &'a str,
+}
+
+impl TestOnlyModule<'_> {
+    /// The admitted file's path relative to `src/`.
+    fn file(&self) -> String {
+        self.path
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{}.rs", self.module))
+    }
+
+    fn holds(&self, sources: &[(String, String)]) -> bool {
+        let Some(text) = sources
+            .iter()
+            .find(|(file, _)| file == self.declaring)
+            .map(|(_, text)| text.replace("\r\n", "\n"))
+        else {
+            return false;
+        };
+        let mut block = format!("{}\n", self.cfg);
+        if let Some(path) = self.path {
+            block.push_str(&format!("#[path = \"{path}\"]\n"));
+        }
+        block.push_str(&format!("mod {};\n", self.module));
+        let anchored = text.starts_with(&block) || text.contains(&format!("\n{block}"));
+        let named_once = identifier_count(&text, self.module) == 1
+            && self.path.is_none_or(|path| text.matches(path).count() == 1);
+        let file = self.file();
+        let stem = file.trim_end_matches(".rs");
+        let pulled_in_elsewhere = sources.iter().any(|(other, other_text)| {
+            other != self.declaring
+                && *other != file
+                && (names_in_directive(other_text, "#[path", stem)
+                    || names_in_directive(other_text, "include!", stem))
+        });
+        anchored && named_once && !pulled_in_elsewhere
+    }
+
+    fn admits(&self, sources: &[(String, String)], file: &str) -> bool {
+        file == self.file() && self.holds(sources)
+    }
+}
+
+/// Occurrences of `ident` not joined to other identifier characters.
+fn identifier_count(text: &str, ident: &str) -> usize {
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices(ident)
+        .filter(|(at, _)| {
+            let before = text[..*at].chars().next_back();
+            let after = text[at + ident.len()..].chars().next();
+            !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+        })
+        .count()
+}
+
+/// Whether some `directive` (`#[path` or `include!`) names `stem` within
+/// the next 200 characters (an attribute or macro call split over lines is
+/// still seen).
+fn names_in_directive(text: &str, directive: &str, stem: &str) -> bool {
+    text.match_indices(directive).any(|(at, _)| {
+        let end = (at + 200).min(text.len());
+        let end = (end..=text.len())
+            .find(|i| text.is_char_boundary(*i))
+            .unwrap_or(text.len());
+        text[at..end].contains(stem)
+    })
+}
+
+const UNIX_TEST_CFG: &str = "#[cfg(all(test, unix))]";
+const WINDOWS_TEST_CFG: &str = "#[cfg(all(test, windows))]";
+const LINUX_TEST_CFG: &str = "#[cfg(all(test, not(windows), not(target_os = \"macos\")))]";
+
+fn unix_test_module(module: &str) -> TestOnlyModule<'_> {
+    TestOnlyModule {
+        declaring: "lib.rs",
+        cfg: UNIX_TEST_CFG,
+        path: None,
+        module,
+    }
+}
+
+const LINUX_TESTS: TestOnlyModule<'static> = TestOnlyModule {
+    declaring: "discovery.rs",
+    cfg: LINUX_TEST_CFG,
+    path: Some("discovery_linux_tests.rs"),
+    module: "linux_tests",
+};
+
+const JUNCTION_TESTS: TestOnlyModule<'static> = TestOnlyModule {
+    declaring: "persistent_profile.rs",
+    cfg: WINDOWS_TEST_CFG,
+    path: Some("persistent_profile_tests.rs"),
+    module: "junction_tests",
+};
+
+const OS_NETWORK_TESTS: TestOnlyModule<'static> = TestOnlyModule {
+    declaring: "lib.rs",
+    cfg: WINDOWS_TEST_CFG,
+    path: None,
+    module: "os_network_native_tests",
+};
 
 #[test]
 fn no_shell_script_or_remote_process_surface_exists() {
@@ -1252,69 +1380,25 @@ fn no_shell_script_or_remote_process_surface_exists() {
     // (recorded the same way). A6
     // (unix_rehearsal.rs) spawns only through A2's `python_fixture`, pinned
     // below under the same guard.
-    let lib = sources
-        .iter()
-        .find(|(file, _)| file == "lib.rs")
-        .map(|(_, text)| text.replace("\r\n", "\n"))
-        .expect("lib.rs is a crate source");
-    // Exactly one declaration, private, directly under the Unix test cfg:
-    // a second declaration (another cfg, or `pub mod`) defeats the guard.
-    let unix_test_only = |module: &str| {
-        lib.matches(&format!("mod {module};")).count() == 1
-            && !lib.contains(&format!("pub mod {module}"))
-            && lib.contains(&format!("#[cfg(all(test, unix))]\nmod {module};\n"))
-    };
-    let discovery = sources
-        .iter()
-        .find(|(file, _)| file == "discovery.rs")
-        .map(|(_, text)| text.replace("\r\n", "\n"))
-        .expect("discovery.rs is a crate source");
-    // ...and no other source may declare it through a #[path] of its own.
-    let named_elsewhere = sources
-        .iter()
-        .any(|(file, text)| file != "discovery.rs" && text.contains("discovery_linux_tests.rs"));
-    let linux_tests_only = !named_elsewhere
-        && discovery.matches("mod linux_tests;").count() == 1
-        && discovery.contains(
-            "#[cfg(all(test, not(windows), not(target_os = \"macos\")))]\n#[path = \"discovery_linux_tests.rs\"]\nmod linux_tests;\n",
-        );
+    // Each admission below holds only while TestOnlyModule::holds does: one
+    // private declaration, line-anchored under its cfg, named once, pulled
+    // in by no other `#[path` or `include!`, matched by relative path.
+    //
     // SG-000135 OB-04 (recorded rule change, prep/OB04_MODES_PROFILES.md):
     // the persistent-profile junction tests (`cmd /C mklink /J`, fixed
-    // arguments), admitted only while persistent_profile.rs declares them
-    // once, privately, under #[cfg(all(test, windows))], and no other source
-    // names their file.
-    let persistent_profile = sources
-        .iter()
-        .find(|(file, _)| file == "persistent_profile.rs")
-        .map(|(_, text)| text.replace("\r\n", "\n"))
-        .expect("persistent_profile.rs is a crate source");
-    let junction_tests_named_elsewhere = sources.iter().any(|(file, text)| {
-        file != "persistent_profile.rs" && text.contains("persistent_profile_tests.rs")
-    });
-    let junction_tests_only = !junction_tests_named_elsewhere
-        && persistent_profile.matches("mod junction_tests;").count() == 1
-        && !persistent_profile.contains("pub mod junction_tests")
-        && persistent_profile.contains(
-            "#[cfg(all(test, windows))]\n#[path = \"persistent_profile_tests.rs\"]\nmod junction_tests;\n",
-        );
+    // arguments), declared by persistent_profile.rs under
+    // #[cfg(all(test, windows))].
+    //
     // SG-000108 OS network confinement evidence (recorded rule change,
     // docs/security/SG-000108_OS_NETWORK_CONFINEMENT.md, "What this slice
     // adds"): the native AppContainer tests run node.exe (a fixed probe
-    // script) once outside a container as a control, and icacls (fixed
-    // arguments) to grant the container its own temporary folder. They also
-    // start node.exe and the discovered engine inside a container through
-    // CreateProcessW / CreateProcessAsUserW. Admitted only while lib.rs
-    // declares the module once, privately, under #[cfg(all(test, windows))],
-    // and no other source names its file.
-    let os_network_named_elsewhere = sources.iter().any(|(file, text)| {
-        file != "lib.rs"
-            && file != "os_network_native_tests.rs"
-            && text.contains("os_network_native_tests")
-    });
-    let os_network_tests_only = !os_network_named_elsewhere
-        && lib.matches("mod os_network_native_tests;").count() == 1
-        && !lib.contains("pub mod os_network_native_tests")
-        && lib.contains("#[cfg(all(test, windows))]\nmod os_network_native_tests;\n");
+    // script) once outside a container as a control, icacls with fixed
+    // arguments to grant the container its own temporary folder, and icacls
+    // read-only on node.exe (listing its access entries, reported as
+    // evidence). They also start node.exe and the discovered engine inside a
+    // container through CreateProcessW / CreateProcessAsUserW. Declared by
+    // lib.rs under #[cfg(all(test, windows))].
+    let admitted = |module: &TestOnlyModule<'_>, file: &str| module.admits(&sources, file);
     for (file, text) in &sources {
         if text.contains("Command::new") {
             assert!(
@@ -1327,11 +1411,11 @@ fn no_shell_script_or_remote_process_surface_exists() {
                     // while discovery.rs declares them under the test cfg;
                     // since B7 they also run gpg (a throwaway fixture key)
                     // and gpgv (the signature check), recorded the same way.
-                    || (file == "discovery_linux_tests.rs" && linux_tests_only)
-                    || (file == "unix_supervise.rs" && unix_test_only("unix_supervise"))
-                    || (file == "unix_cleanup.rs" && unix_test_only("unix_cleanup"))
-                    || (file == "persistent_profile_tests.rs" && junction_tests_only)
-                    || (file == "os_network_native_tests.rs" && os_network_tests_only),
+                    || admitted(&LINUX_TESTS, file)
+                    || admitted(&unix_test_module("unix_supervise"), file)
+                    || admitted(&unix_test_module("unix_cleanup"), file)
+                    || admitted(&JUNCTION_TESTS, file)
+                    || admitted(&OS_NETWORK_TESTS, file),
                 "unexpected process spawn in {file}"
             );
         }
@@ -1343,15 +1427,15 @@ fn no_shell_script_or_remote_process_surface_exists() {
         // the unix_rehearsal line below exactly.
         if text.contains("spawn_test(") {
             assert!(
-                (file == "unix_supervise.rs" && unix_test_only("unix_supervise"))
-                    || (file == "unix_rehearsal.rs" && unix_test_only("unix_rehearsal")),
+                admitted(&unix_test_module("unix_supervise"), file)
+                    || admitted(&unix_test_module("unix_rehearsal"), file),
                 "unexpected test-binary spawn in {file}"
             );
         }
         if text.contains("python_fixture(") {
             assert!(
-                (file == "unix_supervise.rs" && unix_test_only("unix_supervise"))
-                    || (file == "unix_rehearsal.rs" && unix_test_only("unix_rehearsal")),
+                admitted(&unix_test_module("unix_supervise"), file)
+                    || admitted(&unix_test_module("unix_rehearsal"), file),
                 "unexpected fixture-script spawn in {file}"
             );
         }
@@ -1377,6 +1461,21 @@ fn no_shell_script_or_remote_process_surface_exists() {
             );
         }
     }
+    // Every admission must hold on the real tree, so a broken declaration
+    // fails here rather than only when its file spawns.
+    for module in [
+        &LINUX_TESTS,
+        &JUNCTION_TESTS,
+        &OS_NETWORK_TESTS,
+        &unix_test_module("unix_supervise"),
+        &unix_test_module("unix_cleanup"),
+    ] {
+        assert!(
+            module.holds(&sources),
+            "the recorded admission for {} no longer holds",
+            module.file()
+        );
+    }
     // The tripwire above must actually see the denial definitions, or it
     // would pass vacuously.
     let lib = sources
@@ -1396,3 +1495,100 @@ fn no_shell_script_or_remote_process_surface_exists() {
 }
 
 // __PART3__
+
+/// A minimal tree for the admission guard's negative tests.
+fn guard_tree(lib: &str, extra: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut tree = vec![
+        ("lib.rs".to_owned(), lib.to_owned()),
+        (
+            "os_network_native_tests.rs".to_owned(),
+            "Command::new(\"icacls\");\n".to_owned(),
+        ),
+    ];
+    tree.extend(
+        extra
+            .iter()
+            .map(|(f, t)| ((*f).to_owned(), (*t).to_owned())),
+    );
+    tree
+}
+
+const GOOD_LIB: &str =
+    "mod a;\n// evidence\n#[cfg(all(test, windows))]\nmod os_network_native_tests;\nmod b;\n";
+
+#[test]
+fn admission_guard_admits_the_recorded_declaration() {
+    let tree = guard_tree(GOOD_LIB, &[]);
+    assert!(OS_NETWORK_TESTS.admits(&tree, "os_network_native_tests.rs"));
+    let tree = guard_tree(
+        "mod a;\n",
+        &[(
+            "discovery.rs",
+            "fn x() {}\n#[cfg(all(test, not(windows), not(target_os = \"macos\")))]\n#[path = \"discovery_linux_tests.rs\"]\nmod linux_tests;\n",
+        )],
+    );
+    assert!(LINUX_TESTS.admits(&tree, "discovery_linux_tests.rs"));
+}
+
+#[test]
+fn admission_guard_refuses_a_commented_out_cfg() {
+    let lib = "mod a;\n// #[cfg(all(test, windows))]\nmod os_network_native_tests;\n";
+    assert!(!OS_NETWORK_TESTS.holds(&guard_tree(lib, &[])));
+    let lib = "mod a; // #[cfg(all(test, windows))]\nmod os_network_native_tests;\n";
+    assert!(!OS_NETWORK_TESTS.holds(&guard_tree(lib, &[])));
+}
+
+#[test]
+fn admission_guard_refuses_a_second_path_route_in_the_declaring_file() {
+    let lib = format!("{GOOD_LIB}#[path = \"os_network_native_tests.rs\"]\nmod other;\n");
+    assert!(!OS_NETWORK_TESTS.holds(&guard_tree(&lib, &[])));
+    let discovery = "#[cfg(all(test, not(windows), not(target_os = \"macos\")))]\n#[path = \"discovery_linux_tests.rs\"]\nmod linux_tests;\n#[path = \"discovery_linux_tests.rs\"]\nmod again;\n";
+    assert!(!LINUX_TESTS.holds(&guard_tree("", &[("discovery.rs", discovery)])));
+}
+
+#[test]
+fn admission_guard_refuses_a_public_or_ungated_declaration() {
+    let lib = format!("{GOOD_LIB}pub mod os_network_native_tests;\n");
+    assert!(!OS_NETWORK_TESTS.holds(&guard_tree(&lib, &[])));
+    let lib = "#[cfg(all(test, unix))]\nmod os_network_native_tests;\n";
+    assert!(!OS_NETWORK_TESTS.holds(&guard_tree(lib, &[])));
+}
+
+#[test]
+fn admission_guard_refuses_a_path_attribute_elsewhere() {
+    let other = "#[path = \"os_network_native_tests.rs\"]\npub mod shipped;\n";
+    assert!(!OS_NETWORK_TESTS.holds(&guard_tree(GOOD_LIB, &[("worker.rs", other)])));
+    let split = "#[path =\n    \"os_network_native_tests.rs\"]\nmod shipped;\n";
+    assert!(!OS_NETWORK_TESTS.holds(&guard_tree(GOOD_LIB, &[("worker.rs", split)])));
+}
+
+#[test]
+fn admission_guard_refuses_an_include_elsewhere() {
+    let other = "mod shipped { include!(\"os_network_native_tests.rs\"); }\n";
+    assert!(!OS_NETWORK_TESTS.holds(&guard_tree(GOOD_LIB, &[("worker.rs", other)])));
+}
+
+#[test]
+fn admission_guard_matches_the_relative_path_not_the_base_name() {
+    let tree = guard_tree(
+        GOOD_LIB,
+        &[(
+            "shipped/os_network_native_tests.rs",
+            "Command::new(\"x\");\n",
+        )],
+    );
+    assert!(OS_NETWORK_TESTS.holds(&tree));
+    assert!(!OS_NETWORK_TESTS.admits(&tree, "shipped/os_network_native_tests.rs"));
+}
+
+#[test]
+fn admission_guard_identifier_count_ignores_longer_identifiers() {
+    assert_eq!(
+        identifier_count("discovery_linux_tests.rs linux_tests", "linux_tests"),
+        1
+    );
+    assert_eq!(
+        identifier_count("x\"os_network_native_tests.rs\"", "os_network_native_tests"),
+        1
+    );
+}

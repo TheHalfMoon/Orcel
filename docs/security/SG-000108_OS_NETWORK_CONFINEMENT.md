@@ -340,7 +340,7 @@ determined.
   handler's `CreateNamedPipe` is denied, the same failure as in a lowbox
   container. So neither stock engine works in either container kind.
 - `the_engine_does_not_render_in_a_registered_profile_container` holds this.
-  The engine must render no page in 20 seconds, and it must either still be
+  The engine must render no page in 60 seconds, and it must either still be
   running or have stopped with the crash-handler failure. A future engine
   that renders in the container fails the test, and this design is then
   reconsidered with a pipe-driven native test.
@@ -436,17 +436,37 @@ If job assignment fails, the suspended process is terminated.
   - its stderr must contain the crash handler's `CreateNamedPipe: Access is
     denied`.
 - `the_engine_does_not_render_in_a_registered_profile_container`:
-  - the engine must not print the page within 20 seconds;
+  - the engine must not print the page within 60 seconds (the wait the
+    pipe measurement used);
   - it must either still be running (Edge 158) or have exited with
     `STATUS_BREAKPOINT` and the crash-handler failure (Chrome 158).
 
-These tests spawn processes: `icacls`, to grant the container its folder;
-`node.exe` once outside a container, as the control; and `node.exe` and the
-engine inside a container. The SG-000085 qualification test's
-process-spawn tripwire therefore admits `os_network_native_tests.rs` by a
-recorded rule change, on one condition: `lib.rs` must declare the module
-once, privately, under `#[cfg(all(test, windows))]`, and no other source
-may name its file.
+These tests spawn processes:
+- `icacls` with fixed arguments, to grant the container its own temporary
+  folder;
+- `icacls <node.exe>`, read-only, to report whether node.exe's access list
+  names ALL APPLICATION PACKAGES (evidence only);
+- `node.exe` once outside a container, as the control;
+- `node.exe` and the engine inside a container, through `CreateProcessW` /
+  `CreateProcessAsUserW`.
+
+So the SG-000085 qualification test's process-spawn tripwire admits
+`os_network_native_tests.rs` by a recorded rule change. The same hardened
+check now guards every recorded admission there: the Unix supervisor and
+cleanup slices, the Linux verifier tests, the persistent-profile junction
+tests, and this module. A file is admitted only while all of these hold:
+- its declaring file declares it once, privately, as its cfg line, then
+  the optional `#[path]`, then `mod`, each at the start of a line (so a
+  commented-out cfg does not count);
+- the declaring file names the module, and its `#[path]` file when there
+  is one, exactly once;
+- no other source pulls the file in with `#[path` or `include!`;
+- the admitted file is matched by its path relative to `src/`, not by its
+  base name.
+
+Unit tests show that each of these tricks fails the check. A file name
+assembled at compile time (`concat!`, or a macro that expands to `#[path]`)
+is not recognised.
 
 ## Coverage classification (Windows browser lifetime)
 

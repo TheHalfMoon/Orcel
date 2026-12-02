@@ -22,7 +22,7 @@
 //! 2. In a lowbox container, the installed engine's browser process stops
 //!    with a fatal check: its crash handler cannot create its named pipe.
 //! 3. In a registered-profile container, the engine renders no page within
-//!    20 seconds. Chrome 158 (CI) stops with the same crash-handler failure.
+//!    60 seconds (the measured pipe wait). Chrome 158 (CI) stops with the same crash-handler failure.
 //!    Edge 158 keeps running but, as the design records, never services its
 //!    DevTools pipe. Any other ending fails the test, and so does a rendered
 //!    page.
@@ -809,10 +809,10 @@ fn the_engine_does_not_render_in_a_registered_profile_container() {
     let run = container.run(
         dir.path(),
         &engine_line(engine.path(), &dir.path().join("profile")),
-        Duration::from_secs(20),
+        Duration::from_secs(60),
     );
     println!(
-        "SG108-EVIDENCE os-network engine {:?} {} in a registered-profile container: exit {:?} within 20 s; crash-handler pipe denied: {}; page printed: {}; stderr lines: {}",
+        "SG108-EVIDENCE os-network engine {:?} {} in a registered-profile container: exit {:?} within 60 s; crash-handler pipe denied: {}; page printed: {}; stderr lines: {}",
         engine.kind(),
         engine.version(),
         run.exit.map(|c| format!("{c:#x}")),

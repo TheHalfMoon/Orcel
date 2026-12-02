@@ -49,7 +49,7 @@ mod uia;
 // SG-000115 slice 1, inert until activation: compiled into test builds only.
 #[cfg(test)]
 mod unix_policy;
-// SG-000115 slice A2 (unix_supervise), inert until activation: Unix test builds only.
+// SG-000115 slice A2 (the Unix supervisor), inert until activation: Unix test builds only.
 #[cfg(all(test, unix))]
 mod unix_supervise;
 // SG-000115 slice A3 (unix_profile), inert until activation: Unix test builds only.
@@ -58,7 +58,7 @@ mod unix_profile;
 // SG-000115 slice A4 (unix_confinement), inert until activation: test builds only.
 #[cfg(test)]
 mod unix_confinement;
-// SG-000115 slice A5 (unix_cleanup), inert until activation: Unix test builds only.
+// SG-000115 slice A5 (Unix cleanup), inert until activation: Unix test builds only.
 #[cfg(all(test, unix))]
 mod unix_cleanup;
 // SG-000115 slice A6 (the integration rehearsal), inert until activation: Unix test builds only.
