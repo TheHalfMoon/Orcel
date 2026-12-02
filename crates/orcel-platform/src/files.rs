@@ -425,10 +425,21 @@ fn check_private_read(path: &Path, file: &File) -> io::Result<()> {
 fn open_private_read(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const ERROR_ACCESS_DENIED: i32 = 5;
     OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
+        .map_err(|error| {
+            if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) {
+                refused(
+                    path,
+                    "could not be opened by this account (access denied), so its owner and DACL were not checked",
+                )
+            } else {
+                error
+            }
+        })
 }
 
 #[cfg(windows)]

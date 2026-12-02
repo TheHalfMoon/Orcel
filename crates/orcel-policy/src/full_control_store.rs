@@ -175,15 +175,32 @@ fn read_state_file(path: &Path, what: &str) -> Result<Option<Vec<u8>>, PolicyErr
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Err(denied(format!(
-            "{what} is not private, so it was not used: {error}. {NOT_PRIVATE_RECOVERY}"
+            "{what} {NOT_PRIVATE}: {error}. {NOT_PRIVATE_RECOVERY}"
         ))),
         Err(error) => Err(unavailable(format!("read {what}: {error}"))),
     }
 }
 
+/// The words in every refusal of a key or store as not private.
+const NOT_PRIVATE: &str = "is not private, so it was not used";
+
+/// Whether `error` refused the authority key or store as not private (a
+/// link, a second name, another owner, a wider DACL or mode), as opposed to
+/// a missing, corrupt or unreadable one. Opening a runtime session lets
+/// exactly this refusal through (desktop control stays Safe, since every
+/// lease check reads the same refused file), so MCP and the tunnel still
+/// start and the recovery in [`NOT_PRIVATE_RECOVERY`] can run.
+pub fn is_not_private(error: &PolicyError) -> bool {
+    error.code == FailureCode::CapabilityDenied
+        && error.message.contains(NOT_PRIVATE)
+        && error.message.contains(NOT_PRIVATE_RECOVERY)
+}
+
 /// What a person does when the authority key or store is refused as not
-/// private (#883 review). Desktop control stays off (Safe) until then.
-pub const NOT_PRIVATE_RECOVERY: &str = "Desktop control stays Safe. To recover, run `orcel full-control grant`, which resets the authority folder to owner-only and asks for your approval again, or reinstall Orcel; on macOS, `chmod 600` the file. A link, a file with a second name, or a file owned by another account is not repaired by either: remove it, or repair its owner, by hand";
+/// private (#883 review). Desktop control stays off (Safe) until then;
+/// Orcel and its MCP sessions still start. `orcel full-control grant` resets
+/// the authority folder to owner-only before it reads the key or the store.
+pub const NOT_PRIVATE_RECOVERY: &str = "Desktop control stays Safe; Orcel itself still starts. To recover, run `orcel full-control grant`, which first resets the authority folder to owner-only and then asks for your approval again, or reinstall Orcel; on macOS, `chmod 600` the file. A link, a file with a second name, or a file owned by another account is not repaired by either: remove it, or repair its owner, by hand";
 
 /// How long [`ensure_key`] waits for a key another process is creating to
 /// finish: [`files::write_private_new`] can leave it with two names for a
@@ -295,7 +312,15 @@ pub fn ensure_key(path: &Path) -> Result<[u8; AUTHORITY_KEY_BYTES], PolicyError>
     // #358 item 4: never replace a key another process created meanwhile;
     // whoever loses the race adopts the winner's key.
     match files::write_private_new(path, &key) {
-        Ok(()) => Ok(key),
+        // Read back through the strict reader: a key left with a second name
+        // (on Windows, a temporary name that could not be removed) is
+        // refused here rather than used.
+        Ok(()) => match read_raced_key(path)? {
+            read if read == key => Ok(key),
+            _ => Err(denied(
+                "full-control authority key changed while it was created",
+            )),
+        },
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => read_raced_key(path),
         Err(error) => Err(unavailable(format!(
             "install full-control authority key: {error}"
@@ -1096,6 +1121,7 @@ mod tests {
         std::fs::hard_link(&key_path, &key_alias).unwrap();
         let refused = read_key(&key_path).unwrap_err();
         assert_eq!(refused.code, FailureCode::CapabilityDenied);
+        assert!(is_not_private(&refused), "{}", refused.message);
         assert!(
             refused.message.contains("orcel full-control grant"),
             "{}",

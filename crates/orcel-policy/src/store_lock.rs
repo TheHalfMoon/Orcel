@@ -179,7 +179,7 @@ fn try_lock_file(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     }
 }
 
-/// Unix: an exclusive advisory `flock` on an owner-only lock file, never opened through
+/// Unix: an exclusive advisory `flock` on a lock file created 0600, never opened through
 /// a link at its name. Each open is its own
 /// open file description, so two threads of one process exclude each other too.
 #[cfg(unix)]

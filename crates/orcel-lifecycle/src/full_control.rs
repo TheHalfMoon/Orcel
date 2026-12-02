@@ -223,16 +223,20 @@ fn is_installed_owner(layout: &Layout, image: &Path) -> bool {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn invalidate_existing_authority(layout: &Layout) -> Result<Option<u64>, LifecycleError> {
-    let Some(key) = present_key(layout)? else {
+fn invalidate_existing_authority(
+    layout: &Layout,
+) -> Result<Option<u64>, orcel_policy::PolicyError> {
+    let Some(key) = full_control_store::read_key_if_present(
+        &full_control_store::authority_key_path(&layout.root),
+    )?
+    else {
         return Ok(None);
     };
-    let epoch = full_control_store::invalidate(
+    full_control_store::invalidate(
         &full_control_store::authority_store_path(&layout.root),
         &key,
     )
-    .map_err(policy_error)?;
-    Ok(Some(epoch))
+    .map(Some)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -250,12 +254,23 @@ pub fn begin_runtime_session(layout: &Layout) -> Result<RuntimeSessionRecord, Li
 /// Opens a runtime session for `owner`: any lease in force is invalidated
 /// first (a new session, such as a restart, always starts in Safe mode),
 /// then the record is written.
+///
+/// A key or store refused as not private (#883 review) cannot be
+/// invalidated, and the session opens anyway, in Safe mode: every lease
+/// check reads the same refused file and fails, and a lease written before
+/// names an older session id, which this session's fresh id never matches.
+/// So MCP and the tunnel still start, and `orcel full-control grant` (which
+/// repairs the folder first) can run. Any other failure still stops here.
 #[cfg(any(windows, target_os = "macos"))]
 fn open_runtime_session(
     layout: &Layout,
     owner: OwnerIdentity,
 ) -> Result<RuntimeSessionRecord, LifecycleError> {
-    let _ = invalidate_existing_authority(layout)?;
+    match invalidate_existing_authority(layout) {
+        Ok(_) => {}
+        Err(error) if full_control_store::is_not_private(&error) => {}
+        Err(error) => return Err(policy_error(error)),
+    }
     std::fs::create_dir_all(layout.run_dir())
         .map_err(|error| LifecycleError::io("create orcel runtime directory", error))?;
     let record = RuntimeSessionRecord {
@@ -359,14 +374,12 @@ pub fn grant_full_user(
             "--minutes must be from 1 to {MAX_FULL_USER_MINUTES}"
         )));
     }
+    // Neither the session check nor the identity reads the key or the
+    // store, so a key refused as not private does not stop the grant
+    // before `protect_authority_dir` repairs it (NOT_PRIVATE_RECOVERY).
     let session = active_runtime_session(layout)?;
     let identity = orcel_policy::full_control::current_lease_identity().map_err(policy_error)?;
-    let authority_dir = full_control_store::authority_dir(&layout.root);
-    std::fs::create_dir_all(&authority_dir)
-        .map_err(|error| LifecycleError::io("create full-control authority directory", error))?;
-    // Protect the parent before key creation so authority.key and its
-    // temporary install file inherit the owner-only ACL from birth.
-    crate::host_platform().protect_tree(&authority_dir)?;
+    protect_authority_dir(layout)?;
     grant_approved(
         layout,
         workspace_id,
@@ -375,6 +388,20 @@ pub fn grant_full_user(
         identity,
         LocalApprovalBroker::new,
     )
+}
+
+/// Creates the authority folder and resets it, and everything in it, to
+/// owner-only (`protect_tree`), before anything reads the key or the store.
+/// A new authority.key and its temporary install file then inherit the
+/// owner-only ACL from birth, and a key or store refused only for a wider
+/// DACL or mode is private again. A link, a second name or another owner is
+/// not repaired, and stays refused.
+#[cfg(any(windows, target_os = "macos"))]
+fn protect_authority_dir(layout: &Layout) -> Result<(), LifecycleError> {
+    let authority_dir = full_control_store::authority_dir(&layout.root);
+    std::fs::create_dir_all(&authority_dir)
+        .map_err(|error| LifecycleError::io("create full-control authority directory", error))?;
+    crate::host_platform().protect_tree(&authority_dir)
 }
 
 /// The grant once the session and identity are known: the key, the epoch
@@ -691,6 +718,166 @@ mod tests {
                 "MAC-M2-01-EVIDENCE grant_not_approved denied=refused unanswered=refused code=APPROVAL_DENIED lease_recorded=false"
             );
         }
+    }
+
+    /// #883 review: on Windows a key or store refused as not private keeps
+    /// desktop control Safe without stopping a runtime session from opening
+    /// (`begin_runtime_session` is the install check, then this), so MCP and
+    /// the tunnel still start. And the recovery the refusal names works:
+    /// `protect_authority_dir`, which `grant_full_user` runs before it reads
+    /// the key or the store, makes a key or store with a wider DACL private
+    /// again, and a grant for the new session then works. A second name is
+    /// not repaired, as the refusal says.
+    #[cfg(windows)]
+    #[test]
+    fn a_key_or_store_refused_as_not_private_keeps_safe_but_sessions_open() {
+        let layout = Layout::new(crate::test_support::temp_dir("fc-not-private"));
+        protect_authority_dir(&layout).unwrap();
+        let key_path = full_control_store::authority_key_path(&layout.root);
+        let store_path = full_control_store::authority_store_path(&layout.root);
+        let key = full_control_store::ensure_key(&key_path).unwrap();
+        let identity = NativeWindowsIdentity {
+            windows_user_sid: "S-1-5-21-1".into(),
+            logon_session_id: 9,
+        };
+        let open = || {
+            open_runtime_session(&layout, current_owner().expect("this process's identity"))
+                .expect("the runtime session opens")
+        };
+        // The whole desktop-input check, the key read included.
+        let honoured = |session: &RuntimeSessionRecord| {
+            full_control_store::read_key(&key_path)
+                .and_then(|key| {
+                    full_control_store::check_desktop_input(
+                        &store_path,
+                        &key,
+                        &identity.windows_user_sid,
+                        identity.logon_session_id,
+                        &session.session_id,
+                        orcel_approval::now_ms(),
+                    )
+                })
+                .is_ok()
+        };
+        let widen = |path: &Path| {
+            let status = std::process::Command::new("icacls")
+                .arg(path)
+                .args(["/grant", "*S-1-1-0:(R)"])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .expect("icacls");
+            assert!(status.success());
+        };
+        let refused_as_not_private = |error: orcel_policy::PolicyError| {
+            assert!(
+                full_control_store::is_not_private(&error),
+                "{}",
+                error.message
+            );
+            assert!(
+                error.message.contains("orcel full-control grant"),
+                "{}",
+                error.message
+            );
+            error.message
+        };
+
+        let first = open();
+        full_control_store::grant_local(
+            &store_path,
+            &key,
+            AuthorityMode::FullUser,
+            60_000,
+            identity.windows_user_sid.clone(),
+            identity.logon_session_id,
+            first.session_id.clone(),
+            orcel_approval::now_ms(),
+        )
+        .unwrap();
+        assert!(honoured(&first));
+
+        // A key with a wider DACL: the session opens, nothing is honoured.
+        widen(&key_path);
+        refused_as_not_private(full_control_store::read_key(&key_path).unwrap_err());
+        let second = open();
+        assert!(record_shape_valid(&second));
+        assert_ne!(second.session_id, first.session_id);
+        assert!(!honoured(&first));
+        assert!(!honoured(&second));
+        // Even with the key's bytes, the lease in the store names the old
+        // session, never the new one.
+        assert!(full_control_store::check_desktop_input(
+            &store_path,
+            &key,
+            &identity.windows_user_sid,
+            identity.logon_session_id,
+            &second.session_id,
+            orcel_approval::now_ms(),
+        )
+        .is_err());
+        // The recovery: grant's folder reset, then its approval.
+        protect_authority_dir(&layout).unwrap();
+        assert_eq!(full_control_store::read_key(&key_path).unwrap(), key);
+        assert!(!honoured(&second));
+        let lease = grant_approved(
+            &layout,
+            "default",
+            30,
+            second.clone(),
+            identity.clone(),
+            move || {
+                Ok::<_, orcel_approval::ApprovalError>(ScriptedBroker {
+                    decision: ApprovalDecision::Approved,
+                    asked: std::rc::Rc::new(std::cell::Cell::new(false)),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(lease.orcel_session_id, second.session_id);
+        assert!(honoured(&second));
+
+        // A store with a wider DACL: the same.
+        widen(&store_path);
+        refused_as_not_private(full_control_store::load_store(&store_path, &key).unwrap_err());
+        let third = open();
+        assert!(!honoured(&second));
+        assert!(!honoured(&third));
+        protect_authority_dir(&layout).unwrap();
+        full_control_store::load_store(&store_path, &key).unwrap();
+        assert!(!honoured(&third));
+
+        // A key with a second name: the session opens, and the folder reset
+        // does not repair it; removing the second name does.
+        let alias = full_control_store::authority_dir(&layout.root).join("alias.key");
+        std::fs::hard_link(&key_path, &alias).unwrap();
+        let message = refused_as_not_private(full_control_store::read_key(&key_path).unwrap_err());
+        assert!(
+            message.contains(orcel_platform::files::SECOND_NAME_REASON),
+            "{message}"
+        );
+        let fourth = open();
+        assert!(!honoured(&fourth));
+        protect_authority_dir(&layout).unwrap();
+        refused_as_not_private(full_control_store::read_key(&key_path).unwrap_err());
+        std::fs::remove_file(&alias).unwrap();
+        assert_eq!(full_control_store::read_key(&key_path).unwrap(), key);
+        assert!(!honoured(&fourth));
+
+        // A session-start failure that is not a privacy refusal still stops
+        // the session: a key of the wrong length.
+        std::fs::remove_file(&key_path).unwrap();
+        orcel_platform::files::write_private_new(&key_path, b"short").unwrap();
+        let other = full_control_store::read_key(&key_path).unwrap_err();
+        assert!(
+            !full_control_store::is_not_private(&other),
+            "{}",
+            other.message
+        );
+        assert!(
+            open_runtime_session(&layout, current_owner().expect("this process's identity"))
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&layout.root);
     }
 
     #[test]

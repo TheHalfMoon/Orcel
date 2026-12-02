@@ -409,3 +409,39 @@ fn mac_m2_01_a_restart_voids_the_lease_as_on_windows() {
     );
     let _ = std::fs::remove_dir_all(&layout.root);
 }
+
+/// #883 review: a key others can read keeps desktop control Safe without
+/// stopping a runtime session from opening, and both recoveries the
+/// refusal names work: grant's folder reset (`protect_authority_dir`,
+/// run before the key is read) and `chmod 600`.
+#[test]
+fn mac_m2_01_a_key_refused_as_not_private_keeps_safe_but_sessions_open() {
+    let layout = layout("not-private");
+    let first = session(&layout);
+    let key = key(&layout);
+    let identity = identity();
+    let now = orcel_approval::now_ms();
+    grant(&layout, &key, &identity, &first, now);
+    let key_path = full_control_store::authority_key_path(&layout.root);
+    for repair in ["grant", "chmod"] {
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let refused = full_control_store::read_key(&key_path).unwrap_err();
+        assert!(
+            full_control_store::is_not_private(&refused),
+            "{}",
+            refused.message
+        );
+        let next = session(&layout);
+        assert_ne!(next.session_id, first.session_id);
+        assert!(full_check(&layout, &identity, &first.session_id, now + 1).is_err());
+        assert!(full_check(&layout, &identity, &next.session_id, now + 1).is_err());
+        if repair == "grant" {
+            protect_authority_dir(&layout).unwrap();
+        } else {
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(full_control_store::read_key(&key_path).unwrap(), key);
+        assert!(full_check(&layout, &identity, &next.session_id, now + 1).is_err());
+    }
+    let _ = std::fs::remove_dir_all(&layout.root);
+}
