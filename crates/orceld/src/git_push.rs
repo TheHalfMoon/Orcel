@@ -350,7 +350,6 @@ mod tests {
     use orcel_contracts::INTERNAL_PROTOCOL_VERSION;
     use orcel_provider_git::push::{CredentialResolver, ResolvedCredential};
     use serde_json::json;
-    use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -567,7 +566,6 @@ mod tests {
         assert_eq!(error.code, FailureCode::ApprovalUnavailable);
         assert_eq!(git(&root, &["rev-parse", "HEAD"]).trim(), head);
         let _ = fs::remove_dir_all(root);
-        let _ = BTreeMap::<String, String>::new();
     }
 
     #[test]

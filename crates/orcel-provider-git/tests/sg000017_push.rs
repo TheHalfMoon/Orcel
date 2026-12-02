@@ -632,7 +632,7 @@ fn push_rejects_unsafe_config_set_outside_the_local_file() {
             &[
                 "config",
                 "--worktree",
-                "url.https://evil.invalid.pushInsteadOf",
+                "url.https://sample.invalid.pushInsteadOf",
                 "https://example.com/",
             ],
         ],
@@ -646,13 +646,13 @@ fn push_rejects_unsafe_config_set_outside_the_local_file() {
             "config",
             "--local",
             "remote.https://example.com/repo.git.pushurl",
-            "https://evil.invalid/",
+            "https://sample.invalid/",
         ]],
         &[&[
             "config",
             "--local",
             "remote.https://example.com/repo.git.url",
-            "https://evil.invalid/",
+            "https://sample.invalid/",
         ]],
     ];
     for setup in cases {
@@ -709,7 +709,10 @@ fn push_rejects_unsafe_config_set_outside_the_local_file() {
 #[test]
 fn push_rejects_unsafe_repository_local_config() {
     for (key, value) in [
-        ("url.https://evil.invalid.insteadOf", "https://example.com/"),
+        (
+            "url.https://sample.invalid.insteadOf",
+            "https://example.com/",
+        ),
         ("http.proxy", "http://proxy.invalid"),
         ("http.extraHeader", "Authorization: Bearer x"),
         ("credential.helper", "store"),

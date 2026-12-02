@@ -362,10 +362,25 @@ How each rule is enforced:
 - orceld finds the class of every `git.*` and `fc.git` request (`classes::request_class`) and refuses a request of a
   class that is not offered, or one that names no Git operation Orcel offers, before any remote-session lease, policy,
   approval or journal step (`crates/orceld/src/git_classes.rs`).
-- Every Git process the provider starts passes `classes::admit_argv` where it starts (the plain runner, fetch and
-  push): only Orcel's own `-c` overrides may stand before the subcommand, only listed subcommands and forms run, and a
-  form of the merge or destructive class is refused whatever asked for it. Git is never given a shell, a caller's
-  command line or a subcommand a caller names.
+- Every Git process the provider starts passes `classes::admit_for` where it starts (the plain runner, fetch and
+  push), over the whole argument list as it starts: only Orcel's own `-c` overrides, each with its own value, may
+  stand before the subcommand; the command must be one of the exact forms Orcel writes, each option matched whole and
+  in place (no abbreviated long option, bundled short flag, unlisted `--opt=value` or `--no-` form, and nothing after
+  `--` but the provider's own literal pathspecs); and its class must be the class of the request that call site
+  serves. A form of the merge or destructive class is refused whatever asked for it. Git is never given a shell, a
+  caller's command line or a subcommand a caller names (review of #885).
+- `update-ref` runs only to create a branch that does not exist (Git checks the all-zero old value under the ref's
+  lock), to undo that creation while the branch still points at the commit it was made at, and to record a push's
+  evidence in Orcel's own `refs/remotes/orcel/` namespace as a compare-and-swap from the value read before.
+- Git is one pinned program, resolved once: Git for Windows' launcher under the Program Files folders (no link or
+  junction from Program Files down), or on Linux and macOS the first root-owned, not group- or world-writable
+  `/usr/bin/git`, `/usr/local/bin/git` or `/opt/homebrew/bin/git`. Nothing finds it through `PATH`; the child gets a
+  fixed, minimal `PATH`. With none, every Git operation is refused. Full Control uses the same program.
+- Remote callers reach the Safe-mode Git tools under the SG-000055 remote-session lease: `orcel.read` for reads,
+  `orcel.write` for stage, unstage, branch create, commit, fetch and push. One lease covers every remote Git class;
+  only the per-call Windows dialog, stamped remote, separates them. Commit and push from a remote caller always ask:
+  their dispatch requests an approval token unconditionally, and no standing approval exists for them. `fc.git` is
+  local only.
 - Approvals are the existing ones: orceld's approval broker, whose prompt is the Windows approval dialog, single-use
   and bound to the digest of exactly what runs; the Full Control dialog names the class. No in-app control approves.
   No standing approval covers a Git class: the dispatcher never applies one and `orcel full-control standing grant`
@@ -385,9 +400,11 @@ an include, an external diff or text conversion, a merge driver or a diff or mer
 an alias, a file system monitor (`core.fsmonitor`, the older built-in switch, the monitor's own settings), an SSH
 command or proxy, a transport or URL rewrite, an editor, pager, signing or trailer program, another worktree, files
 outside the repository (`core.excludesFile`, `core.attributesFile`, `mailmap.file`, `commit.template`,
-`blame.ignoreRevsFile`, `init.templateDir`), or any submodule setting; a `.gitmodules` file refuses it too. Filter
-drivers stay neutralized, not refused. Each refused configuration has a test with real Git
-(`crates/orcel-provider-git/tests/git_operation_classes.rs`).
+`blame.ignoreRevsFile`, `init.templateDir`, `diff.orderFile`), shared-repository permissions (`core.sharedRepository`),
+or any submodule setting; a `.gitmodules` file refuses it too. Every command forces `core.protectNTFS` and
+`core.protectHFS`. Filter drivers stay neutralized, not refused. Each refused configuration has a test with real Git in
+which every program-valued key names a real program that leaves a marker if it runs (a control run of plain Git shows
+that it does), and the marker stays absent (`crates/orcel-provider-git/tests/git_operation_classes.rs`).
 
 Not done, on the founder action list (`EXECUTION_FRONTIER.md`): running Git inside an OS sandbox, which the merge and
 destructive classes wait for. It does not block the read, workspace, commit and push classes. Parsing the

@@ -866,29 +866,26 @@ impl GitProvider {
         use std::thread;
         use std::time::{Duration, Instant};
 
-        crate::classes::admit_argv(args)?;
         // Review of #824: the configuration gate before Git runs.
         crate::repo_config::check_repository(&self.workspace_root, repo)?;
         let neutral = crate::neutralizing_args(repo)?;
-        let mut command = Command::new("git");
+        let mut full: Vec<&str> = crate::HARDENING_ARGS.to_vec();
+        full.extend(neutral.args.iter().map(String::as_str));
+        full.extend_from_slice(args);
+        // The whole argument list as it starts: a fetch serves a request of
+        // the push class, and nothing else may start here.
+        crate::classes::admit_for(&full, crate::GitOperationClass::Push)?;
+        let program = crate::program::git_program()?;
+        let mut command = Command::new(program);
         command
-            .args([
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.pager=cat",
-                // Repository config must not make a read run a program.
-                "-c",
-                "log.showSignature=false",
-            ])
-            .args(&neutral.args)
-            .args(args)
+            .args(&full)
             .current_dir(repo)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env_clear();
-        copy_fetch_env(&mut command);
+        crate::program::apply_env(&mut command, program);
+        command.env("NO_PROXY", "*").env("no_proxy", "*");
         command
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", crate::NULL_GIT_CONFIG)
@@ -980,24 +977,6 @@ impl GitProvider {
     pub fn destination_map_for_tests() -> BTreeMap<String, GitFetchDestination> {
         BTreeMap::new()
     }
-}
-
-fn copy_fetch_env(command: &mut std::process::Command) {
-    for name in [
-        "PATH",
-        "Path",
-        "PATHEXT",
-        "SystemRoot",
-        "WINDIR",
-        "TEMP",
-        "TMP",
-    ] {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
-    command.env("NO_PROXY", "*");
-    command.env("no_proxy", "*");
 }
 
 #[cfg(windows)]

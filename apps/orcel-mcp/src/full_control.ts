@@ -265,7 +265,7 @@ export function registerFullControlTools(server: McpServer, kernel: KernelClient
   server.registerTool(
     "fc_process_run",
     {
-      description: `Run one program (an absolute .exe inside the roots, no shell) with an argument list and working folder, for at most 50 s and 65536 bytes of output, inside a Job Object, under Full Control. ${ASKS} ${GIT_LEASE} ${LEASE}`,
+      description: `Run one program (an absolute .exe inside the roots, no shell) with an argument list and working folder, for at most 50 s and 65536 bytes of output, inside a Job Object, under Full Control. ${ASKS} The lease must include programs (shells). ${LEASE}`,
       inputSchema: fcRunSchema(defaultWorkspace)
     },
     async ({ workspace_id, program, args, cwd, timeout_ms, max_output_bytes }) =>

@@ -202,204 +202,269 @@ pub fn request_class(capability: &str, operation: &str) -> Option<GitOperationCl
     Some(class)
 }
 
-/// The Git subcommands a provider runs, each with the class its form belongs
-/// to. A subcommand not listed never runs.
-fn subcommand_class(sub: &str, rest: &[&str]) -> Result<GitOperationClass, String> {
-    use GitOperationClass::*;
-    // The options: what stands before `--`, without the value of `-m` (a
-    // message or reflog text, never an option).
-    let mut options: Vec<&str> = Vec::new();
-    let mut words = rest.iter();
-    while let Some(word) = words.next() {
-        match *word {
-            "--" => break,
-            "-m" => {
-                options.push("-m");
-                words.next();
-            }
-            other => options.push(other),
-        }
+/// The `-c` overrides that may stand before the subcommand: only Orcel's
+/// own, each with its own value. Anything else is refused.
+fn admitted_override(pair: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "safe.bareRepository=explicit",
+        "diff.ignoreSubmodules=all",
+        "status.submoduleSummary=false",
+        "submodule.recurse=false",
+        "status.showUntrackedFiles=no",
+        "core.fsmonitor=false",
+        "core.pager=cat",
+        "core.protectNTFS=true",
+        "core.protectHFS=true",
+        "log.showSignature=false",
+        "gc.auto=0",
+        "maintenance.auto=false",
+        "core.alternateRefsCommand=",
+        "rerere.enabled=false",
+        "rerere.autoUpdate=false",
+        "core.untrackedCache=false",
+        "commit.gpgSign=false",
+        "tag.gpgSign=false",
+        "credential.helper=",
+        "core.askPass=",
+        "protocol.https.allow=always",
+        "protocol.http.allow=never",
+        "protocol.ssh.allow=never",
+        "protocol.git.allow=never",
+        "protocol.file.allow=never",
+        "protocol.ext.allow=never",
+        "http.followRedirects=false",
+        "http.sslVerify=true",
+        "http.proxy=",
+        "https.proxy=",
+        "http.saveCookies=false",
+        "http.cookieFile=NUL",
+        "http.cookieFile=/dev/null",
+        "push.followTags=false",
+        "push.gpgSign=false",
+        "push.pushOption=",
+    ];
+    if EXACT.contains(&pair) {
+        return true;
     }
-    let has = |flags: &[&str]| options.iter().any(|arg| flags.contains(arg));
-    let starts = |prefixes: &[&str]| {
-        options
-            .iter()
-            .any(|arg| prefixes.iter().any(|prefix| arg.starts_with(prefix)))
-    };
-    let class = match sub {
-        "rev-parse" | "check-ignore" | "ls-files" | "status" | "diff" | "log" | "cat-file"
-        | "show-ref" | "check-attr" | "check-ref-format" | "for-each-ref" | "ls-remote" => Read,
-        // Only reads of the configuration.
-        "config" => {
-            if has(&["--list", "-l", "--get", "--get-all"])
-                && !has(&[
-                    "--add",
-                    "--unset",
-                    "--unset-all",
-                    "--replace-all",
-                    "--rename-section",
-                    "--remove-section",
-                    "--edit",
-                    "-e",
-                    "set",
-                    "unset",
-                ])
-            {
-                Read
-            } else {
-                return Err("a Git configuration write".to_owned());
-            }
-        }
-        // Only the name of the current branch.
-        "branch" => {
-            if rest == ["--show-current"] {
-                Read
-            } else if has(&[
-                "-d", "-D", "--delete", "-m", "-M", "--move", "-f", "--force",
-            ]) {
-                Destructive
-            } else {
-                return Err("a Git branch form Orcel does not use".to_owned());
-            }
-        }
-        // Hashing without writing the object.
-        "hash-object" => {
-            if has(&["-w", "--stdin-paths"]) {
-                return Err("a Git object write".to_owned());
-            }
+    if let Some(hooks) = pair.strip_prefix("core.hooksPath=") {
+        return !hooks.is_empty();
+    }
+    if let Some(resolve) = pair.strip_prefix("http.curloptResolve=") {
+        return resolve.starts_with('+') && !resolve.contains(char::is_whitespace);
+    }
+    // A filter driver, switched off: its programs empty, not required.
+    if let Some(rest) = pair.strip_prefix("filter.") {
+        let Some((key, value)) = rest.split_once('=') else {
+            return false;
+        };
+        let Some((driver, variable)) = key.rsplit_once('.') else {
+            return false;
+        };
+        return !driver.is_empty()
+            && matches!(
+                (variable, value),
+                ("clean", "") | ("smudge", "") | ("process", "") | ("required", "false")
+            );
+    }
+    false
+}
+
+/// A word that is a value, never an option: not empty, no leading `-`, no
+/// whitespace or control character.
+fn plain(word: &str) -> bool {
+    !word.is_empty()
+        && !word.starts_with('-')
+        && !word.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn object_id(word: &str) -> bool {
+    matches!(word.len(), 40 | 64) && word.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn absent_id(word: &str) -> bool {
+    matches!(word.len(), 40 | 64) && word.bytes().all(|b| b == b'0')
+}
+
+fn under(word: &str, namespace: &str) -> bool {
+    plain(word) && word.len() > namespace.len() && word.starts_with(namespace)
+}
+
+/// A pathspec the provider itself writes after `--`: `:(literal)` and a
+/// path, so Git reads no other magic and no option.
+fn literal_pathspec(word: &str) -> bool {
+    word.strip_prefix(":(literal)")
+        .is_some_and(|path| !path.is_empty() && !path.contains('\0'))
+}
+
+fn literal_pathspecs(words: &[&str]) -> bool {
+    !words.is_empty() && words.iter().all(|word| literal_pathspec(word))
+}
+
+/// A repository-relative path the provider checked, after `--`.
+fn checked_path(word: &str) -> bool {
+    !word.is_empty() && !word.starts_with(':') && !word.contains('\0')
+}
+
+fn https_url(word: &str) -> bool {
+    plain(word) && word.starts_with("https://")
+}
+
+/// One ref onto another, never forced (`+`) and never a deletion (empty
+/// source).
+fn refspec(word: &str, destination: &str) -> bool {
+    word.split_once(':').is_some_and(|(source, target)| {
+        under(source, "refs/") && under(target, destination) && !target.contains(':')
+    })
+}
+
+const STATE_MARKERS: [&str; 7] = [
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+];
+
+const LOG_FORMAT: &str = "--format=%H%x09%h%x09%an%x09%aI%x09%s";
+
+fn log_count(word: &str) -> bool {
+    word.strip_prefix("--max-count=")
+        .and_then(|count| count.parse::<u32>().ok())
+        .is_some_and(|count| (1..=100).contains(&count))
+        && !word.contains('+')
+}
+
+/// The class of one Git command, from the subcommand on. Every form Orcel
+/// runs is listed whole: each option is matched exactly, in place, so no
+/// abbreviated long option, bundled short flag, `--opt=value` spelling or
+/// `--no-` form that is not written here can pass, and nothing follows `--`
+/// but the paths the provider wrote. A form not listed never runs.
+fn command_class(command: &[&str]) -> Result<GitOperationClass, String> {
+    use GitOperationClass::*;
+    let class = match command {
+        // Read.
+        ["status", "--porcelain=v2", "--branch", "--untracked-files=all", "--ignore-submodules=all"] => {
             Read
         }
-        "symbolic-ref" => {
-            if has(&["-d", "--delete"]) {
-                Destructive
-            } else if has(&["-m"]) || options.iter().filter(|arg| !arg.starts_with('-')).count() > 1
-            {
-                WorkspaceModification
-            } else {
-                Read
-            }
+        ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=3", "--ignore-submodules=all"]
+        | ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=3", "--ignore-submodules=all", "--cached"]
+        | ["diff", "--cached", "--name-only", "--no-ext-diff", "--no-textconv", "--no-color"] => {
+            Read
         }
-        // Creating or moving a ref to a given value. Deleting one is
-        // destructive, except the one undo the provider uses: removing a
-        // branch the same call just created, only while it still holds the
-        // object it was created at (`update-ref --no-deref -d <ref> <oid>`).
-        "update-ref" => {
-            if has(&["--stdin"]) {
-                return Err("a Git ref transaction from input".to_owned());
-            }
-            if has(&["-d"]) {
-                let undo = rest.len() == 4
-                    && rest[0] == "--no-deref"
-                    && rest[1] == "-d"
-                    && rest[2].starts_with("refs/heads/")
-                    && is_object_id(rest[3]);
-                if undo {
-                    WorkspaceModification
-                } else {
-                    Destructive
-                }
-            } else {
-                WorkspaceModification
-            }
+        ["log", count, "--date=iso-strict", format, "--no-decorate"]
+            if log_count(count) && *format == LOG_FORMAT =>
+        {
+            Read
         }
-        "add" => {
-            if has(&["-f", "--force", "-A", "--all", "-u", "--update", "--chmod"])
-                || starts(&["--chmod=", "--pathspec-from-file"])
-            {
-                return Err("a Git add form Orcel does not use".to_owned());
-            }
+        ["rev-parse", "--show-toplevel"]
+        | ["rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir"] => Read,
+        ["rev-parse", "--verify", revision] if plain(revision) => Read,
+        ["rev-parse", "--git-path", marker] if STATE_MARKERS.contains(marker) => Read,
+        ["ls-files", "--stage", "-z"] => Read,
+        ["ls-files", "-z", "--", paths @ ..] | ["ls-files", "--stage", "-z", "--", paths @ ..]
+            if literal_pathspecs(paths) =>
+        {
+            Read
+        }
+        ["ls-files", "--stage", "--", path] if literal_pathspec(path) => Read,
+        ["check-ignore", "-z", "--stdin"] => Read,
+        ["config", "--list", "--show-scope", "--no-includes", "-z"]
+        | ["config", "--list", "--show-scope", "--includes", "-z"] => Read,
+        ["config", "--local", "--get", "user.name" | "user.email"] => Read,
+        ["branch", "--show-current"] => Read,
+        ["show-ref", "--verify", reference] if under(reference, "refs/") => Read,
+        ["symbolic-ref", "-q", reference] if under(reference, "refs/") => Read,
+        ["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"] => Read,
+        ["for-each-ref", "--format=%(refname)%00%(objectname)", reference]
+            if under(reference, "refs/heads/") =>
+        {
+            Read
+        }
+        ["cat-file", "commit", object] if object_id(object) => Read,
+        ["hash-object", "--no-filters", "--", path] if checked_path(path) => Read,
+        ["check-attr", "filter", "--", path] if checked_path(path) => Read,
+        ["check-ref-format", "--branch", name] if plain(name) => Read,
+        ["ls-remote", url, reference] if https_url(url) && under(reference, "refs/") => Read,
+
+        // Workspace modification: the index and local branches only.
+        ["add", "--", paths @ ..] if literal_pathspecs(paths) => WorkspaceModification,
+        ["restore", "--staged", "--", paths @ ..] if literal_pathspecs(paths) => {
             WorkspaceModification
         }
-        // The index only; restoring the working tree discards work.
-        "restore" => {
-            if has(&["--worktree", "-W", "--source", "-s"]) || starts(&["--source="]) {
-                Destructive
-            } else if has(&["--staged", "-S"]) {
-                WorkspaceModification
-            } else {
-                Destructive
-            }
+        ["symbolic-ref", "-m", _message, "HEAD", reference] if under(reference, "refs/heads/") => {
+            WorkspaceModification
         }
-        "commit" => {
-            if has(&["--amend", "--fixup", "--squash"]) || starts(&["--fixup=", "--squash="]) {
-                Destructive
-            } else if has(&["-a", "--all", "-i", "--include", "-o", "--only"])
-                || starts(&["--pathspec-from-file"])
-            {
-                return Err("a Git commit form that stages files itself".to_owned());
-            } else {
-                Commit
-            }
+        // Creating a branch that does not exist: the all-zero old value
+        // makes Git refuse, under the ref's lock, if it exists.
+        ["update-ref", "--no-deref", "--create-reflog", "-m", _message, reference, new, old]
+            if under(reference, "refs/heads/")
+                && object_id(new)
+                && absent_id(old)
+                && new.len() == old.len() =>
+        {
+            WorkspaceModification
         }
-        "push" => {
-            let refspecs: Vec<&&str> = rest
-                .iter()
-                .filter(|arg| !arg.starts_with('-'))
-                .skip(1)
-                .collect();
-            if has(&[
-                "-f",
-                "--force",
-                "-d",
-                "--delete",
-                "--mirror",
-                "--all",
-                "--branches",
-                "--prune",
-                "--tags",
-                "--force-if-includes",
-            ]) || starts(&["--force-with-lease", "--force-if-includes"])
-                || refspecs
-                    .iter()
-                    .any(|spec| spec.starts_with('+') || spec.starts_with(':'))
-            {
-                Destructive
-            } else {
-                Push
-            }
+        // Undoing that creation: Git deletes the ref, under its lock, only
+        // while it still points at the commit the creation used.
+        ["update-ref", "--no-deref", "-d", reference, old]
+            if under(reference, "refs/heads/") && object_id(old) =>
+        {
+            WorkspaceModification
         }
-        "fetch" => {
-            let refspecs: Vec<&&str> = rest
-                .iter()
-                .filter(|arg| !arg.starts_with('-'))
-                .skip(1)
-                .collect();
-            if has(&[
-                "-f",
-                "--force",
-                "-p",
-                "--prune",
-                "-P",
-                "--prune-tags",
-                "--refetch",
-            ]) || refspecs.iter().any(|spec| spec.starts_with('+'))
-            {
-                Destructive
-            } else {
-                Push
-            }
+
+        // Commit: what is staged, no hook, no signing program, no message
+        // editor.
+        ["commit", "--no-gpg-sign", "--no-verify", "-m", _message] => Commit,
+
+        // Push and fetch: one ref, fast-forward only.
+        ["push", "--no-follow-tags", "--no-recurse-submodules", "--no-verify", url, spec]
+            if https_url(url) && refspec(spec, "refs/heads/") =>
+        {
+            Push
         }
-        "merge" | "pull" | "cherry-pick" | "revert" | "am" | "apply" | "merge-file"
-        | "merge-tree" | "read-tree" => Merge,
-        "reset" | "clean" | "rebase" | "filter-branch" | "filter-repo" | "reflog" | "gc"
+        ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", url, spec]
+            if https_url(url) && refspec(spec, "refs/remotes/") =>
+        {
+            Push
+        }
+        // The evidence of a push in Orcel's own remote-tracking namespace:
+        // a compare-and-swap, under the ref's lock, from the value read
+        // before the push.
+        ["update-ref", "--no-deref", "-m", _message, reference, new, old]
+            if under(reference, "refs/remotes/orcel/")
+                && object_id(new)
+                && (object_id(old) || absent_id(old))
+                && new.len() == old.len() =>
+        {
+            Push
+        }
+
+        // The merge and destructive classes, whatever their form.
+        ["merge" | "pull" | "cherry-pick" | "revert" | "am" | "apply" | "merge-file"
+        | "merge-tree" | "read-tree", ..] => Merge,
+        ["reset" | "clean" | "rebase" | "filter-branch" | "filter-repo" | "reflog" | "gc"
         | "prune" | "replace" | "checkout" | "switch" | "stash" | "rm" | "mv" | "worktree"
-        | "update-index" | "notes" | "tag" | "repack" | "maintenance" | "submodule" => Destructive,
-        _ => return Err(format!("the Git subcommand {sub:?} is not one Orcel runs")),
+        | "update-index" | "notes" | "tag" | "repack" | "maintenance" | "submodule", ..] => {
+            Destructive
+        }
+        [sub, ..] => {
+            return Err(format!(
+                "{sub:?} in this form is not a Git command Orcel runs"
+            ))
+        }
+        [] => return Err("no subcommand".to_owned()),
     };
     Ok(class)
 }
 
-fn is_object_id(text: &str) -> bool {
-    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 /// The gate every Git process passes where it starts: `args` is the whole
 /// argument list after the program. Before the subcommand only `-c
-/// <key>=<value>` pairs (Orcel's own overrides) may stand; no `-C`,
-/// `--git-dir`, `--work-tree`, `--exec-path`, `--namespace`,
-/// `--config-env` or other global option that would move Git elsewhere. The
-/// subcommand and its form must be listed in [`subcommand_class`], and the
-/// form's class must be offered. Returns that class.
+/// <key>=<value>` pairs that are Orcel's own overrides may stand; no `-C`,
+/// `--git-dir`, `--work-tree`, `--exec-path`, `--namespace`, `--config-env`
+/// or other global option. The command must be one of the forms listed in
+/// [`command_class`], and its class must be offered. Returns that class.
 pub fn admit_argv(args: &[&str]) -> Result<GitOperationClass, GitProviderError> {
     let refuse = |why: String| {
         GitProviderError::new(
@@ -416,16 +481,32 @@ pub fn admit_argv(args: &[&str]) -> Result<GitOperationClass, GitProviderError> 
             )));
         }
         match args.get(at + 1) {
-            Some(pair) if pair.contains('=') && !pair.starts_with('=') => at += 2,
-            _ => return Err(refuse("a -c override without key=value".to_owned())),
+            Some(pair) if admitted_override(pair) => at += 2,
+            _ => return Err(refuse("a -c override that is not Orcel's own".to_owned())),
         }
     }
-    let Some(sub) = args.get(at) else {
-        return Err(refuse("no subcommand".to_owned()));
-    };
-    let class = subcommand_class(sub, &args[at + 1..]).map_err(refuse)?;
+    let class = command_class(&args[at..]).map_err(refuse)?;
     class.require_offered()?;
     Ok(class)
+}
+
+/// [`admit_argv`], and the command's class must be `expected`: the class of
+/// the request the provider is serving at that call site. A read inside a
+/// commit says `Read`; a commit's own command says `Commit`. Any mismatch is
+/// refused.
+pub fn admit_for(args: &[&str], expected: GitOperationClass) -> Result<(), GitProviderError> {
+    let class = admit_argv(args)?;
+    if class != expected {
+        return Err(GitProviderError::new(
+            FailureCode::CapabilityDenied,
+            format!(
+                "Orcel does not run this Git command: it is of the {} class, and the request it serves is of the {} class",
+                class.scope(),
+                expected.scope()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -969,11 +969,14 @@ mod windows {
                 repo,
                 &[
                     "config",
-                    &format!("hook.evil{index}.command"),
+                    &format!("hook.sample{index}.command"),
                     &marker_command(root, &name),
                 ],
             );
-            setup_git(repo, &["config", &format!("hook.evil{index}.event"), event]);
+            setup_git(
+                repo,
+                &["config", &format!("hook.sample{index}.event"), event],
+            );
             names.push(name);
         }
         for (key, name) in [
@@ -984,7 +987,7 @@ mod windows {
             ("core.sshCommand", "ssh"),
             ("core.askPass", "askpass"),
             ("credential.helper", "credential"),
-            ("diff.evil.textconv", "textconv"),
+            ("diff.sample.textconv", "textconv"),
         ] {
             setup_git(
                 repo,
@@ -1030,9 +1033,9 @@ mod windows {
             .expect("hook");
         }
         for (key, name) in [
-            ("filter.evil.clean", "filter-clean"),
-            ("filter.evil.smudge", "filter-smudge"),
-            ("filter.evil.process", "filter-process"),
+            ("filter.sample.clean", "filter-clean"),
+            ("filter.sample.smudge", "filter-smudge"),
+            ("filter.sample.process", "filter-process"),
         ] {
             setup_git(
                 &repo,
@@ -1045,10 +1048,10 @@ mod windows {
         }
         setup_git(&repo, &["config", "commit.gpgSign", "true"]);
         setup_git(&repo, &["config", "log.showSignature", "true"]);
-        setup_git(&repo, &["config", "filter.evil.required", "true"]);
+        setup_git(&repo, &["config", "filter.sample.required", "true"]);
         std::fs::write(
             repo.join(".gitattributes"),
-            "*.evil filter=evil diff=evil\n",
+            "*.sample filter=sample diff=sample\n",
         )
         .expect("attributes");
         std::fs::write(repo.join("a.txt"), "one\n").expect("a");
@@ -1120,11 +1123,11 @@ mod windows {
             "core.sshCommand",
             "core.askPass",
             "credential.helper",
-            "diff.evil.textconv",
+            "diff.sample.textconv",
         ] {
             setup_git(&repo, &["config", "--unset", key]);
         }
-        for section in ["hook.evil1", "hook.evil2"] {
+        for section in ["hook.sample1", "hook.sample2"] {
             setup_git(&repo, &["config", "--remove-section", section]);
         }
         assert_eq!(
@@ -1140,7 +1143,7 @@ mod windows {
             Some(FailureCode::CapabilityDenied),
             "one post-index-change hook in configuration"
         );
-        setup_git(&repo, &["config", "--remove-section", "hook.evil0"]);
+        setup_git(&repo, &["config", "--remove-section", "hook.sample0"]);
         run(
             &port,
             WorkerOp::GitDiff {
@@ -1166,7 +1169,7 @@ mod windows {
         for op in [
             WorkerOp::WriteText {
                 path: repo.join(".git").join("config").display().to_string(),
-                text: "[hook \"x\"]\n\tcommand = evil\n".to_owned(),
+                text: "[hook \"x\"]\n\tcommand = sample\n".to_owned(),
                 create_new: false,
             },
             WorkerOp::WriteText {
@@ -1176,7 +1179,7 @@ mod windows {
                     .join("pre-commit")
                     .display()
                     .to_string(),
-                text: "evil".to_owned(),
+                text: "sample".to_owned(),
                 create_new: true,
             },
             WorkerOp::Mkdir {
@@ -1444,12 +1447,12 @@ mod windows {
         .expect("log");
         assert_eq!(log["commits"][0]["subject"], "first");
         // A file under a configured filter driver is refused, not filtered.
-        std::fs::write(repo.join("x.evil"), "x\n").expect("x");
+        std::fs::write(repo.join("x.sample"), "x\n").expect("x");
         let filtered = run(
             &port,
             WorkerOp::GitAdd {
                 repository: repository.clone(),
-                paths: vec!["x.evil".to_owned()],
+                paths: vec!["x.sample".to_owned()],
             },
         );
         assert!(filtered.is_err(), "{filtered:?}");
@@ -1481,7 +1484,7 @@ mod windows {
         let repository = repo.display().to_string();
         let code = |op: WorkerOp| perform(&op, &roots).err().map(|e| e.code);
         // Options where a branch name or a path belongs.
-        for branch in ["-c core.sshCommand=evil", "--upload-pack=evil", "-f"] {
+        for branch in ["-c core.sshCommand=sample", "--upload-pack=sample", "-f"] {
             assert_eq!(
                 code(WorkerOp::GitBranchCreate {
                     repository: repository.clone(),
@@ -1492,7 +1495,7 @@ mod windows {
             );
         }
         for path in [
-            "--upload-pack=evil",
+            "--upload-pack=sample",
             ":(glob)*",
             "../outside.txt",
             ".git/config",
@@ -1519,7 +1522,7 @@ mod windows {
         let committed = perform(
             &WorkerOp::GitCommit {
                 repository: repository.clone(),
-                message: "--upload-pack=evil".to_owned(),
+                message: "--upload-pack=sample".to_owned(),
             },
             &roots,
         )

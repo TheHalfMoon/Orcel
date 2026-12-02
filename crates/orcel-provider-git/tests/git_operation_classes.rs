@@ -5,12 +5,16 @@
 //!   belong to it, and the commands its operations run (offered classes run
 //!   with real Git; the merge and destructive classes are refused at the
 //!   spawn gate whatever form they take);
-//! - every refused repository configuration, with real Git: the provider
-//!   refuses the repository before any Git command runs in it.
+//! - the spawn gate (review of #885): only the exact forms Orcel runs, no
+//!   other spelling of an option, and only a command of the class of the
+//!   request it serves;
+//! - every refused repository configuration, with real Git and a real
+//!   program that leaves a marker: the provider refuses the repository
+//!   before any Git command runs in it, and nothing ran.
 
 use orcel_contracts::FailureCode;
 use orcel_provider_git::{
-    admit_argv, request_class, ClassApproval, GitOperationClass, GitProvider,
+    admit_argv, admit_for, request_class, ClassApproval, GitOperationClass, GitProvider,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -150,27 +154,96 @@ fn admitted(args: &[&str]) -> Result<GitOperationClass, FailureCode> {
     admit_argv(args).map_err(|error| error.code)
 }
 
+/// Orcel's own overrides, as a provider command starts with them.
+const NEUTRAL: [&str; 6] = [
+    "-c",
+    "core.hooksPath=/x",
+    "-c",
+    "gc.auto=0",
+    "-c",
+    "filter.lfs.clean=",
+];
+
+fn with(args: &[&str]) -> Result<GitOperationClass, FailureCode> {
+    let mut all: Vec<&str> = NEUTRAL.to_vec();
+    all.extend_from_slice(args);
+    admitted(&all)
+}
+
+const URL: &str = "https://example.invalid/r.git";
+const LOG_FORMAT: &str = "--format=%H%x09%h%x09%an%x09%aI%x09%s";
+
 #[test]
-fn the_spawn_gate_admits_each_offered_class_and_refuses_the_others() {
-    let neutral = ["-c", "core.hooksPath=/x", "-c", "gc.auto=0"];
-    let with = |args: &[&'static str]| {
-        let mut all: Vec<&str> = neutral.to_vec();
-        all.extend_from_slice(args);
-        admitted(&all)
-    };
+fn the_spawn_gate_admits_exactly_the_forms_orcel_runs() {
     let oid = "a".repeat(40);
+    let zero = "0".repeat(40);
+    let oid = oid.as_str();
+    let zero = zero.as_str();
     for (args, class) in [
-        (&["status", "--porcelain=v2"][..], Read),
-        (&["diff", "--cached", "--no-ext-diff"][..], Read),
-        (&["log", "--max-count=5"][..], Read),
+        (
+            &[
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "--untracked-files=all",
+                "--ignore-submodules=all",
+            ][..],
+            Read,
+        ),
+        (
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--unified=3",
+                "--ignore-submodules=all",
+                "--cached",
+            ][..],
+            Read,
+        ),
+        (
+            &[
+                "diff",
+                "--cached",
+                "--name-only",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+            ][..],
+            Read,
+        ),
+        (
+            &[
+                "log",
+                "--max-count=5",
+                "--date=iso-strict",
+                LOG_FORMAT,
+                "--no-decorate",
+            ][..],
+            Read,
+        ),
         (&["rev-parse", "--show-toplevel"][..], Read),
-        (&["config", "--list", "--show-scope", "-z"][..], Read),
+        (&["rev-parse", "--verify", "HEAD"][..], Read),
+        (&["rev-parse", "--git-path", "MERGE_HEAD"][..], Read),
+        (
+            &["config", "--list", "--show-scope", "--no-includes", "-z"][..],
+            Read,
+        ),
         (&["config", "--local", "--get", "user.name"][..], Read),
         (&["ls-files", "--stage", "-z"][..], Read),
+        (
+            &["ls-files", "-z", "--", ":(literal)a", ":(literal)b"][..],
+            Read,
+        ),
+        (&["check-ignore", "-z", "--stdin"][..], Read),
         (&["branch", "--show-current"][..], Read),
         (&["symbolic-ref", "-q", "refs/remotes/o/main"][..], Read),
-        (&["hash-object", "--no-filters", "--", "a"][..], Read),
-        (&["ls-remote", "https://example.invalid/r.git"][..], Read),
+        (&["cat-file", "commit", oid][..], Read),
+        (&["hash-object", "--no-filters", "--", "a.txt"][..], Read),
+        (&["check-attr", "filter", "--", "a.txt"][..], Read),
+        (&["check-ref-format", "--branch", "topic"][..], Read),
+        (&["ls-remote", URL, "refs/heads/main"][..], Read),
         (&["add", "--", ":(literal)-f"][..], WorkspaceModification),
         (
             &["restore", "--staged", "--", ":(literal)a"][..],
@@ -184,11 +257,17 @@ fn the_spawn_gate_admits_each_offered_class_and_refuses_the_others() {
             &[
                 "update-ref",
                 "--no-deref",
+                "--create-reflog",
                 "-m",
                 "-d",
                 "refs/heads/x",
-                "HEAD",
+                oid,
+                zero,
             ][..],
+            WorkspaceModification,
+        ),
+        (
+            &["update-ref", "--no-deref", "-d", "refs/heads/x", oid][..],
             WorkspaceModification,
         ),
         (
@@ -198,8 +277,10 @@ fn the_spawn_gate_admits_each_offered_class_and_refuses_the_others() {
         (
             &[
                 "push",
+                "--no-follow-tags",
+                "--no-recurse-submodules",
                 "--no-verify",
-                "https://example.invalid/r.git",
+                URL,
                 "refs/heads/a:refs/heads/a",
             ][..],
             Push,
@@ -208,26 +289,32 @@ fn the_spawn_gate_admits_each_offered_class_and_refuses_the_others() {
             &[
                 "fetch",
                 "--no-tags",
-                "https://example.invalid/r.git",
+                "--no-recurse-submodules",
+                "--no-write-fetch-head",
+                URL,
                 "refs/heads/a:refs/remotes/o/a",
+            ][..],
+            Push,
+        ),
+        (
+            &[
+                "update-ref",
+                "--no-deref",
+                "-m",
+                "orcel push evidence",
+                "refs/remotes/orcel/p/a",
+                oid,
+                zero,
             ][..],
             Push,
         ),
     ] {
         assert_eq!(with(args), Ok(class), "{args:?}");
     }
-    // The one ref deletion the provider uses: undoing the branch it just
-    // created, while that branch still holds the object it was made at.
-    let undo = [
-        "update-ref",
-        "--no-deref",
-        "-d",
-        "refs/heads/x",
-        oid.as_str(),
-    ];
-    assert_eq!(admitted(&undo), Ok(WorkspaceModification));
+}
 
-    // The merge and destructive classes, in every form, never start.
+#[test]
+fn the_spawn_gate_refuses_the_merge_and_destructive_classes() {
     for args in [
         &["merge", "topic"][..],
         &["pull"][..],
@@ -241,19 +328,19 @@ fn the_spawn_gate_admits_each_offered_class_and_refuses_the_others() {
         &["branch", "-D", "x"][..],
         &["branch", "--delete", "x"][..],
         &["branch", "-m", "x", "y"][..],
-        &["push", "--force", "https://h/r.git", "a:a"][..],
-        &["push", "-f", "https://h/r.git", "a:a"][..],
-        &["push", "--force-with-lease", "https://h/r.git", "a:a"][..],
-        &["push", "--force-with-lease=a", "https://h/r.git", "a:a"][..],
-        &["push", "https://h/r.git", "+a:a"][..],
-        &["push", "https://h/r.git", ":a"][..],
-        &["push", "--delete", "https://h/r.git", "a"][..],
-        &["push", "--mirror", "https://h/r.git"][..],
-        &["push", "--all", "https://h/r.git"][..],
-        &["push", "--prune", "https://h/r.git", "a:a"][..],
-        &["fetch", "--prune", "https://h/r.git", "a:b"][..],
-        &["fetch", "https://h/r.git", "+a:b"][..],
-        &["fetch", "--force", "https://h/r.git", "a:b"][..],
+        &["push", "--force", URL, "a:a"][..],
+        &["push", "-f", URL, "a:a"][..],
+        &["push", "--force-with-lease", URL, "a:a"][..],
+        &["push", "--force-with-lease=a", URL, "a:a"][..],
+        &["push", URL, "+a:a"][..],
+        &["push", URL, ":a"][..],
+        &["push", "--delete", URL, "a"][..],
+        &["push", "--mirror", URL][..],
+        &["push", "--all", URL][..],
+        &["push", "--prune", URL, "a:a"][..],
+        &["fetch", "--prune", URL, "a:b"][..],
+        &["fetch", URL, "+a:b"][..],
+        &["fetch", "--force", URL, "a:b"][..],
         &["commit", "--amend", "-m", "x"][..],
         &["commit", "--fixup=abc"][..],
         &["rebase", "main"][..],
@@ -265,9 +352,9 @@ fn the_spawn_gate_admits_each_offered_class_and_refuses_the_others() {
         &["update-ref", "-d", "refs/heads/main"][..],
         &["update-ref", "--no-deref", "-d", "refs/tags/v1", "aaaa"][..],
         &["symbolic-ref", "--delete", "HEAD"][..],
-        &["restore", "--worktree", "--", "a"][..],
-        &["restore", "--staged", "--worktree", "--", "a"][..],
-        &["restore", "--", "a"][..],
+        &["restore", "--worktree", "--", ":(literal)a"][..],
+        &["restore", "--staged", "--worktree", "--", ":(literal)a"][..],
+        &["restore", "--", ":(literal)a"][..],
         &["checkout", "--", "a"][..],
         &["switch", "-f", "main"][..],
         &["stash", "drop"][..],
@@ -278,10 +365,279 @@ fn the_spawn_gate_admits_each_offered_class_and_refuses_the_others() {
     ] {
         assert_eq!(with(args), Err(FailureCode::CapabilityDenied), "{args:?}");
     }
+}
 
-    // Nothing else runs: no other subcommand, no global option that would
-    // move Git to another place, no write of configuration or objects, no
-    // add or commit form that picks its own files.
+/// Review of #885: every way of spelling an option Git accepts that is not
+/// the exact form Orcel runs is refused, whatever it would do.
+#[test]
+fn the_spawn_gate_refuses_every_other_spelling() {
+    let oid = "a".repeat(40);
+    let other = "b".repeat(40);
+    let zero = "0".repeat(40);
+    let (oid, other, zero) = (oid.as_str(), other.as_str(), zero.as_str());
+    let refused: &[&[&str]] = &[
+        // Unambiguous prefixes of long options.
+        &["commit", "--amen", "-m", "x"],
+        &[
+            "commit",
+            "--no-gpg-sign",
+            "--no-verify",
+            "--amen",
+            "-m",
+            "x",
+        ],
+        &["push", "--del", URL, "refs/heads/a"],
+        &["push", "--mirr", URL],
+        &[
+            "push",
+            "--no-follow-tags",
+            "--no-recurse-submodules",
+            "--no-verify",
+            "--del",
+            URL,
+            "refs/heads/a:refs/heads/a",
+        ],
+        &["fetch", "--refe", URL, "refs/heads/a:refs/remotes/o/a"],
+        &[
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            "--refe",
+            URL,
+            "refs/heads/a:refs/remotes/o/a",
+        ],
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textc",
+            "--no-color",
+            "--unified=3",
+            "--ignore-submodules=all",
+        ],
+        // Bundled short flags.
+        &["commit", "-am", "x"],
+        &["commit", "--no-gpg-sign", "--no-verify", "-am", "x"],
+        &["add", "-Af"],
+        &["add", "-Af", "--", ":(literal)a"],
+        &["ls-files", "-sz"],
+        // Options that write elsewhere, run a program or open an editor.
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--unified=3",
+            "--ignore-submodules=all",
+            "--output=/x",
+        ],
+        &[
+            "log",
+            "--max-count=5",
+            "--output=x",
+            "--date=iso-strict",
+            LOG_FORMAT,
+            "--no-decorate",
+        ],
+        &[
+            "push",
+            "--no-follow-tags",
+            "--no-recurse-submodules",
+            "--no-verify",
+            "--receive-pack=x",
+            URL,
+            "refs/heads/a:refs/heads/a",
+        ],
+        &[
+            "push",
+            "--no-follow-tags",
+            "--no-recurse-submodules",
+            "--no-verify",
+            "--exec=x",
+            URL,
+            "refs/heads/a:refs/heads/a",
+        ],
+        &[
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            "--upload-pack=x",
+            URL,
+            "refs/heads/a:refs/remotes/o/a",
+        ],
+        &["ls-remote", "--upload-pack=x", URL, "refs/heads/a"],
+        &["add", "-p", "--", ":(literal)a"],
+        &["add", "-i"],
+        &["add", "--interactive"],
+        &["add", "--patch", "--", ":(literal)a"],
+        &["add", "-e"],
+        &["add", "--edit"],
+        &["restore", "--staged", "-p", "--", ":(literal)a"],
+        &["commit", "--no-gpg-sign", "--no-verify", "-e", "-m", "x"],
+        &[
+            "commit",
+            "--no-gpg-sign",
+            "--no-verify",
+            "--edit",
+            "-m",
+            "x",
+        ],
+        &["commit", "--no-gpg-sign", "--no-verify", "-p", "-m", "x"],
+        &["commit", "--no-gpg-sign", "--no-verify", "-i", "-m", "x"],
+        &["cat-file", "--filters", "a.txt"],
+        &["cat-file", "--textconv", oid],
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--textconv",
+            "--no-color",
+            "--unified=3",
+            "--ignore-submodules=all",
+        ],
+        // `--no-` forms and `--opt=value` spellings that are not listed.
+        &[
+            "commit",
+            "--no-gpg-sign",
+            "--no-verify",
+            "--no-edit",
+            "-m",
+            "x",
+        ],
+        &[
+            "status",
+            "--porcelain=v1",
+            "--branch",
+            "--untracked-files=all",
+            "--ignore-submodules=all",
+        ],
+        &[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--untracked-files=normal",
+            "--ignore-submodules=all",
+        ],
+        &[
+            "log",
+            "--max-count=500",
+            "--date=iso-strict",
+            LOG_FORMAT,
+            "--no-decorate",
+        ],
+        &[
+            "log",
+            "--max-count=5",
+            "--date=iso-strict",
+            "--format=%G?",
+            "--no-decorate",
+        ],
+        // After `--`: only the provider's own literal pathspecs.
+        &["add", "--", "a"],
+        &["add", "--", ":(glob)*"],
+        &["add", "--", ":(literal)a", "-f"],
+        &["add", "--"],
+        &["ls-files", "-z", "--", "-x"],
+        &["restore", "--staged", "--", "a"],
+        // A ref moved rather than created, or created over an old value.
+        &["update-ref", "refs/heads/main", oid],
+        &[
+            "update-ref",
+            "--no-deref",
+            "-m",
+            "x",
+            "refs/heads/main",
+            oid,
+        ],
+        &[
+            "update-ref",
+            "--no-deref",
+            "-m",
+            "x",
+            "refs/heads/main",
+            oid,
+            other,
+        ],
+        &[
+            "update-ref",
+            "--no-deref",
+            "--create-reflog",
+            "-m",
+            "x",
+            "refs/heads/main",
+            oid,
+            other,
+        ],
+        &[
+            "update-ref",
+            "--no-deref",
+            "--create-reflog",
+            "-m",
+            "x",
+            "refs/tags/v1",
+            oid,
+            zero,
+        ],
+        &[
+            "update-ref",
+            "--no-deref",
+            "-m",
+            "x",
+            "refs/remotes/other/a",
+            oid,
+            zero,
+        ],
+        &["update-ref", "--no-deref", "-d", "refs/heads/x", "HEAD"],
+        &["update-ref", "--stdin"],
+        // Refspecs that force, delete or land elsewhere.
+        &[
+            "push",
+            "--no-follow-tags",
+            "--no-recurse-submodules",
+            "--no-verify",
+            URL,
+            "+refs/heads/a:refs/heads/a",
+        ],
+        &[
+            "push",
+            "--no-follow-tags",
+            "--no-recurse-submodules",
+            "--no-verify",
+            URL,
+            ":refs/heads/a",
+        ],
+        &[
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            URL,
+            "refs/heads/a:refs/heads/main",
+        ],
+        &[
+            "push",
+            "--no-follow-tags",
+            "--no-recurse-submodules",
+            "--no-verify",
+            "ssh://h/r.git",
+            "refs/heads/a:refs/heads/a",
+        ],
+        // Configuration writes and object writes.
+        &["config", "core.pager", "x"],
+        &["config", "--list", "--add", "a.b", "c"],
+        &["config", "--local", "--get", "core.pager"],
+        &["hash-object", "-w", "a"],
+        &["hash-object", "-w", "--no-filters", "--", "a"],
+        &["add", "-f", "--", ":(literal)a"],
+        &["add", "-A"],
+        &["add", "--pathspec-from-file=x"],
+        &["commit", "-a", "-m", "x"],
+        &["branch", "x"],
+    ];
+    for args in refused {
+        assert_eq!(with(args), Err(FailureCode::CapabilityDenied), "{args:?}");
+    }
+    // Before the subcommand: nothing but Orcel's own overrides.
     for args in [
         &["-C", "/elsewhere", "status"][..],
         &["--git-dir=/elsewhere/.git", "status"][..],
@@ -290,17 +646,13 @@ fn the_spawn_gate_admits_each_offered_class_and_refuses_the_others() {
         &["--namespace=x", "log"][..],
         &["--config-env=core.pager=X", "log"][..],
         &["-c", "novalue", "status"][..],
+        &["-c", "core.pager=less", "branch", "--show-current"][..],
+        &["-c", "alias.x=!sh", "branch", "--show-current"][..],
+        &["-c", "core.sshCommand=x", "branch", "--show-current"][..],
+        &["-c", "filter.x.clean=x", "branch", "--show-current"][..],
+        &["-c", "core.hooksPath=", "branch", "--show-current"][..],
         &["-c"][..],
         &[][..],
-        &["config", "core.pager", "x"][..],
-        &["config", "--list", "--add", "a.b", "c"][..],
-        &["hash-object", "-w", "a"][..],
-        &["add", "-f", "--", "a"][..],
-        &["add", "-A"][..],
-        &["add", "--pathspec-from-file=x"][..],
-        &["commit", "-a", "-m", "x"][..],
-        &["branch", "x"][..],
-        &["update-ref", "--stdin"][..],
         &["daemon"][..],
         &["upload-pack", "."][..],
         &["credential", "fill"][..],
@@ -314,6 +666,39 @@ fn the_spawn_gate_admits_each_offered_class_and_refuses_the_others() {
             Err(FailureCode::CapabilityDenied),
             "{args:?}"
         );
+    }
+}
+
+/// Review of #885: each call site names the class of the request it serves,
+/// and a command of another class is refused there.
+#[test]
+fn the_spawn_gate_refuses_a_command_of_another_class_than_the_request() {
+    let commit = ["commit", "--no-gpg-sign", "--no-verify", "-m", "x"];
+    let read = ["branch", "--show-current"];
+    let push = [
+        "push",
+        "--no-follow-tags",
+        "--no-recurse-submodules",
+        "--no-verify",
+        URL,
+        "refs/heads/a:refs/heads/a",
+    ];
+    let stage = ["add", "--", ":(literal)a"];
+    assert!(admit_for(&commit, Commit).is_ok());
+    assert!(admit_for(&read, Read).is_ok());
+    assert!(admit_for(&push, Push).is_ok());
+    assert!(admit_for(&stage, WorkspaceModification).is_ok());
+    for (args, expected) in [
+        (&commit[..], WorkspaceModification),
+        (&commit[..], Read),
+        (&read[..], Commit),
+        (&push[..], Read),
+        (&push[..], Commit),
+        (&stage[..], Read),
+        (&stage[..], Commit),
+    ] {
+        let error = admit_for(args, expected).expect_err("a class mismatch");
+        assert_eq!(error.code, FailureCode::CapabilityDenied, "{args:?}");
     }
 }
 
@@ -349,53 +734,82 @@ fn the_offered_local_classes_run_with_real_git() {
     let _ = fs::remove_dir_all(root);
 }
 
+/// A real program that appends to `marker` when it runs: a shell script
+/// Git can start directly or through its shell. Returns its path as Git
+/// configuration names it (forward slashes).
+fn marker_helper(root: &Path, marker: &Path) -> String {
+    let helper = root.join("helper.sh");
+    let marker = marker.display().to_string().replace('\\', "/");
+    fs::write(&helper, format!("#!/bin/sh\necho ran >> '{marker}'\n")).expect("helper");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).expect("mode");
+    }
+    helper.display().to_string().replace('\\', "/")
+}
+
 /// Every configuration the gate refuses, as the repository's own
-/// configuration sets it. The provider refuses the repository for a read
-/// (which asks nothing) before any Git command runs in it; the programs
-/// named here do not exist, and a marker shows that nothing ran.
+/// configuration sets it. Each program-valued key names a real program that
+/// leaves a marker when it runs (a control run of plain Git shows that it
+/// does); the provider refuses the repository for a read, a log and the
+/// state an approval is bound to, and the marker shows that nothing ran.
 #[test]
 fn every_refused_configuration_refuses_the_repository() {
     let (root, repo) = workspace();
     let config = repo.join(".git").join("config");
     let original = fs::read_to_string(&config).expect("config");
+    let marker = root.join("ran");
+    let helper = marker_helper(&root, &marker);
+
+    // Control: plain Git runs the helper, so a marker would show a run.
+    assert!(git(
+        &repo,
+        &["-c", &format!("alias.probe=!{helper}"), "probe"]
+    ));
+    assert!(marker.exists(), "control: the helper leaves its marker");
+    fs::remove_file(&marker).expect("reset marker");
+
     let provider = GitProvider::new(&root).expect("provider");
     provider.status("repo").expect("a clean repository is read");
     let cases: &[&str] = &[
         // Hooks.
-        "[hook \"x\"]\n\tcommand = orcel-refused-program\n\tevent = post-index-change\n",
+        "[hook \"x\"]\n\tcommand = {P}\n\tevent = post-index-change\n",
+        "[hook \"x\"]\n\tcommand = {P}\n\tevent = reference-transaction\n",
         "[core]\n\thooksPath = elsewhere\n",
         // Configuration includes.
         "[include]\n\tpath = ../elsewhere.cfg\n",
         "[includeIf \"gitdir:/\"]\n\tpath = ../elsewhere.cfg\n",
         // External diff and text conversion.
-        "[diff]\n\texternal = orcel-refused-program\n",
-        "[diff \"x\"]\n\tcommand = orcel-refused-program\n",
-        "[diff \"x\"]\n\ttextconv = orcel-refused-program\n",
+        "[diff]\n\texternal = {P}\n",
+        "[diff \"x\"]\n\tcommand = {P}\n",
+        "[diff \"x\"]\n\ttextconv = {P}\n",
         "[diff]\n\ttool = x\n",
         "[diff]\n\tguitool = x\n",
-        "[difftool \"x\"]\n\tcmd = orcel-refused-program\n",
-        "[interactive]\n\tdiffFilter = orcel-refused-program\n",
+        "[diff]\n\torderFile = ../elsewhere\n",
+        "[difftool \"x\"]\n\tcmd = {P}\n",
+        "[interactive]\n\tdiffFilter = {P}\n",
         // Merge drivers and tools.
-        "[merge \"x\"]\n\tdriver = orcel-refused-program\n",
+        "[merge \"x\"]\n\tdriver = {P}\n",
         "[merge]\n\ttool = x\n",
         "[merge]\n\tguitool = x\n",
-        "[mergetool \"x\"]\n\tcmd = orcel-refused-program\n",
+        "[mergetool \"x\"]\n\tcmd = {P}\n",
         // Credential helpers and prompts.
-        "[credential]\n\thelper = orcel-refused-program\n",
-        "[credential \"https://example.invalid\"]\n\thelper = orcel-refused-program\n",
-        "[core]\n\taskPass = orcel-refused-program\n",
+        "[credential]\n\thelper = {P}\n",
+        "[credential \"https://example.invalid\"]\n\thelper = {P}\n",
+        "[core]\n\taskPass = {P}\n",
         // Aliases.
-        "[alias]\n\tst = !orcel-refused-program\n",
+        "[alias]\n\tst = !{P}\n",
         // The file system monitor.
-        "[core]\n\tfsmonitor = orcel-refused-program\n",
+        "[core]\n\tfsmonitor = {P}\n",
         "[core]\n\tfsmonitor = true\n",
         "[core]\n\tuseBuiltinFSMonitor = true\n",
         "[fsmonitor]\n\tsocketDir = ../elsewhere\n",
         // Transports and their commands.
-        "[core]\n\tsshCommand = orcel-refused-program\n",
-        "[core]\n\tgitProxy = orcel-refused-program\n",
-        "[remote \"o\"]\n\tuploadpack = orcel-refused-program\n",
-        "[remote \"o\"]\n\treceivepack = orcel-refused-program\n",
+        "[core]\n\tsshCommand = {P}\n",
+        "[core]\n\tgitProxy = {P}\n",
+        "[remote \"o\"]\n\tuploadpack = {P}\n",
+        "[remote \"o\"]\n\treceivepack = {P}\n",
         "[remote \"o\"]\n\tvcs = x\n",
         "[remote \"o\"]\n\tproxy = http://proxy.invalid\n",
         "[remote \"o\"]\n\turl = //host/share/r.git\n",
@@ -403,56 +817,63 @@ fn every_refused_configuration_refuses_the_repository() {
         "[url \"https://elsewhere.invalid/\"]\n\tinsteadOf = https://example.invalid/\n",
         "[http]\n\tproxy = http://proxy.invalid\n",
         "[https]\n\tproxy = http://proxy.invalid\n",
-        "[uploadpack]\n\tpackObjectsHook = orcel-refused-program\n",
+        "[uploadpack]\n\tpackObjectsHook = {P}\n",
         "[receivepack]\n\tx = y\n",
         "[fetch]\n\tbundleURI = https://example.invalid/b\n",
         "[bundle]\n\tversion = 1\n",
         // Editors, pagers, signing and other programs.
-        "[core]\n\teditor = orcel-refused-program\n",
-        "[core]\n\tpager = orcel-refused-program\n",
-        "[pager]\n\tlog = orcel-refused-program\n",
-        "[sequence]\n\teditor = orcel-refused-program\n",
-        "[gpg]\n\tprogram = orcel-refused-program\n",
-        "[core]\n\talternateRefsCommand = orcel-refused-program\n",
-        "[trailer \"x\"]\n\tcommand = orcel-refused-program\n",
-        "[guitool \"x\"]\n\tcmd = orcel-refused-program\n",
-        "[browser \"x\"]\n\tcmd = orcel-refused-program\n",
+        "[core]\n\teditor = {P}\n",
+        "[core]\n\tpager = {P}\n",
+        "[pager]\n\tlog = {P}\n",
+        "[sequence]\n\teditor = {P}\n",
+        "[gpg]\n\tprogram = {P}\n",
+        "[core]\n\talternateRefsCommand = {P}\n",
+        "[trailer \"x\"]\n\tcommand = {P}\n",
+        "[guitool \"x\"]\n\tcmd = {P}\n",
+        "[browser \"x\"]\n\tcmd = {P}\n",
         "[web]\n\tbrowser = x\n",
         "[man]\n\tviewer = x\n",
-        "[instaweb]\n\thttpd = orcel-refused-program\n",
-        "[sendemail]\n\tsmtpServer = orcel-refused-program\n",
+        "[instaweb]\n\thttpd = {P}\n",
+        "[sendemail]\n\tsmtpServer = {P}\n",
         "[trace2]\n\teventTarget = ../elsewhere\n",
         "[rerere]\n\tenabled = true\n",
-        // Other places: another worktree, environment, files outside.
+        // Other places: another worktree, environment, files outside, who
+        // may write.
         "[core]\n\tworktree = ../elsewhere\n",
         "[core]\n\tunsetEnvVars = PATH\n",
-        "[core]\n\tvirtualFilesystem = orcel-refused-program\n",
+        "[core]\n\tvirtualFilesystem = {P}\n",
         "[core]\n\texcludesFile = ../elsewhere\n",
         "[core]\n\tattributesFile = ../elsewhere\n",
+        "[core]\n\tsharedRepository = world\n",
         "[mailmap]\n\tfile = ../elsewhere\n",
         "[commit]\n\ttemplate = ../elsewhere\n",
         "[blame]\n\tignoreRevsFile = ../elsewhere\n",
         "[init]\n\ttemplateDir = ../elsewhere\n",
         // Submodules.
         "[submodule \"x\"]\n\turl = https://example.invalid/x.git\n",
-        "[submodule \"x\"]\n\tupdate = !orcel-refused-program\n",
+        "[submodule \"x\"]\n\tupdate = !{P}\n",
         // Repository extensions not known to keep Git here.
         "[extensions]\n\trefStorage = reftable\n",
         "[extensions]\n\torcelUnknown = true\n",
         // A network share or device path as any value.
         "[user]\n\tname = \\\\\\\\host\\\\share\n",
     ];
-    let marker = root.join("ran");
+    // A change the configured programs would see (diff, status, filters).
+    fs::write(repo.join("a.txt"), "changed\n").expect("change");
     for case in cases {
+        let case = case.replace("{P}", &helper);
         fs::write(&config, format!("{original}{case}")).expect("write config");
-        let refused = provider.status("repo");
-        match refused {
+        match provider.status("repo") {
             Ok(_) => panic!("accepted: {case:?}"),
             Err(error) => assert_eq!(error.code, FailureCode::CapabilityDenied, "{case:?}"),
         }
+        assert!(provider.diff("repo", false).is_err(), "{case:?}");
         assert!(provider.log("repo", 1).is_err(), "{case:?}");
         assert!(provider.branch_state("repo").is_err(), "{case:?}");
-        assert!(!marker.exists(), "{case:?}");
+        assert!(
+            !marker.exists(),
+            "a refused configuration's program ran: {case:?}"
+        );
     }
     fs::write(&config, &original).expect("restore config");
     provider.status("repo").expect("restored");
@@ -467,14 +888,13 @@ fn every_refused_configuration_refuses_the_repository() {
     fs::remove_file(repo.join(".gitmodules")).expect("remove");
 
     // Filters stay neutralized, not refused: a configured driver never runs.
-    let target = marker.display().to_string().replace('\\', "/");
     fs::write(
         &config,
-        format!("{original}[filter \"x\"]\n\tclean = touch '{target}'\n\tsmudge = touch '{target}'\n\tprocess = touch '{target}'\n"),
+        format!("{original}[filter \"x\"]\n\tclean = {helper}\n\tsmudge = {helper}\n\tprocess = {helper}\n"),
     )
     .expect("filter config");
     fs::write(repo.join(".gitattributes"), "*.txt filter=x\n").expect("attributes");
-    fs::write(repo.join("a.txt"), "changed\n").expect("change");
+    fs::write(repo.join("a.txt"), "changed again\n").expect("change");
     provider.status("repo").expect("status with a filter");
     provider.diff("repo", false).expect("diff with a filter");
     assert!(!marker.exists(), "a filter driver ran");

@@ -1,4 +1,4 @@
-use super::{GitProvider, GitProviderError};
+use super::{GitOperationClass, GitProvider, GitProviderError};
 use orcel_contracts::FailureCode;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -509,21 +509,12 @@ pub fn redact_secret_text(text: &str, secret: Option<&PushSecret>) -> String {
     }
 }
 
-pub fn build_child_env(askpass: Option<&Path>) -> Vec<(String, String)> {
-    let mut env = Vec::new();
-    for name in [
-        "PATH",
-        "Path",
-        "PATHEXT",
-        "SystemRoot",
-        "WINDIR",
-        "TEMP",
-        "TMP",
-    ] {
-        if let Some(value) = std::env::var_os(name) {
-            env.push((name.to_owned(), value.to_string_lossy().into_owned()));
-        }
-    }
+/// The push child's environment besides Orcel's `GIT_*` settings: the
+/// fixed `PATH` and system folders of the pinned Git `program` (never the
+/// caller's), no proxy, and the askpass helper that hands over the
+/// credential.
+pub fn build_child_env(program: &Path, askpass: Option<&Path>) -> Vec<(String, String)> {
+    let mut env = crate::program::env_pairs(program);
     env.push(("NO_PROXY".to_owned(), "*".to_owned()));
     env.push(("no_proxy".to_owned(), "*".to_owned()));
     if let Some(path) = askpass {
@@ -954,6 +945,7 @@ impl PushTransport for HardenedPushTransport {
             &refs,
             operation.credential,
             std::time::Duration::from_secs(120),
+            GitOperationClass::Push,
         )
         .map(|_| ())
         .map_err(|error| {
@@ -1010,7 +1002,7 @@ fn run_push_network_command(
     timeout: std::time::Duration,
 ) -> Result<String, GitProviderError> {
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    run_push_raw(repo, &refs, credential, timeout)
+    run_push_raw(repo, &refs, credential, timeout, GitOperationClass::Read)
 }
 
 fn run_push_raw(
@@ -1018,36 +1010,34 @@ fn run_push_raw(
     args: &[&str],
     credential: &ResolvedCredential,
     timeout: std::time::Duration,
+    class: GitOperationClass,
 ) -> Result<String, GitProviderError> {
     use std::process::{Command, Stdio};
     use std::thread;
     use std::time::Instant;
 
-    crate::classes::admit_argv(args)?;
+    let neutral = crate::neutralizing_args(repo)?;
+    let mut full: Vec<&str> = crate::HARDENING_ARGS.to_vec();
+    full.extend(neutral.args.iter().map(String::as_str));
+    full.extend_from_slice(args);
+    // The whole argument list as it starts, and only a command of the class
+    // of the request it serves (the remote query is a read, the push a
+    // push), before any credential is written for it.
+    crate::classes::admit_for(&full, class)?;
+    let program = crate::program::git_program()?;
     let askpass = match credential.secret.as_ref() {
         Some(secret) => Some(ProtectedAskpass::create(secret)?),
         None => None,
     };
-    let neutral = crate::neutralizing_args(repo)?;
-    let mut command = Command::new("git");
+    let mut command = Command::new(program);
     command
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.pager=cat",
-            // Repository config must not make a read run a program.
-            "-c",
-            "log.showSignature=false",
-        ])
-        .args(&neutral.args)
-        .args(args)
+        .args(&full)
         .current_dir(repo)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_clear();
-    for (name, value) in build_child_env(askpass.as_ref().map(|helper| helper.path())) {
+    for (name, value) in build_child_env(program, askpass.as_ref().map(|helper| helper.path())) {
         command.env(name, value);
     }
     command
@@ -1416,7 +1406,16 @@ impl GitProvider {
             ));
         }
         let tracking = push_tracking_ref(&destination.id, &validated_dest);
-        self.run_git(
+        // Review of #885: a compare-and-swap in Orcel's own namespace, from
+        // the value read just before (all zeros: only if it does not exist),
+        // which Git checks under the ref's lock.
+        let tracking_prior = self.push_tracking_prior(&repo, &tracking)?;
+        let tracking_old = if tracking_prior == super::fetch::PRIOR_ABSENT {
+            "0".repeat(resulting.len())
+        } else {
+            tracking_prior
+        };
+        self.run_git_as(
             &repo,
             &[
                 "update-ref",
@@ -1425,7 +1424,9 @@ impl GitProvider {
                 "orcel push evidence",
                 &tracking,
                 &resulting,
+                &tracking_old,
             ],
+            GitOperationClass::Push,
         )?;
         let stored = self.push_tracking_prior(&repo, &tracking)?;
         if stored != resulting {
@@ -1870,7 +1871,8 @@ mod tests {
         std::env::set_var("ORCEL_PUSH_TEST_DECOY_SECRET_XYZ", "decoy-secret-value-xyz");
         std::env::set_var("ORCEL_GIT_CREDENTIAL_DECOY_XYZ", "decoy-credential-xyz");
         std::env::set_var("PUSH_TEST_FAKE_TOKEN", "fake-token-abc");
-        let env = build_child_env(None);
+        let program = crate::git_program().expect("Git in a trusted location");
+        let env = build_child_env(program, None);
         let rendered = format!("{env:?}");
         assert!(!rendered.contains("decoy-secret-value-xyz"));
         assert!(!rendered.contains("decoy-credential-xyz"));
@@ -1878,9 +1880,14 @@ mod tests {
         assert!(env
             .iter()
             .any(|(name, value)| name == "NO_PROXY" && value == "*"));
-        assert!(env.iter().any(|(name, _)| name == "PATH" || name == "Path"));
+        // A fixed PATH, never the caller's.
+        let path = std::env::var("PATH").unwrap_or_default();
+        assert!(env
+            .iter()
+            .any(|(name, value)| name == "PATH" && *value != path));
+        assert!(!env.iter().any(|(name, _)| name == "Path"));
         assert!(!env.iter().any(|(name, _)| name == "GIT_ASKPASS"));
-        let with_askpass = build_child_env(Some(Path::new("/tmp/askpass-test")));
+        let with_askpass = build_child_env(program, Some(Path::new("/tmp/askpass-test")));
         assert!(with_askpass.iter().any(|(name, _)| name == "GIT_ASKPASS"));
         let rendered = format!("{with_askpass:?}");
         assert!(!rendered.contains("decoy-secret-value-xyz"));

@@ -583,18 +583,14 @@ pub(crate) fn git_candidates() -> Vec<PathBuf> {
     }
 }
 
-/// The Git program the git operations run (the first candidate that is a
-/// file).
+/// The Git program the git operations run: the provider's pinned program
+/// (`orcel_provider_git::git_program`), the one every Orcel Git command
+/// runs. A per-user install is never run, only refused by `run`.
+#[cfg(test)]
 pub(crate) fn git_program() -> Result<PathBuf, ProviderError> {
-    git_candidates()
-        .into_iter()
-        .find(|candidate| candidate.is_file())
-        .ok_or_else(|| {
-            failure(
-                FailureCode::ProviderUnavailable,
-                "Git is not installed in a known location (Program Files\\Git)",
-            )
-        })
+    orcel_provider_git::git_program()
+        .map(Path::to_path_buf)
+        .map_err(git_error)
 }
 
 pub(crate) fn git_error(error: GitProviderError) -> ProviderError {
@@ -639,7 +635,7 @@ fn git_provider(
     } else {
         relative
     };
-    let provider = GitProvider::with_program(&root, git_program()?).map_err(git_error)?;
+    let provider = GitProvider::new(&root).map_err(git_error)?;
     Ok((provider, relative))
 }
 

@@ -1555,8 +1555,8 @@ fn fc_dispatch_process_and_git_paths_stay_in_the_roots_and_take_no_free_argument
     // set (fetch, push, config, ...); a run takes no shell, environment or
     // command string: such arguments are not one worker operation.
     for arguments in [
-        json!({"op": "git_status", "repository": r"C:\work\repo", "args": ["-c", "core.sshCommand=evil"]}),
-        json!({"op": "git_fetch", "repository": r"C:\work\repo", "remote": "--upload-pack=evil"}),
+        json!({"op": "git_status", "repository": r"C:\work\repo", "args": ["-c", "core.sshCommand=sample"]}),
+        json!({"op": "git_fetch", "repository": r"C:\work\repo", "remote": "--upload-pack=sample"}),
         json!({"op": "git_push", "repository": r"C:\work\repo"}),
         json!({"op": "git_config", "repository": r"C:\work\repo", "key": "core.hooksPath"}),
         json!({"op": "run", "program": r"C:\work\tool.exe", "args": [], "cwd": r"C:\work", "timeout_ms": 5, "max_output_bytes": 5, "shell": true}),

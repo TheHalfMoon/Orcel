@@ -125,6 +125,9 @@ const REFUSED_CORE: &[&str] = &[
     "usebuiltinfsmonitor",
     "excludesfile",
     "attributesfile",
+    // Review of #885: who may write the repository's files (a commit's
+    // objects and refs) is not the repository's to widen.
+    "sharedrepository",
 ];
 
 /// 2026-12-02: other keys that name a file Git would read from outside the
@@ -141,6 +144,8 @@ const REFUSED_KEYS: &[(&str, &str)] = &[
     ("diff", "guitool"),
     ("merge", "tool"),
     ("merge", "guitool"),
+    // Review of #885: a file outside the repository a diff would read.
+    ("diff", "orderfile"),
 ];
 
 /// Whether a repository extension (`extensions.<name>`, lowercase) has a
@@ -836,30 +841,30 @@ mod tests {
     #[test]
     fn command_valued_and_share_valued_keys_are_refused() {
         for text in [
-            "[hook \"evil\"]\n\tcommand = touch x\n\tevent = post-index-change\n",
-            "[HOOK \"evil\"]\n\tevent = reference-transaction\n",
-            "[hook.evil]\n\tcommand = x\n",
-            "[alias]\n\tst = !evil\n",
+            "[hook \"sample\"]\n\tcommand = touch x\n\tevent = post-index-change\n",
+            "[HOOK \"sample\"]\n\tevent = reference-transaction\n",
+            "[hook.sample]\n\tcommand = x\n",
+            "[alias]\n\tst = !sample\n",
             "[include]\n\tpath = x\n",
             "[includeIf \"gitdir:/\"]\n\tpath = x\n",
-            "[core]\n\tsshCommand = evil\n",
-            "[core]\n\tfsmonitor = evil\n",
+            "[core]\n\tsshCommand = sample\n",
+            "[core]\n\tfsmonitor = sample\n",
             "[core]\n\thooksPath = h\n",
-            "[core]\n\tpager = evil\n",
-            "[core]\n\teditor = evil\n",
-            "[core]\n\taskPass = evil\n",
-            "[core]\n\tgitProxy = evil\n",
-            "[credential]\n\thelper = evil\n",
-            "[diff]\n\texternal = evil\n",
-            "[diff \"x\"]\n\tcommand = evil\n",
-            "[diff \"x\"]\n\ttextconv = evil\n",
-            "[merge \"x\"]\n\tdriver = evil\n",
-            "[remote \"o\"]\n\tuploadpack = evil\n",
-            "[remote \"o\"]\n\treceivepack = evil\n",
+            "[core]\n\tpager = sample\n",
+            "[core]\n\teditor = sample\n",
+            "[core]\n\taskPass = sample\n",
+            "[core]\n\tgitProxy = sample\n",
+            "[credential]\n\thelper = sample\n",
+            "[diff]\n\texternal = sample\n",
+            "[diff \"x\"]\n\tcommand = sample\n",
+            "[diff \"x\"]\n\ttextconv = sample\n",
+            "[merge \"x\"]\n\tdriver = sample\n",
+            "[remote \"o\"]\n\tuploadpack = sample\n",
+            "[remote \"o\"]\n\treceivepack = sample\n",
             "[url \"x\"]\n\tinsteadOf = y\n",
             "[http]\n\tproxy = x\n",
-            "[gpg]\n\tprogram = evil\n",
-            "[sequence]\n\teditor = evil\n",
+            "[gpg]\n\tprogram = sample\n",
+            "[sequence]\n\teditor = sample\n",
             "[core]\n\texcludesFile = \\\\\\\\host\\\\share\\\\x\n",
             "[core]\n\tattributesFile = //host/share/x\n",
             "[mailmap]\n\tfile = :(optional)//host/x\n",
@@ -915,7 +920,7 @@ mod tests {
     #[test]
     fn git_listings_are_checked_with_the_same_rules() {
         assert!(check_listed("command\0core.pager\ncat\0local\0user.name\nA\0").is_ok());
-        assert!(check_listed("local\0hook.evil.command\nx\0").is_err());
+        assert!(check_listed("local\0hook.sample.command\nx\0").is_err());
         assert!(check_listed("worktree\0Hook.Evil.Event\npost-index-change\0").is_err());
         assert!(check_listed("local\0core.excludesfile\n\\\\host\\share\\x\0").is_err());
     }

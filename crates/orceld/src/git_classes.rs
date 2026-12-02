@@ -81,6 +81,23 @@ fn approval_name(approval: ClassApproval) -> &'static str {
     }
 }
 
+/// The Git capability as it is, for `workspace.get`: each class with its
+/// scope, whether it is offered and how it is approved.
+pub(crate) fn capability() -> Value {
+    Value::Array(
+        GitOperationClass::ALL
+            .iter()
+            .map(|class| {
+                json!({
+                    "scope": class.scope(),
+                    "offered": class.offered(),
+                    "approval": approval_name(class.approval()),
+                })
+            })
+            .collect(),
+    )
+}
+
 fn bounded(text: &str) -> String {
     text.chars().take(MAX_FIELD_CHARS).collect()
 }
@@ -275,5 +292,28 @@ mod tests {
         assert_eq!(draft.detail["class"], "git.push");
         let draft = evidence(&request("git.log", "log"), GitOperationClass::Read, &ok);
         assert_eq!(draft.detail["approval"], "none");
+    }
+
+    /// Review of #885: `workspace.get` reports the Git capability as it is.
+    #[test]
+    fn the_capability_report_names_each_class_as_it_is() {
+        let report = capability();
+        let classes = report.as_array().expect("classes");
+        assert_eq!(classes.len(), 6);
+        for (scope, offered, approval) in [
+            ("git.read", true, "none"),
+            ("git.workspace", true, "os_dialog_every_call"),
+            ("git.commit", true, "os_dialog_every_call"),
+            ("git.push", true, "os_dialog_every_call"),
+            ("git.merge", false, "not_offered"),
+            ("git.destructive", false, "not_offered"),
+        ] {
+            assert!(
+                classes.iter().any(|class| class["scope"] == scope
+                    && class["offered"] == offered
+                    && class["approval"] == approval),
+                "{scope}: {report}"
+            );
+        }
     }
 }

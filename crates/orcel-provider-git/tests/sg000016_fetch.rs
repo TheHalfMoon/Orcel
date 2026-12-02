@@ -309,7 +309,7 @@ fn fetch_rejects_a_url_rewrite_in_the_worktree_config() {
         &[
             "config",
             "--worktree",
-            "url.https://evil.invalid.insteadOf",
+            "url.https://sample.invalid.insteadOf",
             "https://example.com/",
         ],
     );
@@ -345,7 +345,7 @@ fn fetch_rejects_unsafe_repository_local_network_config() {
         &[
             "config",
             "--local",
-            "url.https://evil.invalid.insteadOf",
+            "url.https://sample.invalid.insteadOf",
             "https://example.com/",
         ],
     );

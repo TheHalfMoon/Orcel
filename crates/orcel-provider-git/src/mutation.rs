@@ -1,4 +1,4 @@
-use super::{CommandOutput, GitProvider, GitProviderError};
+use super::{CommandOutput, GitOperationClass, GitProvider, GitProviderError};
 use orcel_contracts::FailureCode;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -176,7 +176,11 @@ impl GitProvider {
         let current = self.base_state(&repo, String::new())?;
         require_state(&current, expected)?;
         // `--branch` also expands `@{-1}`: the name must come back as given.
-        let named = self.run_secure_git(&repo, &["check-ref-format", "--branch", branch])?;
+        let named = self.run_secure_git(
+            &repo,
+            &["check-ref-format", "--branch", branch],
+            GitOperationClass::Read,
+        )?;
         if named.stdout.trim_end_matches(['\r', '\n']) != branch {
             return Err(invalid("Git branch name is not a plain branch name"));
         }
@@ -202,6 +206,7 @@ impl GitProvider {
                 head,
                 absent.as_str(),
             ],
+            GitOperationClass::WorkspaceModification,
         )?;
         let moved = format!(
             "checkout: moving from {} to {branch}",
@@ -210,12 +215,14 @@ impl GitProvider {
         let switched = self.run_secure_git(
             &repo,
             &["symbolic-ref", "-m", moved.as_str(), "HEAD", full.as_str()],
+            GitOperationClass::WorkspaceModification,
         );
         if let Err(error) = switched {
             // HEAD still names what it did; the ref just made goes.
             let _ = self.run_secure_git(
                 &repo,
                 &["update-ref", "--no-deref", "-d", full.as_str(), head],
+                GitOperationClass::WorkspaceModification,
             );
             return Err(error);
         }
@@ -250,7 +257,7 @@ impl GitProvider {
         let literal = literal_pathspecs(&paths);
         let mut args = vec!["add".to_owned(), "--".to_owned()];
         args.extend(literal);
-        self.run_secure_owned(&repo, &args)?;
+        self.run_secure_owned(&repo, &args, GitOperationClass::WorkspaceModification)?;
         let result = self.index_evidence(&repo, &paths)?;
         Ok(json!({
             "repository_root": self.relative_display(&repo),
@@ -276,7 +283,7 @@ impl GitProvider {
         let literal = literal_pathspecs(&paths);
         let mut args = vec!["restore".to_owned(), "--staged".to_owned(), "--".to_owned()];
         args.extend(literal);
-        self.run_secure_owned(&repo, &args)?;
+        self.run_secure_owned(&repo, &args, GitOperationClass::WorkspaceModification)?;
         let result = self.index_evidence(&repo, &paths)?;
         Ok(json!({
             "repository_root": self.relative_display(&repo),
@@ -306,6 +313,7 @@ impl GitProvider {
         self.run_secure_git(
             &repo,
             &["commit", "--no-gpg-sign", "--no-verify", "-m", message],
+            GitOperationClass::Commit,
         )?;
         let new_head = self.head(&repo)?;
         if new_head == expected.head {
@@ -585,22 +593,25 @@ impl GitProvider {
         Ok(())
     }
 
+    /// One command of `class`, the class of the request it serves.
     fn run_secure_git(
         &self,
         repo: &Path,
         args: &[&str],
+        class: GitOperationClass,
     ) -> Result<CommandOutput, GitProviderError> {
         let args = args
             .iter()
             .map(|value| (*value).to_owned())
             .collect::<Vec<_>>();
-        self.run_secure_owned(repo, &args)
+        self.run_secure_owned(repo, &args, class)
     }
 
     fn run_secure_owned(
         &self,
         repo: &Path,
         subcommand: &[String],
+        class: GitOperationClass,
     ) -> Result<CommandOutput, GitProviderError> {
         let hooks = DisabledHooksDir::create()?;
         let mut args = vec![
@@ -616,7 +627,8 @@ impl GitProvider {
             "core.askPass=".to_owned(),
         ];
         args.extend(subcommand.iter().cloned());
-        self.run_owned(repo, &args)
+        let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+        self.run_git_as(repo, &refs, class)
     }
 
     fn run_owned(&self, repo: &Path, args: &[String]) -> Result<CommandOutput, GitProviderError> {

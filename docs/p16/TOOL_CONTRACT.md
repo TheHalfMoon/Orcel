@@ -129,6 +129,18 @@ digest; nothing in Orcel's interface approves, and no standing approval covers a
 Full Control Git (`fc_git_*`) needs a lease with the filesystem executor, never programs (shells). Each Git request's
 class, outcome and the refs and object ids Git reported are written to orceld's audit chain.
 
+Every Git process is one exact command form Orcel writes: each option is matched whole and in place, so no other
+spelling of an option, no bundled flag and no path but the provider's own runs, and the command's class must be the
+class of the request it serves. A branch is only created where none exists, checked by Git under the ref's lock.
+Git is one pinned program (Git for Windows under Program Files, or a root-owned system Git elsewhere), never found
+through `PATH`, and it runs with a fixed, minimal `PATH`.
+
+Remote callers (ChatGPT through the tunnel or relay) reach the Safe-mode Git tools under the remote-session lease:
+reads need `orcel.read`; stage, unstage, branch create, commit, fetch and push need `orcel.write`. One lease covers
+every remote Git class; what separates them is the Windows approval dialog, raised on every consequential call and
+marked remote (founder decision of 2026-11-23: no remote coverage, consequential remote actions ask). `fc_git_*` is
+local only.
+
 ## browser_full (SG-000135; remote-safe tools also remote, OB-09)
 
 Served by stdio and loopback HTTP only when local configuration selects it (`ORCEL_TOOL_SURFACE_PROFILE=browser_full`).
