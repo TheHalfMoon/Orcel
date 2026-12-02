@@ -7,10 +7,17 @@ use orcel_approval::test_support::FixedApprovalBroker;
 use orcel_approval::{ApprovalDecision, ApprovalError, ApprovedToken};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// A fresh directory per call. The clock alone is not unique: tests run in
+/// parallel, and two calls in the same clock tick shared one directory, so
+/// one test's parser copy overwrote another's mid-read (a sharing violation
+/// on Windows, a pin mismatch on macOS). A per-process sequence number
+/// keeps every name apart.
 fn temp_dir(label: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "orceld-wi05-{label}-{}-{}",
+        "orceld-wi05-{label}-{}-{}-{}",
         std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -375,26 +382,12 @@ fn contained_pins() -> Option<(HelperPin, ParserPin, PathBuf)> {
     // the parser runs from a plain copy, as an install would hold it.
     let bin = temp_dir("e2e-bin");
     let parser_path = bin.join(PARSER_NAME);
-    // On Windows another process (a scanner looking at the freshly built
-    // exe) can hold the file for a moment: a sharing violation (os error 32)
-    // is retried within the same 10 s bound, anything else fails at once.
+    std::fs::copy(
+        std::path::Path::new(&parser_dir).join(PARSER_NAME),
+        &parser_path,
+    )
+    .unwrap();
     let started = std::time::Instant::now();
-    loop {
-        match std::fs::copy(
-            std::path::Path::new(&parser_dir).join(PARSER_NAME),
-            &parser_path,
-        ) {
-            Ok(_) => break,
-            Err(error) if error.raw_os_error() == Some(32) => {
-                assert!(
-                    started.elapsed() < std::time::Duration::from_secs(10),
-                    "copy the parser: {error}"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(error) => panic!("copy the parser: {error}"),
-        }
-    }
     while std::process::Command::new(&parser_path)
         .stdout(std::process::Stdio::null())
         .status()
