@@ -446,7 +446,9 @@ fn fc_requests_without_a_lease_every_tool_refuses_lease_required() {
             "{op:?}"
         );
     }
-    // A lease without shells covers files only.
+    // A lease without shells covers files and Git (founder decision of
+    // 2026-12-02: Git needs the filesystem executor, never shells), and no
+    // program run.
     let files_only = FakePort::installed(vec![lease(
         '2',
         LeaseScope::DesktopFullUser {
@@ -455,19 +457,23 @@ fn fc_requests_without_a_lease_every_tool_refuses_lease_required() {
             shells: false,
         },
     )]);
+    // Its own approver: a covered Git change asks in the dialog.
+    let files_approval = FakeApproval::default();
     for op in every_op() {
         let result = dispatch(
             &files_only,
             &launcher(&files_only),
-            &approval,
+            &files_approval,
             &fc_request(&op),
             false,
             5,
         );
-        if op.family() == Family::Filesystem {
-            result.expect("files are covered");
-        } else {
-            assert_eq!(code(result), Some(FailureCode::LeaseRequired), "{op:?}");
+        match op.family() {
+            Family::Filesystem => {
+                result.expect("files are covered");
+            }
+            Family::Git => assert_ne!(code(result), Some(FailureCode::LeaseRequired), "{op:?}"),
+            _ => assert_eq!(code(result), Some(FailureCode::LeaseRequired), "{op:?}"),
         }
     }
     // The person is never asked without a covering lease.
