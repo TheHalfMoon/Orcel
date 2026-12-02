@@ -105,11 +105,12 @@ func TestQuietRemainingIsHeldAt2999AndReleasedAt3000(t *testing.T) {
 	if got := quietRemainingMS(100, ^uint32(0)-899); got != userQuietMS-1_000 {
 		t.Fatalf("across the wrap: remaining=%d", got)
 	}
-	// A last input later than now cannot be measured: the whole period.
+	// A last input later than now cannot be measured: the whole period
+	// (also just past the wrap: now 5, last input 14).
 	if got := quietRemainingMS(10_000, 10_001); got != userQuietMS {
 		t.Fatalf("a future tick: remaining=%d want %d", got, userQuietMS)
 	}
-	if got := quietRemainingMS(5, ^uint32(0)-5+20); got != userQuietMS {
+	if got := quietRemainingMS(5, 14); got != userQuietMS {
 		t.Fatalf("a future tick across the wrap: remaining=%d", got)
 	}
 	// Every new input restarts the period from itself.

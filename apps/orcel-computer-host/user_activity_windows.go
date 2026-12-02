@@ -46,6 +46,7 @@ var (
 	procGetMessage          = user32.NewProc("GetMessageW")
 	procPeekMessage         = user32.NewProc("PeekMessageW")
 	procPostThreadMessage   = user32.NewProc("PostThreadMessageW")
+	procGetTickCount64      = kernel32.NewProc("GetTickCount64")
 )
 
 // orcelInputMarker is this process's random, non-zero dwExtraInfo for every
@@ -97,7 +98,8 @@ type winMsg struct {
 type systemActivityClock struct{}
 
 func (systemActivityClock) nowTick() (uint32, error) {
-	return uint32(windows.GetTickCount64()), nil
+	ticks, _, _ := procGetTickCount64.Call()
+	return uint32(ticks), nil
 }
 
 func (systemActivityClock) lastInputTick() (uint32, error) {
