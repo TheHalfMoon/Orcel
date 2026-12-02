@@ -542,42 +542,13 @@ pub fn status(layout: &Layout) -> Result<Value, LifecycleError> {
 #[path = "full_control_macos_tests.rs"]
 mod macos_tests;
 
-/// A broker that answers every STRONG prompt with one scripted decision and
-/// records that it was asked; it never shows anything. For tests of
-/// [`grant_approved`] only.
+/// The scripted test broker for [`grant_approved`] lives in its own
+/// `*_tests.rs` file so it never sits in production source.
 #[cfg(all(test, any(windows, target_os = "macos")))]
-struct ScriptedBroker {
-    decision: ApprovalDecision,
-    asked: std::rc::Rc<std::cell::Cell<bool>>,
-}
-
+#[path = "full_control_broker_tests.rs"]
+mod broker_tests;
 #[cfg(all(test, any(windows, target_os = "macos")))]
-impl ApprovalBroker for ScriptedBroker {
-    fn request_token(
-        &self,
-        _prompt: &ApprovalPrompt,
-    ) -> Result<orcel_approval::ApprovedToken, orcel_approval::ApprovalError> {
-        unreachable!("the scripted broker answers `request` itself")
-    }
-
-    fn consume(
-        &self,
-        _token: &orcel_approval::ApprovedToken,
-        _expected: &orcel_approval::ConsumeExpectation,
-        _now_ms: u64,
-    ) -> Result<(), orcel_approval::ApprovalError> {
-        unreachable!("the scripted broker answers `request` itself")
-    }
-
-    fn request(
-        &self,
-        prompt: &ApprovalPrompt,
-    ) -> Result<ApprovalDecision, orcel_approval::ApprovalError> {
-        assert_eq!(prompt.approval_class, orcel_approval::ApprovalClass::Strong);
-        self.asked.set(true);
-        Ok(self.decision)
-    }
-}
+use broker_tests::ScriptedBroker;
 
 #[cfg(test)]
 mod tests {
