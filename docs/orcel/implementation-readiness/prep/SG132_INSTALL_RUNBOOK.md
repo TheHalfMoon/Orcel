@@ -407,11 +407,14 @@ First try to keep the trail:
    again after a failure, wait without limit, by holding an
    opportunistic lock on the chain or its lock file and never letting it go; stop it to go on. The chain's lock stays held while the Orcel Authority box is
    open (up to about 7 minutes), so an Orcel client still running waits about 10 seconds and then refuses
-   with busy. Within one orceld, writers line up for the lock in order. An ordinary dispatch waits as long
-   as the writers ahead of it keep finishing, up to 60 seconds on a slow disk or a long line, and refuses
-   with busy after about 10 seconds in which none finished. A revoke (a lease, a workspace's trust, the
-   emergency revoke) or a task stop waits at most about 10 seconds for its record, however the line moves,
-   so taking authority away is never held up behind ordinary records. The lock belongs to the chain's path, so a writer refuses a
+   with busy. Within one orceld, writers line up for the lock in order. One record may take the lock two
+   or three times (a check, the record itself, an anchor when one is due), and its wait bound covers all of
+   them together, from when the record began. An ordinary dispatch's record waits as long as the writers
+   ahead of it keep finishing, up to 60 seconds in all on a slow disk or a long line, and is refused with
+   busy after about 10 seconds in which none finished; the dispatch is then refused. A revoke (a lease, a
+   workspace's trust, the emergency revoke) or a task stop waits at most about 10 seconds in all for each
+   of its records, however the line moves, and runs whether or not its record could be written: one that
+   ran unrecorded says `DISPATCHED_UNRECORDED` in the plain audit log. The lock belongs to the chain's path, so a writer refuses a
    chain file that has a name in another folder (a hard link made outside Orcel, which would have a lock of
    its own): every record is refused until that name is deleted (`fsutil hardlink list` shows the names). A
    writer also refuses the chain's short 8.3 name when it starts. Names beside the chain, such as a kept

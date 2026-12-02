@@ -4846,3 +4846,49 @@ fn chain_a_line_of_writers_on_a_slow_disk_never_gets_busy() -> TestResult {
     assert_eq!(verdict?.verdict, Verdict::Intact);
     Ok(())
 }
+
+/// A record that takes authority away waits `LOCK_WAIT` for the chain's lock
+/// over all its attempts together, not once per attempt. Its first attempt
+/// (the opening check) waits 5 s behind a held reset; its second waits behind
+/// another holder that keeps the lock 7 s. Each wait alone is under
+/// `LOCK_WAIT`, but the record gives up with `Busy` about `LOCK_WAIT` after it
+/// began, before that holder lets go.
+#[test]
+fn chain_a_prompt_record_waits_lock_wait_over_all_its_attempts() -> TestResult {
+    const FIRST: std::time::Duration = std::time::Duration::from_secs(5);
+    const SECOND: std::time::Duration = std::time::Duration::from_secs(7);
+    let dir = sandbox("prompt-record")?;
+    let path = dir.join("audit-chain.jsonl");
+    write(&path, 3)?;
+    let lock_path = dir.join("audit-chain.jsonl.lock");
+    let ready = crate::prepare_reset(&path, ORCELD_LOG).map_err(|e| e.to_string())?;
+    let revoke = {
+        let writer = ChainWriter::open(&path, ORCELD_LOG).map_err(|e| e.to_string())?;
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let result = writer.append_waiting(draft(100), LockWait::Prompt);
+            (started.elapsed(), result.map(drop))
+        })
+    };
+    until("in line", || waiting_for_turn(&lock_path) == 1)?;
+    let holder = {
+        let given = path.clone();
+        std::thread::spawn(move || -> TestResult {
+            let ready = crate::prepare_reset(&given, ORCELD_LOG).map_err(|e| e.to_string())?;
+            std::thread::sleep(SECOND);
+            drop(ready);
+            Ok(())
+        })
+    };
+    until("both in line", || waiting_for_turn(&lock_path) == 2)?;
+    std::thread::sleep(FIRST);
+    drop(ready);
+    let (took, result) = revoke.join().map_err(|_| "the revoke panicked")?;
+    let held = holder.join().map_err(|_| "the holder panicked")?;
+    let _ = std::fs::remove_dir_all(&dir);
+    held?;
+    assert!(matches!(result, Err(ChainError::Busy)), "{result:?}");
+    assert!(took >= LOCK_WAIT, "{took:?}");
+    assert!(took < FIRST + SECOND, "it waited {took:?}, per attempt");
+    Ok(())
+}

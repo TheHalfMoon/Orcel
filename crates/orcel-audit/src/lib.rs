@@ -188,11 +188,12 @@ impl AuditLogger {
     }
 
     /// This logger, for the records of a request that only takes authority
-    /// away (a revoke, a task stop): they wait for the chain's lock at most
-    /// `LOCK_WAIT` (10 s) from when they began ([`LockWait::Prompt`]), never
-    /// the up to 60 s an ordinary dispatch waits behind a line that keeps
-    /// moving. Whether the action still runs when its record is not
-    /// written is the caller's to decide, as before.
+    /// away (a revoke, a task stop): each record waits for the chain's lock
+    /// at most `LOCK_WAIT` (10 s) in all from when it began, over the two or
+    /// three times one record takes the lock ([`LockWait::Prompt`]), never
+    /// the up to 60 s per record an ordinary dispatch waits behind a line
+    /// that keeps moving. Whether the action still runs when its record is
+    /// not written is the caller's to decide (orceld runs every one).
     #[must_use]
     pub fn taking_authority_away(&self) -> Self {
         Self {

@@ -679,7 +679,8 @@ mod tests {
             ..request(2)
         };
         assert!(broken.record_dispatch(&revoke, "p1").is_err());
-        let response = crate::finish_unrecorded(&broken, revoke, Ok(json!({"revoked": ["bl-1"]})));
+        let response =
+            crate::finish_unrecorded(&broken, revoke, "p1", Ok(json!({"revoked": ["bl-1"]})));
         assert!(response.error.is_none(), "{:?}", response.error);
         let plain_text = std::fs::read_to_string(&plain).map_err(|e| e.to_string())?;
         assert!(plain_text.contains("DISPATCHED_UNRECORDED"), "{plain_text}");
@@ -720,6 +721,41 @@ mod tests {
         }
     }
 
+    /// The code of the function `name` in `source` (comments left out), up
+    /// to the first line that closes a top-level item.
+    fn code_of(source: &str, name: &str) -> String {
+        let start = source
+            .find(&format!("fn {name}("))
+            .unwrap_or_else(|| panic!("no fn {name}"));
+        let rest = &source[start..];
+        let end = rest.find("\n}\n").unwrap_or(rest.len());
+        rest[..end]
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Review: every request that only takes authority away runs through
+    /// `run_taking_away`, whose records use the short wait, and the app
+    /// API's `task.stop` records with the short wait too. Taking either
+    /// away fails here.
+    #[test]
+    fn audit_chain_take_aways_are_wired_to_the_short_wait() {
+        let main = include_str!("sg000039_main.rs");
+        let app = include_str!("app_api.rs");
+        assert!(code_of(main, "run_taking_away").contains(".taking_authority_away()"));
+        assert!(code_of(app, "audit_stop").contains(".taking_authority_away()"));
+        for handler in ["handle_browser_lease", "handle_envelope", "handle_request"] {
+            let code = code_of(main, handler);
+            assert!(
+                code.contains("if takes_authority_away(&request) {")
+                    && code.contains("run_taking_away("),
+                "{handler} does not run its revokes through run_taking_away"
+            );
+        }
+    }
+
     /// Every call to a dispatch function (any `dispatch*` function or
     /// `authorize_enrollment`) inside one of orceld's request entry points
     /// (any `handle_*` function), discovered by scanning the source, is
@@ -752,8 +788,10 @@ mod tests {
                     for call in dispatch_calls(line) {
                         found += 1;
                         let recent = &body[body.len().saturating_sub(12)..];
+                        // `run_taking_away` writes the record first too.
                         assert!(
-                            recent.iter().any(|line| line.contains("audit_before_dispatch(")),
+                            recent.iter().any(|line| line.contains("audit_before_dispatch(")
+                                || line.contains("run_taking_away(")),
                             "{file}: {function} calls {call} without writing its dispatch record first"
                         );
                     }

@@ -754,6 +754,23 @@ fn handle_envelope(
                 "requested workspace is not configured",
             );
         }
+        if takes_authority_away(&request) {
+            // A revoke runs whether or not it is recorded (see
+            // `run_taking_away`).
+            return run_taking_away(audit, request, POLICY_REVISION, |request| {
+                ctx.as_ref()
+                    .map_err(|error| ProviderError::new(error.code.clone(), error.message.clone()))
+                    .and_then(|ctx| {
+                        let trust_store = load_trust_store()?;
+                        remote_lease::dispatch_lease_management(
+                            ctx,
+                            approval,
+                            &trust_store,
+                            request,
+                        )
+                    })
+            });
+        }
         if let Err(refused) = audit_before_dispatch(audit, &request, POLICY_REVISION) {
             return *refused;
         }
@@ -886,32 +903,19 @@ fn handle_browser_lease(
     // authority service.
     let _ = approval;
     // WP1-03: the dispatch record first. A revoke only takes authority away,
-    // so, like `task.stop`, it is never withheld for want of a record: it
-    // runs, its outcome is `DISPATCHED_UNRECORDED` in the plain log, and the
-    // caller gets its real result.
-    let revoke = request.capability == "browser.lease.revoke";
-    // Its records wait for the chain's lock only a short fixed time, never
-    // behind a long line of ordinary records.
-    let prompt;
-    let audit = if revoke {
-        prompt = audit.taking_authority_away();
-        &prompt
-    } else {
-        audit
-    };
-    let unrecorded = if revoke {
-        audit.record_dispatch(&request, POLICY_REVISION).is_err()
-    } else {
-        if let Err(refused) = audit_before_dispatch(audit, &request, POLICY_REVISION) {
-            return *refused;
-        }
-        false
-    };
+    // so, like `task.stop`, it is never withheld for want of a record (see
+    // `run_taking_away`).
+    if takes_authority_away(&request) {
+        return run_taking_away(audit, request, POLICY_REVISION, |request| {
+            let manager = authority_link::ServiceLeaseManager::for_this_build();
+            browser_lease::dispatch_management(&manager, request, orcel_approval::now_ms())
+        });
+    }
+    if let Err(refused) = audit_before_dispatch(audit, &request, POLICY_REVISION) {
+        return *refused;
+    }
     let manager = authority_link::ServiceLeaseManager::for_this_build();
     let result = browser_lease::dispatch_management(&manager, &request, orcel_approval::now_ms());
-    if unrecorded {
-        return finish_unrecorded(audit, request, result);
-    }
     finish(audit, request, POLICY_REVISION, result)
 }
 
@@ -1037,6 +1041,22 @@ fn handle_request(
         }
     };
 
+    if takes_authority_away(&request) {
+        // A trust revoke or the emergency revoke runs whether or not it is
+        // recorded (see `run_taking_away`).
+        return run_taking_away(audit, request, decision.policy_revision, |request| {
+            let browser_resolver = browser::system_resolver();
+            let mut stores = DefaultStores::default();
+            dispatch_with(
+                policy,
+                &decision.workspace,
+                approval,
+                &mut stores,
+                request,
+                &browser_resolver,
+            )
+        });
+    }
     if let Err(refused) = audit_before_dispatch(audit, &request, decision.policy_revision) {
         return *refused;
     }
@@ -1063,22 +1083,17 @@ fn handle_request(
 /// see why and `orceld audit-move-aside`, which keeps the file and opens a
 /// new one linked to its last verifiable record.
 ///
-/// The record of a request that only takes authority away
-/// ([`takes_authority_away`]) waits for the chain's lock at most 10 s from
-/// when it began; an ordinary one waits while the line of writers ahead of
-/// it keeps moving, up to 60 s (`orcel_audit::LockWait`).
+/// The record waits for the chain's lock while the line of writers ahead
+/// of it in this orceld keeps moving, up to 60 s for the whole record (one
+/// record takes the lock two or three times; the bound covers them all,
+/// see `orcel_audit::LockWait`). A request that only takes authority away
+/// ([`takes_authority_away`]) never comes here: it is never refused for
+/// want of a record, see [`run_taking_away`].
 pub(crate) fn audit_before_dispatch(
     audit: &AuditLogger,
     request: &RequestEnvelope,
     policy_revision: &str,
 ) -> Result<(), Box<ResponseEnvelope>> {
-    let prompt;
-    let audit = if takes_authority_away(request) {
-        prompt = audit.taking_authority_away();
-        &prompt
-    } else {
-        audit
-    };
     audit
         .record_dispatch(request, policy_revision)
         .map_err(|error| {
@@ -1105,6 +1120,50 @@ pub(crate) fn takes_authority_away(request: &RequestEnvelope) -> bool {
     )
 }
 
+/// WP1-03 for a request that only takes authority away
+/// ([`takes_authority_away`]): its dispatch record first; then `run`,
+/// whether or not that record was written, since refusing a revoke for
+/// want of a record would leave the authority in place; then its outcome.
+/// Granting authority is not done here and stays refused without a
+/// record ([`audit_before_dispatch`]).
+///
+/// Each record waits for the chain's lock at most 10 s from when it began,
+/// over every attempt it makes to take it, never behind a long line of
+/// ordinary records (`AuditLogger::taking_authority_away`). The caller
+/// always gets the real result: a revoke that ran is never reported failed
+/// because a record was not written. What the chain did not take is kept
+/// in the plain log for later: `DISPATCHED_UNRECORDED` when the dispatch
+/// record failed, or the outcome's own plain line (written whether or not
+/// the chain took it) when only the outcome record failed; and on stderr.
+pub(crate) fn run_taking_away(
+    audit: &AuditLogger,
+    request: RequestEnvelope,
+    policy_revision: &str,
+    run: impl FnOnce(&RequestEnvelope) -> Result<Value, ProviderError>,
+) -> ResponseEnvelope {
+    let audit = audit.taking_authority_away();
+    let recorded = audit.record_dispatch(&request, policy_revision).is_ok();
+    let result = run(&request);
+    if !recorded {
+        eprintln!(
+            "orceld: {} ran although its dispatch record could not be written to the audit chain",
+            request.capability
+        );
+        return finish_unrecorded(&audit, request, policy_revision, result);
+    }
+    let state = match &result {
+        Ok(_) => "SUCCESS",
+        Err(error) => outcome_state(error),
+    };
+    if let Err(error) = audit.record(&request, policy_revision, state) {
+        eprintln!(
+            "orceld: the outcome of {} ({state}) could not be written to the audit chain: {error}",
+            request.capability
+        );
+    }
+    respond(request, policy_revision, result)
+}
+
 /// The response of an authority-reducing request (a revoke) that ran
 /// although its dispatch record could not be written: the plain log says
 /// `DISPATCHED_UNRECORDED` (the chain cannot take it), and the caller gets
@@ -1112,12 +1171,37 @@ pub(crate) fn takes_authority_away(request: &RequestEnvelope) -> bool {
 fn finish_unrecorded(
     audit: &AuditLogger,
     request: RequestEnvelope,
+    policy_revision: &str,
     result: Result<Value, ProviderError>,
 ) -> ResponseEnvelope {
-    let _ = audit.record(&request, POLICY_REVISION, "DISPATCHED_UNRECORDED");
+    let _ = audit.record(&request, policy_revision, "DISPATCHED_UNRECORDED");
+    respond(request, policy_revision, result)
+}
+
+/// The caller's response for `result`, recorded or not.
+fn respond(
+    request: RequestEnvelope,
+    policy_revision: &str,
+    result: Result<Value, ProviderError>,
+) -> ResponseEnvelope {
     match result {
-        Ok(value) => ResponseEnvelope::success(&request, value, POLICY_REVISION),
+        Ok(value) => ResponseEnvelope::success(&request, value, policy_revision),
         Err(error) => ResponseEnvelope::failure(request.request_id, error.code, error.message),
+    }
+}
+
+/// The audit outcome of a dispatch that failed with `error`.
+fn outcome_state(error: &ProviderError) -> &'static str {
+    match error.code {
+        FailureCode::ApprovalDenied => "APPROVAL_DENIED",
+        FailureCode::ApprovalUnavailable => "APPROVAL_UNAVAILABLE",
+        FailureCode::TargetStale => "TARGET_STALE",
+        FailureCode::HumanVerificationRequired => "HUMAN_VERIFICATION_REQUIRED",
+        FailureCode::HumanTakeover => "HUMAN_TAKEOVER",
+        FailureCode::ProcessTimeout => "PROCESS_TIMEOUT",
+        FailureCode::ProcessTerminationUnverified => "PROCESS_TERMINATION_UNVERIFIED",
+        FailureCode::OutputLimit => "OUTPUT_LIMIT",
+        _ => "FAILED",
     }
 }
 
@@ -1140,17 +1224,7 @@ fn finish(
             ResponseEnvelope::success(&request, value, policy_revision)
         }
         Err(error) => {
-            let state = match error.code {
-                FailureCode::ApprovalDenied => "APPROVAL_DENIED",
-                FailureCode::ApprovalUnavailable => "APPROVAL_UNAVAILABLE",
-                FailureCode::TargetStale => "TARGET_STALE",
-                FailureCode::HumanVerificationRequired => "HUMAN_VERIFICATION_REQUIRED",
-                FailureCode::HumanTakeover => "HUMAN_TAKEOVER",
-                FailureCode::ProcessTimeout => "PROCESS_TIMEOUT",
-                FailureCode::ProcessTerminationUnverified => "PROCESS_TERMINATION_UNVERIFIED",
-                FailureCode::OutputLimit => "OUTPUT_LIMIT",
-                _ => "FAILED",
-            };
+            let state = outcome_state(&error);
             let _ = audit.record(&request, policy_revision, state);
             ResponseEnvelope::failure(request.request_id, error.code, error.message)
         }
@@ -2083,6 +2157,158 @@ mod tests {
         let _ = fs::remove_file(trust_path);
         let _ = fs::remove_file(approval_path);
         let _ = fs::remove_dir_all(browser_root);
+    }
+
+    /// Review: with the audit chain held (busy), a workspace trust revoke, the
+    /// emergency revoke (its first step: the epoch, and every browser session
+    /// ended) and a lease revoke each still take effect through
+    /// `run_taking_away`, give the caller their real result, and are noted
+    /// `DISPATCHED_UNRECORDED` in the plain log.
+    #[test]
+    fn take_aways_take_effect_while_the_audit_chain_is_busy() {
+        use orcel_approval::test_support::{broker_with_presence, TestPresenceVerifier};
+        use orcel_approval::{ApprovalError, ApprovalPrompt, ApprovedToken, ConsumeExpectation};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Revoker;
+        impl ApprovalBroker for Revoker {
+            fn request_token(&self, _: &ApprovalPrompt) -> Result<ApprovedToken, ApprovalError> {
+                Err(ApprovalError {
+                    code: FailureCode::ApprovalUnavailable,
+                    message: "test".into(),
+                })
+            }
+            fn consume(
+                &self,
+                _: &ApprovedToken,
+                _: &ConsumeExpectation,
+                _: u64,
+            ) -> Result<(), ApprovalError> {
+                Err(ApprovalError {
+                    code: FailureCode::ApprovalUnavailable,
+                    message: "test".into(),
+                })
+            }
+            fn emergency_revoke(&self, _: &ApprovalPrompt) -> Result<u64, ApprovalError> {
+                Ok(7)
+            }
+        }
+        let shaped = |id: &str, capability: &str, operation: &str| RequestEnvelope {
+            version: INTERNAL_PROTOCOL_VERSION,
+            request_id: id.into(),
+            client_session_id: "session".into(),
+            workspace_id: "default".into(),
+            capability: capability.into(),
+            operation: operation.into(),
+            target: Some(".".into()),
+            arguments: json!({}),
+        };
+        let root = temp_root();
+        git(&root, &["init", "-b", "main"]);
+        let workspace = Workspace {
+            id: "default".into(),
+            root: fs::canonicalize(&root).expect("canonical"),
+        };
+        let policy = policy_for(&workspace);
+        let trust_path = temp_trust_path();
+        let mut trust_store = trust_store_at(&trust_path);
+        let approval_path = temp_trust_path();
+        let broker = broker_with_presence(approval_path.clone(), TestPresenceVerifier::verified());
+        let browser_root = temp_browser_root("busy-take-aways");
+        // Trusted first, while the chain is free.
+        dispatch(
+            &policy,
+            &workspace,
+            &broker,
+            &mut trust_store,
+            &shaped("grant", "workspace.trust.grant", "grant"),
+            &public_browser_resolver(),
+            &browser_root,
+        )
+        .expect("grant");
+        assert!(trust_store.get("default").trusted);
+        let audit_dir = temp_root();
+        let plain = audit_dir.join("audit.jsonl");
+        let audit = AuditLogger::new(&plain).expect("audit");
+        audit
+            .record(&shaped("first", "fs.search", "search"), "p1", "SUCCESS")
+            .expect("first record");
+        let held = orcel_audit::prepare_reset(audit.chain().path(), orcel_audit::ORCELD_LOG)
+            .expect("hold the chain");
+        let emergency = {
+            let audit = audit.clone();
+            let request = shaped("emergency", "trust.revoke_emergency", "revoke");
+            std::thread::spawn(move || {
+                live_dispatch::ENDED_CALLS.with(|calls| calls.borrow_mut().clear());
+                let prompt =
+                    ApprovalPrompt::new_strong("default", "rev", "emergency revoke", "w", "s", "d");
+                let response = run_taking_away(&audit, request, POLICY_REVISION, |_| {
+                    advance_epoch_and_stop_browsers(&Revoker, &prompt)
+                        .map(|epoch| json!({ "revoke_epoch": epoch }))
+                });
+                let ended = live_dispatch::ENDED_CALLS.with(|calls| calls.borrow().clone());
+                (response, ended)
+            })
+        };
+        let lease = {
+            let audit = audit.clone();
+            let request = shaped("lease", "browser.lease.revoke", "revoke");
+            std::thread::spawn(move || {
+                let revoked = AtomicBool::new(false);
+                let response = run_taking_away(&audit, request, POLICY_REVISION, |_| {
+                    revoked.store(true, Ordering::SeqCst);
+                    Ok(json!({ "revoked": ["bl-1"] }))
+                });
+                (response, revoked.load(Ordering::SeqCst))
+            })
+        };
+        let trust = run_taking_away(
+            &audit,
+            shaped("trust", "workspace.trust.revoke", "revoke"),
+            POLICY_REVISION,
+            |request| {
+                dispatch(
+                    &policy,
+                    &workspace,
+                    &broker,
+                    &mut trust_store,
+                    request,
+                    &public_browser_resolver(),
+                    &browser_root,
+                )
+            },
+        );
+        let (emergency, ended) = emergency.join().expect("the emergency revoke panicked");
+        let (lease, revoked) = lease.join().expect("the lease revoke panicked");
+        drop(held);
+        let plain_text = fs::read_to_string(&plain).expect("plain log");
+        let still_trusted = trust_store.get("default").trusted;
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&audit_dir);
+        let _ = fs::remove_file(&trust_path);
+        let _ = fs::remove_file(&approval_path);
+        let _ = fs::remove_dir_all(&browser_root);
+        assert!(trust.error.is_none(), "{:?}", trust.error);
+        assert!(!still_trusted, "the trust revoke did not take effect");
+        assert!(emergency.error.is_none(), "{:?}", emergency.error);
+        assert_eq!(
+            emergency
+                .result
+                .as_ref()
+                .map(|result| result["revoke_epoch"].clone()),
+            Some(json!(7))
+        );
+        assert_eq!(ended, vec![browser_broker::EndReason::EmergencyStop]);
+        assert!(lease.error.is_none(), "{:?}", lease.error);
+        assert!(revoked, "the lease revoke did not run");
+        for id in ["trust", "emergency", "lease"] {
+            let noted = format!("\"request_id\":\"{id}\"");
+            assert!(
+                plain_text
+                    .lines()
+                    .any(|line| line.contains(&noted) && line.contains("DISPATCHED_UNRECORDED")),
+                "{id} is not noted unrecorded: {plain_text}"
+            );
+        }
     }
 
     /// Founder decision of 2026-11-23: Git is off until it runs confined.
