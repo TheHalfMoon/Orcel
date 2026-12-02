@@ -533,6 +533,21 @@ func TestAFocusChangeExcusesNothing(t *testing.T) {
 		t.Fatalf("input followed the person's typing past a removed hook: %v", err)
 	}
 
+	// A focus move closes the window of Orcel's earlier delivery call: a
+	// tick inside that old window after the focus move holds.
+	world = &fakeWorld{now: 10_000, last: 1_000}
+	guard = guardFor(t, world, 1_000)
+	if err := guard.deliver(1, world.inject); err != nil {
+		t.Fatal(err)
+	}
+	if err := guard.ownChange(func() (bool, error) { world.advance(5); return true, nil }); err != nil {
+		t.Fatal(err)
+	}
+	world.last = guard.lastEnd + 1
+	if err := guard.check(); !isUserActive(err) {
+		t.Fatalf("a tick inside the old delivery window was accepted after the focus move: %v", err)
+	}
+
 	// A focus that did not change records no change.
 	world = &fakeWorld{now: 10_000, last: 1_000}
 	guard = guardFor(t, world, 1_000)

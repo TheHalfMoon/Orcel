@@ -145,10 +145,24 @@ func TestFocusMoveLeavesTheLastInputTickLive(t *testing.T) {
 	}
 	nx, ny := virtualScreenNormalizedPoint(int(point.X), int(point.Y))
 	move := mouseEvent(mouseeventfMove|mouseeventfAbsolute|mouseeventfVirtualDesk, nx, ny, 0)
+	tickBeforeMove, err := currentLastInputTick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
 	if err := sendInputs([]tagINPUT{move}); err != nil {
 		t.Fatalf("inject: %v", err)
 	}
 	time.Sleep(100 * time.Millisecond)
+	tickAfterMove, err := currentLastInputTick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The tick is live: an injected move does move it, so an unmoved tick
+	// across the focus move below means something.
+	if tickAfterMove == tickBeforeMove {
+		t.Fatal("the last-input tick did not move for an injected mouse move; the focus check below would prove nothing")
+	}
 	if _, err := focusBoundWindow(second.hwnd); err != nil {
 		t.Fatalf("put the second window in front: %v", err)
 	}
