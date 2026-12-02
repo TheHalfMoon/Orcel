@@ -2,7 +2,7 @@
 //! `core.hooksPath`, so Git finds no hook to run.
 //!
 //! Review of #885: the folder is created inside Orcel's own private state
-//! folder (`<state root>/git-hooks`, which only the user, `SYSTEM` and
+//! folder (`orcel_platform::stores::GIT_HOOKS`, which only the user, `SYSTEM` and
 //! Administrators can reach), not in the shared temporary folder. Nothing a
 //! lease root can name, and nothing in the workspace, can create, name or
 //! fill it. A fresh folder is made for each command and removed after it;
@@ -31,7 +31,7 @@ impl HooksDir {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let state = orcel_platform::paths::state_root()
             .map_err(|error| failure(format!("Orcel's state folder: {error}")))?;
-        let parent = state.join("git-hooks");
+        let parent = orcel_platform::stores::GIT_HOOKS.path(&state);
         orcel_platform::paths::ensure_private_dir(&parent)
             .map_err(|error| failure(format!("Orcel's Git hooks folder: {error}")))?;
         let nonce = SystemTime::now()
