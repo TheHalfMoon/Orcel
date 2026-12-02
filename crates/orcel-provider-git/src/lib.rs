@@ -743,7 +743,7 @@ fn run_plain_bytes(
 }
 
 /// The `-c` overrides every provider command starts with.
-pub(crate) const HARDENING_ARGS: [&str; 22] = [
+pub(crate) const HARDENING_ARGS: [&str; 20] = [
     // A bare repository is used only when named explicitly (never found by
     // discovery, where the gate would not look).
     "-c",
