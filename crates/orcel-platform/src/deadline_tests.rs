@@ -63,9 +63,14 @@ fn deadline_work_that_panics_still_returns() {
 
 #[test]
 fn deadline_given_up_errors_are_told() {
-    let error = given_up(&io::Error::other("why"));
+    let error = given_up(io::Error::other("why"));
     assert!(waited_too_long(&error));
     assert!(error.to_string().ends_with(": why"), "{error}");
+    assert_eq!(
+        work_error(&error).map(ToString::to_string).as_deref(),
+        Some("why")
+    );
+    assert!(work_error(&io::Error::other("why")).is_none());
     assert!(!waited_too_long(&io::Error::from(io::ErrorKind::TimedOut)));
 }
 

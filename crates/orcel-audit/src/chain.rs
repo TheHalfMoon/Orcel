@@ -306,9 +306,13 @@ fn give_up_at<T>(deadline: Instant, work: impl FnOnce() -> io::Result<T>) -> io:
 }
 
 /// `error` of `what`; [`ChainError::Busy`] when it was given up at its
-/// deadline.
-fn io_error(what: &str, error: io::Error) -> ChainError {
-    if waited_too_long(&error) {
+/// deadline and left nothing behind. One that names a file it left (a
+/// partial copy or a new file whose delete was given up too) keeps its
+/// text, so that the file is told. Whether the old file was found changed
+/// is for the caller to tell first ([`orcel_platform::swap::found_changed`]
+/// sees through a given-up error).
+pub(crate) fn io_error(what: &str, error: io::Error) -> ChainError {
+    if waited_too_long(&error) && !orcel_platform::swap::left_behind(&error) {
         return ChainError::Busy;
     }
     ChainError::Io(format!("{what}: {error}"))
@@ -1565,8 +1569,9 @@ fn swap_by(
         place.swap(staged, old)
     }) {
         Ok((Err(failed), true)) => Err(SwapError {
-            error: given_up(&failed.error),
-            ..failed
+            error: given_up(failed.error),
+            landed: failed.landed,
+            changed: failed.changed,
         }),
         Ok((swapped, _)) => swapped,
         // Not tried: the old file is as it was.
@@ -2165,13 +2170,25 @@ impl ChainWriter {
             .and_then(|()| kept.sync_all())
             .map_err(|error| io_error(action, error))?;
         // The open and the cut are given up when they wait; the flush that
-        // follows is not.
+        // follows is not. When the tail is not cut, the copy just made is
+        // named: the next try makes another.
         give_up_at(deadline, || {
             let file = OpenOptions::new().write(true).open(&self.path)?;
             file.set_len(cursor.len).map(|()| file)
         })
         .and_then(|file| file.sync_all())
-        .map_err(|error| io_error("cut the torn tail", error))?;
+        .map_err(|error| {
+            let why = match io_error("cut the torn tail", error) {
+                ChainError::Busy => "cut the torn tail: it was given up at its deadline".to_owned(),
+                ChainError::Io(text) => text,
+                other => other.to_string(),
+            };
+            ChainError::Io(format!(
+                "{why}; {name}, a copy of the torn tail made beside the chain, stays: the tail \
+                 is still in the chain, and the next try copies it again, so {name} can be \
+                 deleted"
+            ))
+        })?;
         self.open_file_if_empty(cursor, deadline)?;
         let detail = json!({
             "action": "quarantined_torn_tail",

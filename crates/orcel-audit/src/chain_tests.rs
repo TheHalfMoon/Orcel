@@ -4720,6 +4720,34 @@ fn chain_writers_queued_in_this_process_all_append() -> TestResult {
     Ok(())
 }
 
+/// A given-up step becomes `Busy` only when it left nothing behind: one
+/// whose error names a file that stays keeps that text.
+#[test]
+fn chain_a_given_up_step_that_left_a_file_names_it() {
+    use orcel_platform::deadline::given_up;
+    use orcel_platform::swap::{found_changed, left_error};
+    use std::io;
+    let busy = crate::chain::io_error("open the new chain file", given_up(io::Error::other("why")));
+    assert_eq!(busy, ChainError::Busy);
+    let left = given_up(left_error(
+        io::ErrorKind::Other,
+        "the copy x.quarantine-1 stays: it could not be deleted".to_owned(),
+    ));
+    assert!(!found_changed(&left));
+    match crate::chain::io_error("open the new chain file", left) {
+        ChainError::Io(text) => {
+            assert!(text.starts_with("open the new chain file: "), "{text}");
+            assert!(text.contains("x.quarantine-1 stays"), "{text}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let failed = crate::chain::io_error("open the new chain file", io::Error::other("why"));
+    assert_eq!(
+        failed,
+        ChainError::Io("open the new chain file: why".to_owned())
+    );
+}
+
 /// Tests where another program holds an opportunistic lock on the chain or
 /// its lock file and never lets it go (on Windows; `cargo test -p
 /// orcel-audit chain_oplock`). Each operation gives up with `Busy` about

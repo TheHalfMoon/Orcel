@@ -25,11 +25,12 @@ pub const RETRY: Duration = Duration::from_millis(10);
 
 /// Runs `work`, giving up what in it still waits at `deadline`. An error of
 /// `work` while something was given up is an error that
-/// [`waited_too_long`] tells, with the work's own error in its text. An error
-/// too when the helper thread cannot be started; `work` is not run then.
+/// [`waited_too_long`] tells, with the work's own error in its text and
+/// kept whole ([`work_error`]). An error too when the helper thread cannot
+/// be started; `work` is not run then.
 pub fn bounded<T>(deadline: Instant, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     match watched(deadline, work)? {
-        (Err(error), true) => Err(given_up(&error)),
+        (Err(error), true) => Err(given_up(error)),
         (result, _) => result,
     }
 }
@@ -48,9 +49,19 @@ pub fn watched<T>(deadline: Instant, work: impl FnOnce() -> T) -> io::Result<(T,
     }
 }
 
-/// The error of an operation that [`bounded`] gave up, saying so.
-pub fn given_up(error: &io::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::TimedOut, GivenUp(error.to_string()))
+/// The error of an operation that [`bounded`] gave up, saying so, with
+/// the operation's own `error` kept whole ([`work_error`]).
+pub fn given_up(error: io::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, GivenUp(error))
+}
+
+/// The operation's own error inside one that [`given_up`] made, so that
+/// what that error carries (a mark of its type, say) is not lost.
+pub fn work_error(error: &io::Error) -> Option<&io::Error> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<GivenUp>())
+        .map(|given_up| &given_up.0)
 }
 
 /// Whether `error` is one that [`bounded`] or [`given_up`] made.
@@ -60,7 +71,7 @@ pub fn waited_too_long(error: &io::Error) -> bool {
 }
 
 #[derive(Debug)]
-struct GivenUp(String);
+struct GivenUp(io::Error);
 
 impl std::fmt::Display for GivenUp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -73,7 +84,11 @@ impl std::fmt::Display for GivenUp {
     }
 }
 
-impl std::error::Error for GivenUp {}
+impl std::error::Error for GivenUp {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
 
 #[cfg(windows)]
 mod win {
@@ -116,8 +131,10 @@ mod win {
                 let wait = if now < deadline {
                     deadline - now
                 } else {
-                    // SAFETY: the handle is open for the call; it was opened
-                    // with THREAD_TERMINATE, which the call needs.
+                    // SAFETY: the handle is open for the call; it was
+                    // duplicated with the same access as the thread's
+                    // pseudo-handle (all of it, THREAD_TERMINATE included,
+                    // which the call needs).
                     if unsafe { CancelSynchronousIo(HANDLE(thread.as_raw_handle())) }.is_ok() {
                         state.cancelled = true;
                     }

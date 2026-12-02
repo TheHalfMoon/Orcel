@@ -194,14 +194,46 @@ fn changed_error(kind: io::ErrorKind, message: String) -> io::Error {
     io::Error::new(kind, FoundChanged(message))
 }
 
+/// What an error carries when, after it, a file the failed step made could
+/// not be taken away again: its text names the file and says it stays.
+#[derive(Debug)]
+struct LeftBehind(String);
+
+impl std::fmt::Display for LeftBehind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LeftBehind {}
+
+/// An error whose `message` names a file that the failed step made and that
+/// stays: [`left_behind`] tells it.
+pub fn left_error(kind: io::ErrorKind, message: String) -> io::Error {
+    io::Error::new(kind, LeftBehind(message))
+}
+
+/// `error`'s own mark, also when it was given up at a deadline.
+fn is_marked<T: std::error::Error + 'static>(error: &io::Error) -> bool {
+    let error = crate::deadline::work_error(error).unwrap_or(error);
+    error.get_ref().is_some_and(|inner| inner.is::<T>())
+}
+
+/// Whether `error` (from [`Place::keep`] or [`Place::stage`]) says that a
+/// file the step made stays, named in its text, because it could not be
+/// taken away again; also when the step was given up at a deadline. Told
+/// by the error's type, not by its text.
+pub fn left_behind(error: &io::Error) -> bool {
+    is_marked::<LeftBehind>(error)
+}
+
 /// Whether `error` (from [`Place::keep`], [`Place::swap`] or
 /// [`Kept::try_remove_spare`]) says that the old file, kept as a copy, was
 /// found changed after it was copied: the copy is then the only whole one of
-/// the file as it was. Told by the error's type, not by its text.
+/// the file as it was; also when the step was given up at a deadline. Told
+/// by the error's type, not by its text.
 pub fn found_changed(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .is_some_and(|inner| inner.is::<FoundChanged>())
+    is_marked::<FoundChanged>(error)
 }
 
 /// Why [`Place::swap`] failed.
@@ -412,7 +444,7 @@ impl Place {
                 Err(left) if found_changed(&left) => {
                     Err(changed_error(error.kind(), format!("{error}; {left}")))
                 }
-                Err(left) => Err(io::Error::new(error.kind(), format!("{error}; {left}"))),
+                Err(left) => Err(left_error(error.kind(), format!("{error}; {left}"))),
             },
         }
     }
@@ -449,7 +481,7 @@ impl Place {
             Ok(copied) => Ok((copied, copy)),
             Err(error) => Err(match copy.try_discard() {
                 Ok(()) => error,
-                Err(left) => io::Error::new(error.kind(), format!("{error}; {left}")),
+                Err(left) => left_error(error.kind(), format!("{error}; {left}")),
             }),
         }
     }
@@ -487,18 +519,19 @@ impl Place {
             Ok(born) => born,
             Err(error) => {
                 // Deleted through the handle that made it.
-                let left = win::delete(&file);
-                return Err(io::Error::new(
-                    error.kind(),
-                    match left {
-                        Ok(()) => format!("{what} {}: {error}", to.display()),
-                        Err(left) => format!(
+                return Err(match win::delete(&file) {
+                    Ok(()) => {
+                        io::Error::new(error.kind(), format!("{what} {}: {error}", to.display()))
+                    }
+                    Err(left) => left_error(
+                        error.kind(),
+                        format!(
                             "{what} {}: {error}; it stays: it could not be deleted ({left}); it \
                              can be deleted",
                             to.display()
                         ),
-                    },
-                ));
+                    ),
+                });
             }
         };
         let staged = Staged {
@@ -512,7 +545,7 @@ impl Place {
             Ok(()) => Ok(staged),
             Err(error) => Err(match staged.try_discard() {
                 Ok(()) => error,
-                Err(left) => io::Error::new(error.kind(), format!("{error}; {left}")),
+                Err(left) => left_error(error.kind(), format!("{error}; {left}")),
             }),
         }
     }
