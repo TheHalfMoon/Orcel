@@ -1,29 +1,46 @@
 # SG-000108 OS-level network confinement of the browser lifetime (Windows)
 
-Status: design and evidence, 2026-12-02. Founder-approved engineering task.
-No production behaviour changes in this slice.
+Status: design and evidence, 2026-12-02, revised the same day after review.
+Founder-approved engineering task. This slice changes no production
+behaviour.
 
 ## Decision in brief
 
-- **The engine cannot be OS-confined in user mode today.** Every Windows
-  mechanism that denies network access per process was measured. The only
-  one that works without elevation or a system change is an AppContainer
-  with no network capability, and the installed engine (Edge 158) cannot
-  start inside one. Per-destination OS filtering (Windows Filtering
-  Platform, firewall rules, a loopback exemption) needs administrator rights
-  or a system change, which this task excludes.
-- **So nothing in the shipped launch path changes.** The engine's network
-  confinement stays as SG-000108 Decision 2 describes it: the engine's own
-  network layers, set by flags, checked from outside by the native tests,
-  and not enforced by the OS. The coverage classification below states that
-  precisely.
-- **This slice adds evidence, not enforcement.** Two native tests hold the
-  two facts the decision rests on: a no-capability AppContainer refuses
-  every socket, and the engine cannot start in one. If a future engine can
-  start there, the second test fails, and the decision is revisited.
-- **Genuine OS enforcement needs a founder decision.** The options are
-  listed under "Paths to OS enforcement". Each needs elevation, a system
-  change or a different engine.
+- **No browser lifetime is OS-network-confined today.** The engine's
+  network confinement is as SG-000108 Decision 2 describes it:
+  - the engine's own network layers, set by flags;
+  - checked from outside by the native tests;
+  - not enforced by the OS.
+
+  The coverage classification at the end states this row by row.
+- **Four user-mode mechanisms were measured.** They are AppContainers
+  (lowbox-token and registered-profile), restricted tokens, and job network
+  rate control. Only an AppContainer without network capability denies
+  network access. Per-destination OS filtering (Windows Filtering Platform,
+  firewall rules) and a loopback exemption need administrator rights or a
+  system change, so they were not measured.
+- **Whether the engine can work inside an AppContainer is still open.** The
+  two container kinds behave differently:
+  - **Lowbox token, no profile registered:** Edge 158's browser process
+    stops at once with a fatal check, because its crash handler cannot
+    create its named pipe.
+  - **Registered per-user AppContainer profile** (the mechanism
+    `orcel-contain` already uses): Edge 158 does not stop that way and was
+    still running after 60 seconds. It did not print the page it was given
+    within those 60 seconds.
+
+  Whether it loads pages, how its own sandbox behaves, and what its network
+  attempts meet are the next measurements.
+- **The worker cannot start the engine from inside a container.** Node's
+  process spawn with stdio pipes never returns inside either container kind.
+  So a contained engine must be started by the host, with the debugging
+  pipe handed to the worker.
+- **This slice adds evidence, not enforcement.** Four native tests hold the
+  measured facts:
+  - both container kinds refuse a public TCP connection and reach no
+    loopback listener;
+  - the engine stops in a lowbox container for the stated reason;
+  - the engine keeps running in a registered-profile container.
 
 ## Phase 1: the wildcard UDP endpoint
 
@@ -33,10 +50,15 @@ CI run 46702079027, job 142838066628 (Node / windows-latest, Chrome
 158.0.8127.89): the test
 `worker_launch::native_tests::a_confined_lifetime_holds_no_network_endpoint_but_loopback`
 reported one UDP endpoint, `0.0.0.0:62227`, held by pid 3076, during the
-90-second idle poll of a confined lifetime. The test version on `main` did
-not record which process type held it, whether pid 3076 was still the same
-job member when the socket table was read, or in how many polls it was
-seen. PR #879 adds that evidence.
+90-second idle poll of a confined lifetime.
+
+The test version on `main` recorded none of the following:
+- which process type held it;
+- whether pid 3076 was still the same job member when the socket table was
+  read;
+- in how many polls it was seen.
+
+PR #879 adds that evidence.
 
 A scan of every failed CI run the Actions API returned (100 runs) found the
 endpoint failure in that one job only. A previous flake survey of 50 Node /
@@ -47,86 +69,116 @@ windows-latest jobs found the same single sighting.
 - **The native test cannot run here.** Its gating requires a qualified
   engine. This PC has Edge 158.0.4370.45, which is not in
   `QUALIFIED_WORKER_ENGINES`, and no Chrome. The launch is refused typed
-  (`Unavailable(UnsupportedEngine)`), as designed. Qualifying an engine is
-  separate work, so the test was not forced.
-- **A substitute probe ran instead.** It launched Edge 158 through
-  Playwright with the exact confined argv the host builds (frozen flags,
-  resolver map, no-route proxy, WebRTC policy, QUIC off, the disabled
-  features, a fresh temporary profile, never a real one). It then polled the
-  OS UDP and TCP tables every second for every descendant process for
-  90 seconds. Nine lifetimes completed and none held a non-loopback
-  endpoint. Further lifetimes did not complete because the machine was
-  saturated by parallel builds. This is not a reproduction, and it is a
-  different engine family from CI's.
+  (`Unavailable(UnsupportedEngine)`), as designed.
+- **A substitute probe ran instead, without reproducing the sighting.** It
+  launched Edge 158 through Playwright with the exact confined argv the host
+  builds:
+  - the frozen flags, the resolver map and the no-route proxy;
+  - the WebRTC policy, QUIC off and the disabled features;
+  - a fresh temporary profile, never a real one.
 
-### A measured fact that changes how to read the sighting
+  It polled the OS UDP and TCP tables every second for every descendant
+  process. In 14 completed 90-second lifetimes, no process held a
+  non-loopback endpoint. This is a different engine family from CI's.
 
-A UDP socket that only calls `connect()` (no `bind()`, nothing sent)
-appears in the Windows UDP table as `0.0.0.0:<port>`, owned by its
-process. Measured on this PC: Node reported the socket's local address as
-`192.168.100.10:54266`, while `Get-NetUDPEndpoint` listed `0.0.0.0:54266`.
+### Two measured facts that change how to read the sighting
 
-So `0.0.0.0:62227` is not evidence of a listener. It fits any UDP client
-socket, including one that never sent a datagram. A UDP `connect()` sends
-no packet.
+- **A connect-only UDP socket looks like a wildcard listener.** A UDP socket
+  that only calls `connect()` (no `bind()`, nothing sent) appears in the
+  Windows UDP table as `0.0.0.0:<port>`. Node reported the socket's local
+  address as `192.168.100.10:54266`, while `Get-NetUDPEndpoint` listed
+  `0.0.0.0:54266`. So `0.0.0.0:62227` fits any UDP client socket, including
+  one that never sent a datagram (a UDP `connect()` sends no packet).
+- **The OS tables do not give the remote address that would name the
+  socket's purpose.** `MIB_UDPROW_OWNER_MODULE` (what #879 reads) has no
+  remote fields, and `GetExtendedUdpTable` has none in any class. For the
+  same connected socket, `Get-NetUDPEndpoint` returned an empty remote
+  address and port.
+  - The way to get the remote address is to duplicate the holder's socket
+    handle (same user) and ask it for its peer.
+  - That is planned as the next evidence step, built on #879's evidence
+    code once #879 is on `main`.
 
 ### Candidate causes, ranked
 
-Which process type held the socket is unknown. #879's evidence will name
-it at the next sighting. The ranking uses the evidence above and the
-engine's process model:
+Which process held the socket is unknown. #879's evidence names the process
+type at the next sighting. The ranking uses the evidence above and each
+candidate's design:
 
-1. **A connected UDP socket opened by the network service to learn the
-   default local address or route.** This is what the engine does before
-   WebRTC network enumeration, and in its reachability checks. It sends
-   nothing and is short-lived, which fits a single sighting during an idle
-   poll. The IPv6 forms would appear as `[::]`. Only an IPv4 form fits
-   `0.0.0.0`.
-2. **A pid reused by a process outside the job.** The old test read the
-   job's pid list and then the socket table. If a member exited in between
+1. **A connected UDP socket that the engine's network service opens to learn
+   the default local address or route.** The engine does this before WebRTC
+   network enumeration and in its reachability checks. Such a socket sends
+   nothing and is short-lived, which fits a single sighting in an idle poll.
+   - The IPv6 forms would appear as `[::]`.
+   - Only an IPv4 form fits `0.0.0.0`.
+2. **The Node worker process.** It is a job member (`worker_process.rs`
+   assigns it), and the endpoint test counts it. Node's resolver would leave
+   exactly this kind of socket: `dns.resolve*` and `dns.Resolver` send their
+   queries over connected UDP sockets of their own.
+   - The worker's source uses no `dns`, `dgram` or HTTP client API.
+   - Playwright's only DNS use is `dns.promises.lookup`, which goes through
+     the system resolver (`getaddrinfo`, served by the DNS Client service,
+     not a socket in the calling process). It is used only by Playwright's
+     HTTP and connect paths, which the worker does not call: it launches
+     the engine over pipes.
+   - So no source path leads the worker to open a UDP socket while idle. It
+     stays a candidate until #879's evidence names the holder.
+3. **A pid reused by a process outside the job.** The old test read the
+   job's pid list and then the socket table. If a member exited in between,
    and its pid was reused by a process holding a UDP socket, the endpoint
-   would be attributed to the job. That window is short, but CI runners are
-   busy, and the old test could not tell. #879's same-member check and
-   creation times rule this in or out.
-3. **A DNS query socket from the engine's built-in resolver for a name
+   would be attributed to the job. #879's same-member check and creation
+   times rule this in or out.
+4. **A DNS query socket from the engine's built-in resolver, for a name
    resolved outside the host resolver rules.** This would send a DNS query
-   to the system resolver, so it would be a real leak. No evidence points
-   to it. The rules apply to the network context's resolver, and
+   to the system resolver, so it would be a real leak. No evidence points to
+   it: the rules apply to the network context's resolver, and
    `MAP * ~NOTFOUND` answers every unmapped name without a query.
-4. **Renderer processes are unlikely holders.** By the engine's own design,
+5. **Renderer processes are unlikely holders.** By the engine's own design,
    its sandbox gives renderers a lockdown token that cannot open sockets.
    This was not measured here.
-5. **Edge-only features are ruled out for this sighting.** The engine was
+6. **Edge-only features do not apply to this sighting.** The engine was
    Chrome. Media Router, mDNS and the WebRTC mDNS responder are already
    disabled by flag.
 
 Whether anything was sent cannot be determined after the fact. Packet
-capture on Windows needs elevation, which this task excludes. That
-question is one reason to want OS enforcement, which would make it moot.
+capture on Windows needs elevation.
 
 ## Phase 2: user-mode OS enforcement on Windows
 
-All measurements ran on this PC (Windows 11 Home 10.0.26300) as a standard
-user, with no elevation and no registry, firewall or system setting
-changed. The probes ran a Node socket script inside each mechanism. They
-used three targets: TEST-NET-1 (`192.0.2.1`, never routed), an RFC 1918
-address outside the local subnets (`10.255.255.1`), and TCP and UDP
-listeners opened outside the container on loopback and on the host's own
-address.
+### How it was measured
 
-### AppContainer created in user mode, with no profile registration
+- **Where:** this PC, Windows 11 Home 10.0.26300, running non-elevated from
+  an administrator account. Nothing was elevated, and no firewall or system
+  setting was changed.
+- **Registry change:** the registered-profile runs created per-user
+  AppContainer profiles, which write per-user registry mappings, and deleted
+  them afterwards.
+- **What ran inside each mechanism:** a Node socket script. Its targets:
+  - TEST-NET-1 (`192.0.2.1`, never routed);
+  - an RFC 1918 address outside the local subnets (`10.255.255.1`);
+  - TCP and UDP listeners opened outside the container, on loopback and on
+    the host's own address.
 
-- **Registered profiles change the registry.** `CreateAppContainerProfile`
-  writes per-user registry mappings and a package folder, so it is excluded.
+### 1. AppContainer
+
+There are three ways to start a process in a container:
+
 - **`CreateProcess` without a profile fails.** `CreateProcess` with
-  `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` and a derived SID fails with
-  `ERROR_FILE_NOT_FOUND` from an unpackaged parent. The OS looks up the
-  profile.
-- **A lowbox token works.** A token made from the caller's own token with
-  `NtCreateLowBoxToken` (the derived SID, an explicit capability list, and
-  the container's named-object directory created by the caller) starts with
-  `CreateProcessAsUserW`. No privilege is needed. Everything it creates is a
-  kernel object that ends with its handles.
+  `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` and a derived SID, but no
+  registered profile, fails with `ERROR_FILE_NOT_FOUND` from an unpackaged
+  parent. The OS looks the profile up.
+- **A lowbox token needs no profile.** A token is made from the caller's own
+  token with `NtCreateLowBoxToken`: the derived SID, an explicit capability
+  list, and the container's named-object directory created by the caller.
+  - It starts with `CreateProcessAsUserW` and needs no privilege.
+  - Everything it creates is a kernel object that ends with its handles.
+- **A registered profile:** `CreateAppContainerProfile`, then
+  `CreateProcess` with the security-capabilities attribute. This is the
+  per-user mechanism `orcel-contain` already uses. It writes per-user
+  registry mappings and a package folder, and `DeleteAppContainerProfile`
+  removes them.
+
+Network results, lowbox token:
 
 | Probe from inside | No capability | `internetClient` only | Outside (control) |
 |---|---|---|---|
@@ -138,126 +190,152 @@ address.
 | UDP burst of 3000 to `192.0.2.1` (IPv4 "Output Requests" delta) | +19 (noise only) | +3017 | +3021 |
 | Bind UDP `0.0.0.0` / listen on TCP | allowed (local only) | allowed | allowed |
 
-Reading:
+How to read the table:
 
-- **No capability:** the OS refuses or drops every outbound attempt. A UDP
-  send still returns success to the program, but the datagram never leaves
-  the host. That is OS enforcement.
+- **No capability:** every outbound attempt measured was refused or dropped
+  by the OS. A UDP send still returns success to the program, but the
+  datagram never leaves the host.
 - **`internetClient` only:** loopback and the host's own address stay
-  blocked, but internet egress is open, including RFC 1918 ranges outside
-  the local subnets. So it does not confine the destinations SG-000075
-  cares about. Windows decides "private network" from the local subnets
-  and configured intranet ranges, not from RFC 1918.
+  blocked, but internet egress is open. That includes RFC 1918 ranges outside
+  the local subnets, because Windows decides "private network" from the
+  local subnets and configured intranet ranges, not from RFC 1918.
+- **Registered profile:** the same socket checks run there as a native test
+  (first results come from CI). Network isolation keys on the container SID
+  and its capabilities, so the same result is expected, but it is not yet
+  measured on this PC.
 
-### The engine inside that container
+**Node inside a container.** Node starts in both kinds and runs scripts,
+even though this PC's `node.exe` grants nothing to ALL APPLICATION PACKAGES:
+the creating process opens the image. The socket tests report whether the
+runner's `node.exe` names that group, and fail with that fact if Node cannot
+run the probe.
 
-Edge 158 started directly in a no-capability lowbox, with a temporary
-profile the container may write. Its browser process stops at once:
-`crashpad_client_win.cc:357 Check failed: CreateNamedPipe: Access is
-denied`. An AppContainer may not create named pipes outside its own
-namespace, and neither `--disable-crash-reporter` nor
-`--disable-crashpad-for-testing` avoided it.
+Node cannot start a child process with stdio pipes in either kind. libuv
+creates a named pipe for each pipe, the creation is denied, and the spawn
+never returns. Playwright starts the engine over exactly such pipes
+(`--remote-debugging-pipe`), so the worker cannot launch a contained engine
+itself.
 
-Past the crash handler, the engine's own inter-process channels are also
-named pipes created by the browser process. No engine flag changes either
-of these.
+**Edge 158 inside a container.** It was started directly with `--headless`,
+a temporary profile the container may write, and `--dump-dom` of a
+`data:` page:
 
-**Conclusion:** the stock engine cannot run in an AppContainer or in an
-LPAC, which is stricter.
+- **Lowbox:** the browser process stops at once with `STATUS_BREAKPOINT`.
+  The cause is `crashpad_client_win.cc:357 Check failed: CreateNamedPipe:
+  Access is denied`. Neither `--disable-crash-reporter` nor
+  `--disable-crashpad-for-testing` avoided it.
+- **Registered profile:** no fatal check. It was still running after
+  60 seconds and had not printed the page.
+  - It logged non-fatal failures: its crash handler did not launch, it
+    could not read the DNS configuration, it could not create its disk
+    caches, and it failed to create its own nested AppContainer profile
+    for a sandboxed service.
+  - A probe stopped it after the run.
 
-### The worker inside that container
+**Limits of these results:**
+- One engine (Edge 158) on one PC, with `--dump-dom` rather than the
+  worker's pipe-driven launch.
+- With a registered profile, it is not yet known:
+  - whether the engine renders a page;
+  - whether its renderer sandbox starts;
+  - what its network service does.
+- The difference between the two kinds is measured, not explained. A
+  plausible cause is the per-container named-pipe namespace that a
+  registered profile provides.
 
-Node starts in a no-capability lowbox and runs scripts. But it cannot start
-a child process with stdio pipes: libuv creates a named pipe for each, the
-creation is denied, and the spawn never returns. Playwright starts the
-engine over exactly such pipes (`--remote-debugging-pipe`), so the worker
-cannot launch the engine from inside a container.
+### 2. Restricted tokens
 
-A design where the host starts the engine and hands the pipe ends to a
-contained worker would still leave the engine itself unconfined. It would
-also mean attaching Playwright to an existing pipe through internal APIs.
-This is recorded as possible future work for the SG-000108 "worker
-compromise" residual. It is not network confinement of the browser.
+Socket creation is not gated by restricting SIDs in practice: the socket
+driver's device grants Everyone and RESTRICTED.
 
-### Restricted tokens
+- A restricted token whose restricting SIDs were the user, the logon SID,
+  Users and Authenticated Users, plus Everyone or RESTRICTED, connected to
+  loopback and to the host's own address, and sent UDP normally.
+- Without Everyone, Node could not load (`STATUS_ACCESS_DENIED`).
 
-Socket creation is not gated by restricting SIDs in practice. The socket
-driver's device grants Everyone and RESTRICTED. A restricted token whose
-restricting SIDs include those two (the user, the logon SID, Users,
-Authenticated Users, plus Everyone or RESTRICTED) opened loopback and
-own-address connections and sent UDP normally. Without Everyone, Node
-could not even load (`STATUS_ACCESS_DENIED`). Not a network control.
+Not a network control.
 
-### Job object network limits
+### 3. Job object network rate control
 
 `JobObjectNetRateControlInformation` can be set without privilege. With a
-maximum bandwidth of 1, the probe's sends were mostly refused with
-`ENOBUFS` at the socket. But IPv4 "Output Requests" still rose by 3027 for
-the 3000-datagram burst. It paces traffic and does not deny it. Not
-enforcement.
+maximum bandwidth of 1, the probe's sends were mostly refused at the socket
+with `ENOBUFS`. But IPv4 "Output Requests" still rose by 3027 for the
+3000-datagram burst. It paces traffic and does not deny it.
 
-### Excluded by the task's constraints
+Not enforcement.
 
-- **WFP filters and firewall rules** need administrator rights. They are
-  per-application-path, per-user or per-package conditions, so they cannot
-  target one engine lifetime without also affecting the person's own copy
-  of the same browser.
+### Not measured (excluded by the task's constraints)
+
+- **WFP filters and firewall rules** need administrator rights. Their
+  conditions are per application path, per user or per package, so they
+  cannot target one engine lifetime without also affecting the person's own
+  copy of the same browser.
 - **A loopback exemption** for a container is a system change.
-- **Win32 app isolation and MSIX packaging** need installation.
 
-## Paths to OS enforcement (founder decisions)
+## Design for a contained engine (if the next measurements hold)
 
-1. **Scoped WFP filters from the elevated Authority service (SG-000132).**
-   The founder already installs it elevated. It could add per-lifetime
-   filters that permit only the admitted pins on port 443 and deny
-   everything else, and remove them when the lifetime ends.
-   - Open questions: how a filter identifies only the Orcel engine (a
-     dedicated engine copy at an Orcel-owned path, or a dedicated local
-     account), and how a filter left behind is cleaned up after a crash.
-   - It needs elevation, so it is the founder's call.
-2. **The engine under a dedicated network-less identity.** For example, a
-   local account with a WFP user condition. This needs account creation and
-   elevation.
-3. **An engine that runs in an AppContainer, with host-mediated egress.**
-   The engine would have no network at all, and the host would fetch the
-   admitted destinations on its behalf. This is not possible with the stock
-   engines, for the named-pipe reason above.
+These rules apply if the engine turns out to work in a registered-profile
+container:
 
-Rules any of these must follow:
-
-- **Fail closed.** If the filter, container or identity cannot be applied
-  and verified for a lifetime, the launch is refused. There is never a
-  fallback to flag-only.
-- **Verify at launch.** A per-launch probe from inside the confinement must
-  fail before the first navigation.
-- **Keep the control channel a pipe.** It is already
-  `--remote-debugging-pipe` (SG-000108 Decision 1), so no loopback port or
-  loopback exemption is needed.
+- **The host starts the engine.** It runs in a per-lifetime registered
+  profile with no network capability, inside the lifetime's job.
+- **The control channel stays a pipe.** The host creates the debugging-pipe
+  handles and hands the other ends to the worker. No loopback port and no
+  loopback exemption are needed. The worker attaches Playwright to those
+  pipes instead of launching the engine.
+- **Egress comes through the host.** With no capability the engine cannot
+  reach the admitted destinations itself.
+  - The worker's route stack already sees every routed request.
+  - The host would fetch admitted destinations on the engine's behalf, so
+    only host code opens connections, and only to the pinned addresses.
+  - Requests the route stack does not see (preconnect, keepalive after
+    unload, internal fetches) then fail at the OS instead of relying on
+    the flags.
+- **Fail closed.** If the profile cannot be created or the engine cannot be
+  started in it, the launch is refused. A per-launch probe from inside the
+  container must be refused before the first navigation. Nothing falls back
+  to flag-only.
 - **Keep every protection.** The flag layers, the policy gate, the job
   object and the managed-policy precondition all stay.
+- **Clean up.** The profile is deleted at teardown, and the leftover sweep
+  removes any profile a crashed lifetime left behind.
+
+If the engine cannot work in a registered profile, the remaining paths need
+a founder decision:
+
+- scoped WFP filters installed by the elevated Authority service
+  (SG-000132);
+- or a dedicated network-less identity for the engine.
 
 ## What this slice adds
 
 `crates/orcel-browser-host/src/os_network_native_tests.rs`: Windows test
-builds only. Two native tests run by `npm run browser-launcher:native`;
-`EXPECTED_TESTS` rises from 38 to 40.
+builds only. Four native tests run by `npm run browser-launcher:native`;
+`EXPECTED_TESTS` goes from 38 to 42.
 
-- `a_container_without_network_capability_refuses_every_socket`:
-  - A control run outside any container must reach a loopback TCP listener
-    and a loopback UDP listener.
-  - The same probe in a no-capability lowbox must be refused a TCP
-    connection to `192.0.2.1:443` with `EACCES`.
-  - It must reach neither listener, over TCP or UDP.
-- `the_engine_cannot_start_in_a_container_without_network_capability`:
-  - The discovered engine, with a temporary profile, must exit with a
-    failure inside a no-capability lowbox within 60 seconds.
-  - If it keeps running or completes a page, the test fails, so the
-    decision above is revisited.
+Each test runs its process in a kill-on-close job, logs its stdout and
+stderr to the test's own temporary folder, and removes that folder on drop.
+If job assignment fails, the suspended process is terminated.
 
-Each container is created in user mode: a lowbox token from the test
-process's own token, and the container's named-object directory, both
-kernel objects. The engine runs in a kill-on-close job. The test grants the
-container access to its own temporary folder, and deletes that folder.
+- `a_lowbox_container_refuses_public_tcp_and_reaches_no_loopback_listener`
+- `a_registered_profile_container_refuses_public_tcp_and_reaches_no_loopback_listener`
+
+  Both run the same check:
+  - a control run outside the container must reach a loopback TCP listener
+    and a loopback UDP listener;
+  - inside the container, a TCP connection to `192.0.2.1:443` must be
+    refused with `EACCES`;
+  - neither listener may be reached, over TCP or UDP.
+
+  UDP to public addresses is not asserted: the counter measurement above is
+  too noisy for CI.
+- `the_engine_stops_in_a_lowbox_container_because_its_crash_handler_pipe_is_denied`:
+  - the engine must exit with `STATUS_BREAKPOINT`;
+  - its stderr must contain the crash handler's `CreateNamedPipe: Access is
+    denied`.
+- `the_engine_keeps_running_in_a_registered_profile_container`:
+  - the engine must not report that failure;
+  - it must still be running after 20 seconds.
 
 ## Coverage classification (Windows browser lifetime)
 
@@ -276,4 +354,5 @@ container access to its own temporary folder, and deletes that folder.
 | Debugging channel | `--remote-debugging-pipe` (no port) | No network port exists |
 
 No row of this table is OS-enforced network confinement. That remains open
-until a founder decision under "Paths to OS enforcement".
+until a contained engine is shown to work, or until a founder decision on
+the elevated paths.

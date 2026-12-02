@@ -2,30 +2,36 @@
 //! `docs/security/SG-000108_OS_NETWORK_CONFINEMENT.md`).
 //!
 //! Native Windows tests, ignored in a plain `cargo test` and run by name by
-//! `npm run browser-launcher:native`. They hold the design's two measured
-//! facts in place:
+//! `npm run browser-launcher:native`. Each runs a process in an AppContainer
+//! that holds no capability at all, created one of two ways:
 //!
-//! 1. A process in an AppContainer that holds no network capability cannot
-//!    open a connection anywhere: a TCP connection to a public address is
-//!    refused by the OS at once, and nothing it sends over TCP or UDP
-//!    reaches a listener on the host's loopback. The container is created
-//!    in user mode, with no profile registration (a lowbox token made from
-//!    this process's own token), so it changes no registry, firewall or
-//!    system setting and needs no elevation.
-//! 2. The installed engine cannot start in such a container: its browser
-//!    process stops before it loads a page (the engine creates named pipes
-//!    for its crash handler and its own IPC, which an AppContainer may not
-//!    create). So the container cannot confine the engine today. If an
-//!    engine ever starts there, the test fails, and the design is revisited.
+//! - **Lowbox:** a lowbox token made from this process's own token
+//!   (`NtCreateLowBoxToken`), with the container's named-object directory
+//!   created by this process. No profile is registered. Every object is a
+//!   kernel object that ends with its handles.
+//! - **Registered profile:** `CreateAppContainerProfile`, the per-user
+//!   mechanism `orcel-contain` already uses, deleted when the test ends.
 //!
-//! Every container object here is a kernel object that lives only as long as
-//! its handles: the token, the container's named-object directory and a
-//! kill-on-close job. The only lasting change is an access entry for the
-//! container on the test's own temporary folder, which is deleted.
+//! What they hold in place:
+//!
+//! 1. In either container, a TCP connection to a public address (TEST-NET-1)
+//!    is refused by the OS at once, and no TCP connection or UDP datagram
+//!    reaches a listener on the host's loopback. A control run outside the
+//!    container reaches both listeners. (These tests do not measure UDP to
+//!    public addresses; the design records that measurement.)
+//! 2. In a lowbox container, the installed engine's browser process stops
+//!    with a fatal check: its crash handler cannot create its named pipe.
+//! 3. In a registered-profile container, the engine does not stop that way:
+//!    it is still running after 20 seconds. Whether it can load a page there,
+//!    and what its network attempts meet, is not measured by these tests.
+//!
+//! The tests grant the container access to their own temporary folder, which
+//! is deleted.
 
 use crate::discovery::{discover_engine, SearchConfig};
 use std::ffi::c_void;
 use std::net::{TcpListener, UdpSocket};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -40,9 +46,8 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess,
-    OpenProcessToken, ResumeThread, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW,
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
+    GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, OpenProcessToken, ResumeThread,
+    TerminateProcess, WaitForSingleObject, PROCESS_INFORMATION, STARTUPINFOW,
 };
 
 const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
@@ -54,10 +59,43 @@ const DIRECTORY_ALL_ACCESS: u32 = 0x000F_000F;
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const OBJ_OPENIF: u32 = 0x80;
 const STILL_ACTIVE: u32 = 259;
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
+const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
+/// STATUS_BREAKPOINT: how the engine's fatal checks end the process.
+const STATUS_BREAKPOINT: u32 = 0x8000_0003;
+
+#[repr(C)]
+struct SecurityCapabilities {
+    app_container_sid: PSID,
+    capabilities: *mut SID_AND_ATTRIBUTES,
+    capability_count: u32,
+    reserved: u32,
+}
+
+#[repr(C)]
+struct StartupInfoEx {
+    startup: STARTUPINFOW,
+    attributes: *mut c_void,
+}
 
 #[link(name = "userenv")]
 extern "system" {
     fn DeriveAppContainerSidFromAppContainerName(name: *const u16, sid: *mut PSID) -> i32;
+    fn CreateAppContainerProfile(
+        name: *const u16,
+        display_name: *const u16,
+        description: *const u16,
+        capabilities: *const SID_AND_ATTRIBUTES,
+        capability_count: u32,
+        sid: *mut PSID,
+    ) -> i32;
+    fn DeleteAppContainerProfile(name: *const u16) -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -69,11 +107,53 @@ extern "system" {
         descriptor: *mut *mut c_void,
         size: *mut u32,
     ) -> i32;
+    fn CreateProcessAsUserW(
+        token: HANDLE,
+        application: *const u16,
+        command_line: *mut u16,
+        process_attributes: *const c_void,
+        thread_attributes: *const c_void,
+        inherit_handles: i32,
+        flags: u32,
+        environment: *const c_void,
+        current_directory: *const u16,
+        startup: *const StartupInfoEx,
+        information: *mut PROCESS_INFORMATION,
+    ) -> i32;
 }
 
 #[link(name = "kernel32")]
 extern "system" {
     fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
+    fn InitializeProcThreadAttributeList(
+        list: *mut c_void,
+        count: u32,
+        flags: u32,
+        size: *mut usize,
+    ) -> i32;
+    fn UpdateProcThreadAttribute(
+        list: *mut c_void,
+        flags: u32,
+        attribute: usize,
+        value: *const c_void,
+        size: usize,
+        previous: *mut c_void,
+        returned: *mut usize,
+    ) -> i32;
+    fn DeleteProcThreadAttributeList(list: *mut c_void);
+    fn CreateProcessW(
+        application: *const u16,
+        command_line: *mut u16,
+        process_attributes: *const c_void,
+        thread_attributes: *const c_void,
+        inherit_handles: i32,
+        flags: u32,
+        environment: *const c_void,
+        current_directory: *const u16,
+        startup: *const StartupInfoEx,
+        information: *mut PROCESS_INFORMATION,
+    ) -> i32;
+    fn SetHandleInformation(handle: HANDLE, mask: u32, flags: u32) -> i32;
 }
 
 #[link(name = "ntdll")]
@@ -110,49 +190,112 @@ impl Drop for Owned {
     }
 }
 
-/// A user-mode AppContainer with no capability at all: the lowbox token, the
-/// container's SID string and its named-object directory (held open for the
-/// container's lifetime).
+/// The test's own temporary folder, removed on drop (also when a test
+/// panics). Removal retries briefly while terminated processes release it.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> TempDir {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sg108-osnet-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create the test folder");
+        TempDir(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        for _ in 0..20 {
+            if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
+fn sid_string(sid: PSID) -> String {
+    let mut text: *mut u16 = std::ptr::null_mut();
+    // SAFETY: valid SID and out-pointer; the string is freed with LocalFree.
+    assert_ne!(unsafe { ConvertSidToStringSidW(sid, &mut text) }, 0);
+    // SAFETY: ConvertSidToStringSidW returned a NUL-terminated string.
+    unsafe {
+        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let value = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text as _);
+        value
+    }
+}
+
+/// How the container is made.
+enum Kind {
+    /// A lowbox token and the container's named-object directory, both held
+    /// open for the container's lifetime. No profile is registered.
+    Lowbox { token: Owned, _directory: Owned },
+    /// A registered per-user profile, deleted on drop.
+    Profile { name: Vec<u16>, sid: PSID },
+}
+
+/// An AppContainer with no capability at all.
 struct Container {
     sid: String,
-    token: Owned,
-    _directory: Owned,
+    kind: Kind,
+}
+
+impl Drop for Container {
+    fn drop(&mut self) {
+        if let Kind::Profile { name, sid } = &self.kind {
+            // SAFETY: the NUL-terminated name of the profile this value
+            // created, and the SID CreateAppContainerProfile returned.
+            unsafe {
+                DeleteAppContainerProfile(name.as_ptr());
+                FreeSid(*sid);
+            }
+        }
+    }
+}
+
+fn unique_name(label: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    format!("Orcel.SG108.OsNet.{label}.{}.{nanos}", std::process::id())
 }
 
 impl Container {
-    fn new(name: &str) -> Container {
+    fn lowbox(label: &str) -> Container {
         let mut sid: PSID = std::ptr::null_mut();
-        let name = wide(name);
+        let name = wide(&unique_name(label));
         // SAFETY: valid NUL-terminated name and out-pointer; the SID is freed below.
         let hr = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
         assert_eq!(hr, 0, "derive the container SID");
-        let mut text: *mut u16 = std::ptr::null_mut();
-        // SAFETY: valid SID and out-pointer; the string is freed with LocalFree.
-        assert_ne!(unsafe { ConvertSidToStringSidW(sid, &mut text) }, 0);
-        // SAFETY: ConvertSidToStringSidW returned a NUL-terminated string.
-        let sid_string = unsafe {
-            let len = (0..).take_while(|&i| *text.add(i) != 0).count();
-            let value = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
-            LocalFree(text as _);
-            value
-        };
-        // The container's named-object directory, as the OS would create it
-        // for a registered profile: \Sessions\<n>\AppContainerNamedObjects\<SID>,
-        // full access for the owner, SYSTEM and the container only. It is a
-        // temporary kernel object.
+        let sid_text = sid_string(sid);
+        // The container's named-object directory:
+        // \Sessions\<n>\AppContainerNamedObjects\<SID>, full access for the
+        // owner, SYSTEM and the container only. A temporary kernel object.
         let mut session = 0u32;
         // SAFETY: out-pointer is valid.
         unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
-        let path: Vec<u16> =
-            format!("\\Sessions\\{session}\\AppContainerNamedObjects\\{sid_string}")
-                .encode_utf16()
-                .collect();
+        let path: Vec<u16> = format!("\\Sessions\\{session}\\AppContainerNamedObjects\\{sid_text}")
+            .encode_utf16()
+            .collect();
         let object_name = UNICODE_STRING {
             Length: (path.len() * 2) as u16,
             MaximumLength: (path.len() * 2) as u16,
             Buffer: path.as_ptr() as *mut u16,
         };
-        let sddl = wide(&format!("D:(A;;GA;;;OW)(A;;GA;;;SY)(A;;GA;;;{sid_string})"));
+        let sddl = wide(&format!("D:(A;;GA;;;OW)(A;;GA;;;SY)(A;;GA;;;{sid_text})"));
         let mut descriptor: *mut c_void = std::ptr::null_mut();
         // SAFETY: valid SDDL and out-pointer; freed with LocalFree below.
         assert_ne!(
@@ -215,9 +358,37 @@ impl Container {
         unsafe { FreeSid(sid) };
         assert!(status >= 0, "create the lowbox token: {status:#x}");
         Container {
-            sid: sid_string,
-            token: Owned(token),
-            _directory: directory,
+            sid: sid_text,
+            kind: Kind::Lowbox {
+                token: Owned(token),
+                _directory: directory,
+            },
+        }
+    }
+
+    fn registered(label: &str) -> Container {
+        let name = wide(&unique_name(label));
+        let display = wide("Orcel OS network test");
+        let mut sid: PSID = std::ptr::null_mut();
+        // SAFETY: NUL-terminated strings that outlive the call, no
+        // capabilities, and a valid out-pointer.
+        let hr = unsafe {
+            CreateAppContainerProfile(
+                name.as_ptr(),
+                display.as_ptr(),
+                display.as_ptr(),
+                std::ptr::null(),
+                0,
+                &mut sid,
+            )
+        };
+        assert!(
+            hr >= 0 && !sid.is_null(),
+            "create the AppContainer profile: {hr:#x}"
+        );
+        Container {
+            sid: sid_string(sid),
+            kind: Kind::Profile { name, sid },
         }
     }
 
@@ -232,10 +403,11 @@ impl Container {
         assert!(status.status.success(), "grant the container its folder");
     }
 
-    /// Run `command_line` in the container inside a kill-on-close job; wait
-    /// up to `timeout`. Returns the exit code, or None if it was still
-    /// running (it is then terminated with the job).
-    fn run(&self, command_line: &str, timeout: Duration) -> Option<u32> {
+    /// Run `command_line` in the container inside a kill-on-close job, its
+    /// stdout and stderr in files under `dir`; wait up to `timeout`.
+    /// Returns the exit code (None if it was still running, and it is then
+    /// terminated with the job) and what it wrote to stdout and stderr.
+    fn run(&self, dir: &Path, command_line: &str, timeout: Duration) -> Run {
         // SAFETY: an unnamed job with default security.
         let job = Owned(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) });
         assert_ne!(job.0, 0);
@@ -254,70 +426,181 @@ impl Container {
             },
             0
         );
+        let stdout_path = dir.join("stdout.txt");
+        let stderr_path = dir.join("stderr.txt");
+        let stdout = std::fs::File::create(&stdout_path).expect("stdout file");
+        let stderr = std::fs::File::create(&stderr_path).expect("stderr file");
+        let inherited: [HANDLE; 2] = [
+            stdout.as_raw_handle() as HANDLE,
+            stderr.as_raw_handle() as HANDLE,
+        ];
+        for handle in inherited {
+            // SAFETY: a file handle owned by this function.
+            assert_ne!(
+                unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) },
+                0
+            );
+        }
+        let profile = match &self.kind {
+            Kind::Profile { sid, .. } => Some(SecurityCapabilities {
+                app_container_sid: *sid,
+                capabilities: std::ptr::null_mut(),
+                capability_count: 0,
+                reserved: 0,
+            }),
+            Kind::Lowbox { .. } => None,
+        };
+        let count = if profile.is_some() { 2 } else { 1 };
+        let mut size = 0usize;
+        // SAFETY: a size query with a null list.
+        unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), count, 0, &mut size) };
+        let mut list_buffer = vec![0u8; size];
+        let list = list_buffer.as_mut_ptr() as *mut c_void;
+        // SAFETY: `list_buffer` is `size` bytes and outlives the list.
+        assert_ne!(
+            unsafe { InitializeProcThreadAttributeList(list, count, 0, &mut size) },
+            0
+        );
+        // Only the two log files are inherited.
+        // SAFETY: the handle array and the capabilities outlive process creation.
+        unsafe {
+            assert_ne!(
+                UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    inherited.as_ptr() as *const c_void,
+                    std::mem::size_of_val(&inherited),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                0
+            );
+            if let Some(capabilities) = &profile {
+                assert_ne!(
+                    UpdateProcThreadAttribute(
+                        list,
+                        0,
+                        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                        capabilities as *const SecurityCapabilities as *const c_void,
+                        std::mem::size_of::<SecurityCapabilities>(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    ),
+                    0
+                );
+            }
+        }
         // SAFETY: zero is a valid initial value for these plain-data structs.
-        let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
-        startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut startup: StartupInfoEx = unsafe { std::mem::zeroed() };
+        startup.startup.cb = std::mem::size_of::<StartupInfoEx>() as u32;
+        startup.startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.startup.hStdOutput = inherited[0];
+        startup.startup.hStdError = inherited[1];
+        startup.attributes = list;
+        // SAFETY: zero is a valid initial value for this plain-data struct.
         let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         let mut line = wide(command_line);
         let cwd = wide("C:\\Windows\\System32");
-        // SAFETY: valid token, mutable command line and out-structs; no handle
-        // is inherited.
+        let flags = CREATE_SUSPENDED
+            | CREATE_NO_WINDOW
+            | CREATE_UNICODE_ENVIRONMENT
+            | EXTENDED_STARTUPINFO_PRESENT;
+        // SAFETY: valid token (lowbox), mutable command line, attribute list
+        // and out-structs; only the listed handles are inherited.
         let created = unsafe {
-            CreateProcessAsUserW(
-                self.token.0,
-                std::ptr::null(),
-                line.as_mut_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-                CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-                std::ptr::null(),
-                cwd.as_ptr(),
-                &startup,
-                &mut info,
-            )
+            match &self.kind {
+                Kind::Lowbox { token, .. } => CreateProcessAsUserW(
+                    token.0,
+                    std::ptr::null(),
+                    line.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    flags,
+                    std::ptr::null(),
+                    cwd.as_ptr(),
+                    &startup,
+                    &mut info,
+                ),
+                Kind::Profile { .. } => CreateProcessW(
+                    std::ptr::null(),
+                    line.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    flags,
+                    std::ptr::null(),
+                    cwd.as_ptr(),
+                    &startup,
+                    &mut info,
+                ),
+            }
         };
-        assert_ne!(created, 0, "start in the container: {}", unsafe {
-            GetLastError()
-        });
+        // SAFETY: the list was initialised above.
+        unsafe { DeleteProcThreadAttributeList(list) };
+        // SAFETY: reads the calling thread's last error.
+        let error = unsafe { GetLastError() };
+        assert_ne!(created, 0, "start in the container: {error}");
         let process = Owned(info.hProcess);
         let thread = Owned(info.hThread);
-        // SAFETY: valid handles from CreateProcessAsUserW.
-        unsafe {
-            assert_ne!(AssignProcessToJobObject(job.0, process.0), 0);
-            ResumeThread(thread.0);
+        // Never let a process run outside the kill-on-close job: if it cannot
+        // be assigned, it is terminated while still suspended.
+        // SAFETY: valid handles from process creation.
+        if unsafe { AssignProcessToJobObject(job.0, process.0) } == 0 {
+            // SAFETY: reads the calling thread's last error, then terminates
+            // the suspended process this function created.
+            let error = unsafe { GetLastError() };
+            unsafe { TerminateProcess(process.0, 1) };
+            panic!("assign the contained process to its job: {error}");
         }
+        // SAFETY: valid thread handle.
+        unsafe { ResumeThread(thread.0) };
+        drop(stdout);
+        drop(stderr);
         // SAFETY: valid process handle.
         let waited = unsafe { WaitForSingleObject(process.0, timeout.as_millis() as u32) };
         let mut code = 0u32;
         // SAFETY: valid process handle and out-pointer.
         unsafe { GetExitCodeProcess(process.0, &mut code) };
-        if waited != WAIT_OBJECT_0 || code == STILL_ACTIVE {
-            // SAFETY: valid process handle; the job takes any children.
+        let exit = if waited != WAIT_OBJECT_0 || code == STILL_ACTIVE {
+            // SAFETY: valid process handle; closing the job takes any children.
             unsafe { TerminateProcess(process.0, 1) };
-            return None;
+            None
+        } else {
+            Some(code)
+        };
+        drop(job);
+        std::thread::sleep(Duration::from_millis(500));
+        Run {
+            exit,
+            stdout: std::fs::read_to_string(&stdout_path).unwrap_or_default(),
+            stderr: std::fs::read_to_string(&stderr_path).unwrap_or_default(),
         }
-        Some(code)
     }
 }
 
-fn temp_dir(label: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "sg108-osnet-{label}-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("create the test folder");
-    dir
+struct Run {
+    exit: Option<u32>,
+    stdout: String,
+    stderr: String,
 }
 
 fn node() -> PathBuf {
     PathBuf::from(
         std::env::var_os("ORCEL_SG108_NODE").expect("ORCEL_SG108_NODE (absolute node.exe)"),
     )
+}
+
+/// Whether node.exe's own access list names the containers' group. The
+/// container does not need it to start Node (the image is opened by the
+/// creating process), so this is reported as evidence only.
+fn node_acl_names_app_packages() -> bool {
+    Command::new("icacls")
+        .arg(node())
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).contains("ALL APPLICATION PACKAGES"))
+        .unwrap_or(false)
 }
 
 /// The probe every socket test runs, in and out of the container. It writes
@@ -380,29 +663,18 @@ impl Listeners {
     }
 }
 
-fn probe_line(dir: &Path, out: &Path, listeners: &Listeners) -> String {
-    format!(
-        "\"{}\" --preserve-symlinks-main --preserve-symlinks \"{}\" \"{}\" {} {}",
-        node().display(),
-        dir.join("probe.js").display(),
-        out.display(),
-        listeners.tcp.local_addr().unwrap().port(),
-        listeners.udp.local_addr().unwrap().port()
-    )
-}
-
-#[test]
-#[ignore = "native: needs ORCEL_SG108_NODE (run by npm run browser-launcher:native)"]
-fn a_container_without_network_capability_refuses_every_socket() {
-    let dir = temp_dir("sockets");
-    std::fs::write(dir.join("probe.js"), SOCKET_PROBE).expect("write the probe");
+/// The socket check, shared by both container kinds.
+fn refuses_public_tcp_and_reaches_no_loopback_listener(container: Container, label: &str) {
+    let dir = TempDir::new(label);
+    let probe = dir.path().join("probe.js");
+    std::fs::write(&probe, SOCKET_PROBE).expect("write the probe");
 
     // Control, outside any container: the same probe reaches both loopback
     // listeners, so the listeners and the probe can see a working path.
     let listeners = Listeners::open();
-    let control_out = dir.join("control.json");
+    let control_out = dir.path().join("control.json");
     let status = Command::new(node())
-        .arg(dir.join("probe.js"))
+        .arg(&probe)
         .arg(&control_out)
         .arg(listeners.tcp.local_addr().unwrap().port().to_string())
         .arg(listeners.udp.local_addr().unwrap().port().to_string())
@@ -421,21 +693,34 @@ fn a_container_without_network_capability_refuses_every_socket() {
         "the control probe reached the listeners ({control_connections}, {control_datagrams})"
     );
 
-    // The same probe in a container with no capability.
-    let container = Container::new(&format!(
-        "Orcel.SG108.OsNetwork.Sockets.{}",
-        std::process::id()
-    ));
-    container.grant(&dir);
+    container.grant(dir.path());
     let listeners = Listeners::open();
-    let out = dir.join("contained.json");
-    let code = container.run(&probe_line(&dir, &out, &listeners), Duration::from_secs(60));
-    assert_eq!(code, Some(0), "the contained probe ran to completion");
+    let out = dir.path().join("contained.json");
+    let run = container.run(
+        dir.path(),
+        &format!(
+            "\"{}\" --preserve-symlinks-main --preserve-symlinks \"{}\" \"{}\" {} {}",
+            node().display(),
+            probe.display(),
+            out.display(),
+            listeners.tcp.local_addr().unwrap().port(),
+            listeners.udp.local_addr().unwrap().port()
+        ),
+        Duration::from_secs(60),
+    );
+    assert_eq!(
+        run.exit,
+        Some(0),
+        "Node did not complete the probe in the {label} container (node.exe {} names ALL APPLICATION PACKAGES; stderr: {})",
+        if node_acl_names_app_packages() { "" } else { "never" },
+        run.stderr
+    );
     std::thread::sleep(Duration::from_millis(300));
     let contained = std::fs::read_to_string(&out).expect("contained outcome");
     let (connections, datagrams) = listeners.reached();
     println!(
-        "SG108-EVIDENCE os-network contained sockets: {contained}; loopback listeners reached: {connections} connections, {datagrams} datagrams (control: {control})"
+        "SG108-EVIDENCE os-network {label} container sockets: {contained}; loopback listeners reached: {connections} connections, {datagrams} datagrams; node.exe ACL names ALL APPLICATION PACKAGES: {} (control: {control})",
+        node_acl_names_app_packages()
     );
     // The OS refuses a TCP connection to a public address at once.
     assert!(
@@ -448,44 +733,100 @@ fn a_container_without_network_capability_refuses_every_socket() {
         "{contained}"
     );
     assert_eq!((connections, datagrams), (0, 0), "{contained}");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(container);
+}
+
+#[test]
+#[ignore = "native: needs ORCEL_SG108_NODE (run by npm run browser-launcher:native)"]
+fn a_lowbox_container_refuses_public_tcp_and_reaches_no_loopback_listener() {
+    refuses_public_tcp_and_reaches_no_loopback_listener(Container::lowbox("Sockets"), "lowbox");
+}
+
+#[test]
+#[ignore = "native: needs ORCEL_SG108_NODE (run by npm run browser-launcher:native)"]
+fn a_registered_profile_container_refuses_public_tcp_and_reaches_no_loopback_listener() {
+    refuses_public_tcp_and_reaches_no_loopback_listener(
+        Container::registered("Sockets"),
+        "registered-profile",
+    );
+}
+
+fn engine_line(engine: &Path, profile: &Path) -> String {
+    format!(
+        "\"{}\" --headless --no-first-run --no-default-browser-check --disable-extensions --disable-background-networking --disable-sync --no-service-autorun --enable-logging=stderr --user-data-dir=\"{}\" --dump-dom data:text/html,<p>inside-the-box</p>",
+        engine.display(),
+        profile.display()
+    )
+}
+
+/// The crash handler's fatal check, as the engine logs it.
+const CRASH_HANDLER_PIPE_DENIED: &str = "CreateNamedPipe: Access is denied";
+
+#[test]
+#[ignore = "native: needs an installed engine (run by npm run browser-launcher:native)"]
+fn the_engine_stops_in_a_lowbox_container_because_its_crash_handler_pipe_is_denied() {
+    let engine = discover_engine(&SearchConfig::production()).expect("an installed engine");
+    let dir = TempDir::new("engine-lowbox");
+    let container = Container::lowbox("Engine");
+    container.grant(dir.path());
+    let started = Instant::now();
+    let run = container.run(
+        dir.path(),
+        &engine_line(engine.path(), &dir.path().join("profile")),
+        Duration::from_secs(60),
+    );
+    println!(
+        "SG108-EVIDENCE os-network engine {:?} {} in a lowbox container: exit {:?} after {:.1} s; crash-handler pipe denied: {}",
+        engine.kind(),
+        engine.version(),
+        run.exit.map(|c| format!("{c:#x}")),
+        started.elapsed().as_secs_f64(),
+        run.stderr.contains(CRASH_HANDLER_PIPE_DENIED)
+    );
+    assert_eq!(
+        run.exit,
+        Some(STATUS_BREAKPOINT),
+        "the engine did not stop with a fatal check in the lowbox container: revisit the SG-000108 OS network design (stderr: {})",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains(CRASH_HANDLER_PIPE_DENIED),
+        "the engine stopped for another reason: {}",
+        run.stderr
+    );
+    drop(container);
 }
 
 #[test]
 #[ignore = "native: needs an installed engine (run by npm run browser-launcher:native)"]
-fn the_engine_cannot_start_in_a_container_without_network_capability() {
+fn the_engine_keeps_running_in_a_registered_profile_container() {
     let engine = discover_engine(&SearchConfig::production()).expect("an installed engine");
-    let dir = temp_dir("engine");
-    let container = Container::new(&format!(
-        "Orcel.SG108.OsNetwork.Engine.{}",
-        std::process::id()
-    ));
-    container.grant(&dir);
-    let profile = dir.join("profile");
-    let started = Instant::now();
-    let code = container.run(
-        &format!(
-            "\"{}\" --headless --no-first-run --no-default-browser-check --disable-extensions --disable-background-networking --disable-sync --no-service-autorun --user-data-dir=\"{}\" --dump-dom about:blank",
-            engine.path().display(),
-            profile.display()
-        ),
-        Duration::from_secs(60),
+    let dir = TempDir::new("engine-profile");
+    let container = Container::registered("Engine");
+    container.grant(dir.path());
+    let run = container.run(
+        dir.path(),
+        &engine_line(engine.path(), &dir.path().join("profile")),
+        Duration::from_secs(20),
     );
     println!(
-        "SG108-EVIDENCE os-network engine {:?} {} in a no-capability container: exit {:?} after {:.1} s",
+        "SG108-EVIDENCE os-network engine {:?} {} in a registered-profile container: exit {:?} within 20 s; crash-handler pipe denied: {}; page printed: {}; stderr lines: {}",
         engine.kind(),
         engine.version(),
-        code.map(|c| format!("{c:#x}")),
-        started.elapsed().as_secs_f64()
+        run.exit.map(|c| format!("{c:#x}")),
+        run.stderr.contains(CRASH_HANDLER_PIPE_DENIED),
+        run.stdout.contains("inside-the-box"),
+        run.stderr.lines().count()
     );
-    let _ = std::fs::remove_dir_all(&dir);
-    match code {
-        None => panic!(
-            "the engine kept running inside the container: the SG-000108 OS network design assumes it cannot, revisit it"
-        ),
-        Some(0) => panic!(
-            "the engine completed a page inside the container: the SG-000108 OS network design assumes it cannot, revisit it"
-        ),
-        Some(_) => {}
-    }
+    assert!(
+        !run.stderr.contains(CRASH_HANDLER_PIPE_DENIED),
+        "the crash handler's pipe was denied in the registered-profile container: {}",
+        run.stderr
+    );
+    assert_eq!(
+        run.exit, None,
+        "the engine exited within 20 s in the registered-profile container (stderr: {})",
+        run.stderr
+    );
+    drop(container);
 }

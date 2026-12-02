@@ -98,8 +98,9 @@ launch preconditions below.
 
 None of the three is enforced by the OS. They are the engine's own network
 layers and Orcel's worker route, checked from outside by the native tests.
-User-mode OS enforcement was evaluated and is not feasible with the stock
-engines (`SG-000108_OS_NETWORK_CONFINEMENT.md`, which also holds the coverage
+User-mode OS enforcement was evaluated; it is not in place, and whether the
+engine can work in an AppContainer is still being measured
+(`SG-000108_OS_NETWORK_CONFINEMENT.md`, which also holds the coverage
 classification).
 
 1. **Host-pinned resolution, port-pinned.** The engine never resolves names.
@@ -210,11 +211,13 @@ absent from the shipped binaries. No runtime configuration may enable it.
   under a restricted token or AppContainer without network capability, and
   record the outcome.
   - Outcome (2026-12-02, `SG-000108_OS_NETWORK_CONFINEMENT.md`): a restricted
-    token does not deny sockets. A user-mode AppContainer without network
-    capability does deny them, but the worker cannot start the engine from
-    inside one, and the engine's browser process cannot start inside one.
-    So neither the worker nor the engine is OS-network-confined. The two
-    native `os_network_native_tests` hold these facts.
+    token does not deny sockets. An AppContainer without network capability
+    does deny them, but the worker cannot start the engine from inside one
+    (Node's spawn with stdio pipes never returns there). The engine stops at
+    once in a lowbox-token container and keeps running in a registered-profile
+    one; whether it works there is the next measurement. Today neither the
+    worker nor the engine is OS-network-confined. The native
+    `os_network_native_tests` hold these facts.
 - **Same-user processes.** The debugging pipe is not reachable by other users
   or the network. But a same-user, medium-integrity process can duplicate the
   pipe handles out of the worker or engine and take full CDP control. This
