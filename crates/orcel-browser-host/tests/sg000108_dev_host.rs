@@ -10,8 +10,8 @@
 
 use orcel_browser_host::worker_host::{BindAction, WorkerHostReply, WorkerHostRequest};
 use orcel_browser_host::{
-    assert_no_managed_policy, discover_engine, LiveWorkerHost, RegistryPolicySource, SearchConfig,
-    Supervisor, WorkerHostLaunch,
+    assert_no_managed_policy, select_worker_engine, LiveWorkerHost, RegistryPolicySource,
+    SearchConfig, Supervisor, WorkerHostLaunch,
 };
 use sha2::Digest;
 use std::net::IpAddr;
@@ -74,8 +74,11 @@ fn entries(dir: &Path) -> Vec<String> {
 }
 
 fn managed_policy_present() -> bool {
-    let engine = discover_engine(&SearchConfig::production()).expect("an installed engine");
-    assert_no_managed_policy(engine.kind(), &RegistryPolicySource).is_err()
+    // WPB-01b: the engine the host itself selects for a lifetime (the
+    // first qualified one), not merely the first that verifies.
+    let selected =
+        select_worker_engine(&SearchConfig::production()).expect("an installed qualified engine");
+    assert_no_managed_policy(selected.engine.kind(), &RegistryPolicySource).is_err()
 }
 
 fn open_public(host: &mut LiveWorkerHost, url: &str) -> WorkerHostReply {

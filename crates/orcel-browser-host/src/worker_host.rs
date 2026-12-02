@@ -422,7 +422,7 @@ pub enum WorkerHostReply {
     Opened {
         lifetime: String,
         pinned: String,
-        /// WPB-01a: the engine this lifetime runs on and any verified
+        /// WPB-01a: the engine this lifetime runs on and any installed
         /// engine passed over for it (kinds and versions, never a path).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         engine: Option<EngineReport>,

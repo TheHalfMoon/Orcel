@@ -1006,11 +1006,9 @@ impl<W> BrokerSession<W> {
         })
     }
 
-    /// SG-000135 OB-05: the session's start or end, chained (best effort:
-    /// a chain that refuses it refuses the next action's intent anyway).
     /// WPB-01b: write the engine the session's latest lifetime runs on to
     /// the audit chain (`engine_selected`: the engine, its version, whether
-    /// selection fell back and every engine passed over, never a path),
+    /// selection fell back and the engines passed over, never a path),
     /// once per change. `engine` is the worker's `engine_status`; `null`
     /// (no lifetime yet) writes nothing.
     pub(crate) fn note_engine(&mut self, engine: Value) {
@@ -1026,6 +1024,8 @@ impl<W> BrokerSession<W> {
         self.engine_chained = engine;
     }
 
+    /// SG-000135 OB-05: the session's start or end, chained (best effort:
+    /// a chain that refuses it refuses the next action's intent anyway).
     fn chain_session_event(&self, detail: Value) {
         if let Some(chain) = &self.audit {
             let _ = chain.append(orcel_audit::EventDraft {
@@ -3180,10 +3180,6 @@ mod tests {
         Ok(())
     }
 
-    /// SG-000135 OB-05 review (M2): evidence follows its owner. A pruned
-    /// file is named on the chain and reported pruned; a persistent
-    /// profile's evidence goes when the profile is deleted, and is reported
-    /// removed.
     /// WPB-01b: the engine a session runs on is chained once per change,
     /// nothing is written before a lifetime, and the receipts still verify.
     #[test]
@@ -3233,6 +3229,10 @@ mod tests {
         Ok(())
     }
 
+    /// SG-000135 OB-05 review (M2): evidence follows its owner. A pruned
+    /// file is named on the chain and reported pruned; a persistent
+    /// profile's evidence goes when the profile is deleted, and is reported
+    /// removed.
     #[test]
     fn ob05_pruned_and_profile_evidence_is_reported_not_missing() -> Result<(), String> {
         let mut scene = Scene::new("ob05-retention");

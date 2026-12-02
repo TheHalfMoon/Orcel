@@ -109,6 +109,14 @@ pub fn mark_or_adopt(
         .is_none();
     if empty {
         crate::profile::mark_profile(&dir, family)?;
+    } else if crate::profile::marked_engine(&dir).is_some_and(|marked| marked != family) {
+        // WPB-01b: Orcel's own profile, made with another engine kind or
+        // installation (no qualified engine of its own is installed, or
+        // selection would have chosen it). Refused with its own reason,
+        // never moved to this engine; the marker is left as it was.
+        return Err(HostError::Unavailable(
+            crate::error::UnavailableReason::ProfileEngineMismatch,
+        ));
     }
     crate::profile::adopt_profile(&dir, family)
 }
@@ -160,6 +168,43 @@ mod tests {
         // Another engine family or path is refused, never re-marked.
         assert!(mark_or_adopt(&data, "Chromium:C:\\edge\\msedge.exe").is_err());
         assert!(mark_or_adopt(&data, "Edge:D:\\other\\msedge.exe").is_err());
+        Ok(())
+    }
+
+    /// WPB-01b: a profile made with another engine kind or installation is
+    /// refused with its own typed reason (its closed code reaches orceld,
+    /// which explains it), and is left exactly as it was.
+    #[test]
+    fn wpb01b_a_profile_of_another_engine_is_refused_clearly() -> Result<(), HostError> {
+        let root = Root::new("family")?;
+        let data = root.0.join("work").join("data");
+        std::fs::create_dir_all(&data)?;
+        mark_or_adopt(&data, "Edge:C:/edge/msedge.exe")?;
+        let marker_file = data.join("orcel-browser-profile.json");
+        let marker = std::fs::read(&marker_file)?;
+        for family in ["Chromium:C:/chrome/chrome.exe", "Edge:D:/other/msedge.exe"] {
+            assert!(
+                matches!(
+                    mark_or_adopt(&data, family),
+                    Err(HostError::Unavailable(
+                        crate::error::UnavailableReason::ProfileEngineMismatch
+                    ))
+                ),
+                "{family}"
+            );
+        }
+        assert_eq!(std::fs::read(&marker_file)?, marker, "never re-marked");
+        // The profile still opens with the engine it was made with.
+        mark_or_adopt(&data, "Edge:C:/edge/msedge.exe")?;
+        // A marker that is not Orcel's is refused as before, not as a
+        // mismatch.
+        std::fs::write(&marker_file, b"{\"engine_fingerprint\":\"x\"}")?;
+        assert!(matches!(
+            mark_or_adopt(&data, "Edge:C:/edge/msedge.exe"),
+            Err(HostError::Unavailable(
+                crate::error::UnavailableReason::LaunchFailed
+            ))
+        ));
         Ok(())
     }
 
