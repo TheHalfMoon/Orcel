@@ -77,10 +77,13 @@ fn resolve() -> Result<PathBuf, String> {
         // included.
         let mingw = install.join("mingw64");
         let mut checked = vec![install.clone(), install.join("cmd"), candidate.clone()];
+        // Review of #885: and the folders Git starts its own commands from.
         for extra in [
             mingw.clone(),
             mingw.join("bin"),
             mingw.join("bin").join("git.exe"),
+            mingw.join("libexec"),
+            mingw.join("libexec").join("git-core"),
         ] {
             if extra.exists() {
                 checked.push(extra);

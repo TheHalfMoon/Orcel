@@ -175,7 +175,7 @@ approvals usable with nothing shown on screen.
 | Stop, lock, revoke, epoch move | Each ends it and is audited with its reason; another logon session cannot revoke or use it | `standing_stop_lock_revoke_and_epoch_end_it`; `standing_covers_only_its_scope_client_and_task` |
 | A remote caller covered | orceld never names a standing approval for a remote request (and `fc.*` is local-only) | `fc_dispatch_standing_never_covers_a_remote_or_unidentified_caller`; `fc_requests_the_entry_refuses_remote_callers_before_dispatch` |
 | orceld trusts a service answer for another approval | The answer must name the same `standing_id`; a refused standing `Authorize` runs nothing | `fc_dispatch_a_refused_or_unconfirmed_standing_authorize_runs_nothing` |
-| A covered dispatch not audited | Each `Authorize` writes its record with the `standing_id` before answering | `standing_covers_only_its_scope_client_and_task`; `fc_dispatch_standing_covers_a_matching_run_and_commit_without_asking` |
+| A covered dispatch not audited | Each `Authorize` writes its record with the `standing_id` before answering | `standing_covers_only_its_scope_client_and_task`; `fc_dispatch_standing_covers_a_matching_run_but_a_commit_still_asks` |
 | A restart keeps a standing approval in effect | The record persists with its lease; it needs a fresh heartbeat | `standing_survives_a_restart_only_as_its_lease_does_and_needs_the_indicator_again` |
 
 ## 6. UNVERIFIED (founder run)

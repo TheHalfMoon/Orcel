@@ -1780,7 +1780,7 @@ fn last_named(port: &FakePort) -> Option<StandingClaim> {
 }
 
 #[test]
-fn fc_dispatch_standing_covers_a_matching_run_and_commit_without_asking() {
+fn fc_dispatch_standing_covers_a_matching_run_but_a_commit_still_asks() {
     let port = standing_port(|_| {});
     let approval = FakeApproval::default();
     let client = client();
@@ -1807,12 +1807,10 @@ fn fc_dispatch_standing_covers_a_matching_run_and_commit_without_asking() {
     assert_eq!(approval.asked.borrow().len(), 1, "only the commit asked");
     // Each covered dispatch still had its own audit-first Authorize.
     assert_eq!(port.0.borrow().authorized.len(), 2);
-    // fc.status shows the agent what will not ask.
+    // fc.status shows the agent what will not ask: the run, never the
+    // approval's Git operation.
     let status = crate::fc_requests::status(&port, &client, 5).expect("status");
-    assert_eq!(
-        status["standing"][0]["operations"],
-        json!(["run", "git_commit"])
-    );
+    assert_eq!(status["standing"][0]["operations"], json!(["run"]));
     assert_eq!(status["standing"][0]["folders"], json!([REPO]));
 }
 

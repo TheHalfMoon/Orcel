@@ -762,6 +762,28 @@ pub fn program_files_folders() -> Vec<PathBuf> {
     folders
 }
 
+/// Review of #885: the current user's own programs folder
+/// (`FOLDERID_UserProgramFiles`, usually `%LOCALAPPDATA%\Programs`) as Windows
+/// knows it, never from an environment variable.
+#[cfg(windows)]
+pub fn user_program_files_folder() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{
+        FOLDERID_UserProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+    };
+    // SAFETY: the folder id is a valid constant, and no token means the
+    // current user. On success the result is a NUL-terminated string freed
+    // here, once, after copying it.
+    let folder = unsafe {
+        let text = SHGetKnownFolderPath(&FOLDERID_UserProgramFiles, KF_FLAG_DEFAULT, None).ok()?;
+        let path = PathBuf::from(OsString::from_wide(text.as_wide()));
+        CoTaskMemFree(Some(text.0.cast()));
+        path
+    };
+    folder.is_absolute().then_some(folder)
+}
+
 /// Review of #885: whether `path` is something only an administrator can
 /// change: owned by `SYSTEM`, Administrators or TrustedInstaller (not the
 /// current user), and no other principal, the current user included, holds a

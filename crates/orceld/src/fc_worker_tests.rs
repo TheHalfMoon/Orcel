@@ -1328,10 +1328,7 @@ mod windows {
         drop(resolved);
         std::fs::rename(&program, root.join("moved.exe")).expect("released");
         // Git for Windows' own programs, wherever the roots reach.
-        for candidate in crate::fc_worker::exec::git_candidates() {
-            let Some(install) = candidate.parent().and_then(Path::parent) else {
-                continue;
-            };
+        for install in crate::fc_worker::exec::git_install_folders() {
             for tool in [
                 r"cmd\scalar.exe",
                 r"usr\bin\env.exe",

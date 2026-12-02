@@ -312,7 +312,13 @@ pub(crate) fn status(
                 "standing_id": approval.id,
                 "lease_id": approval.lease_id,
                 "task": approval.task,
-                "operations": approval.operations,
+                // Review of #885: no standing approval covers a Git change
+                // (each asks in the Windows dialog), so none is listed.
+                "operations": approval
+                    .operations
+                    .iter()
+                    .filter(|operation| !operation.starts_with("git_"))
+                    .collect::<Vec<_>>(),
                 "folders": approval.roots,
                 "programs": approval.commands,
                 "expires_at_ms": approval.expires_at_ms,

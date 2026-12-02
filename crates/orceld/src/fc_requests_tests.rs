@@ -459,7 +459,9 @@ fn fc_requests_without_a_lease_every_tool_refuses_lease_required() {
     )]);
     // Its own approver: a covered Git change asks in the dialog.
     let files_approval = FakeApproval::default();
+    let (mut git_reads, mut git_changes) = (0, 0);
     for op in every_op() {
+        let asked_before = files_approval.asked.borrow().len();
         let result = dispatch(
             &files_only,
             &launcher(&files_only),
@@ -472,10 +474,24 @@ fn fc_requests_without_a_lease_every_tool_refuses_lease_required() {
             Family::Filesystem => {
                 result.expect("files are covered");
             }
-            Family::Git => assert_ne!(code(result), Some(FailureCode::LeaseRequired), "{op:?}"),
+            Family::Git => {
+                result.expect("Git is covered by the files lease");
+                let asked = files_approval.asked.borrow().len() - asked_before;
+                if op.needs_approval() {
+                    git_changes += 1;
+                    assert_eq!(asked, 1, "a Git change asks once: {op:?}");
+                } else {
+                    git_reads += 1;
+                    assert_eq!(asked, 0, "a Git read asks nothing: {op:?}");
+                }
+            }
             _ => assert_eq!(code(result), Some(FailureCode::LeaseRequired), "{op:?}"),
         }
     }
+    assert!(
+        git_reads > 0 && git_changes > 0,
+        "both Git kinds were tried"
+    );
     // The person is never asked without a covering lease.
     assert!(approval.asked.borrow().is_empty());
     assert!(port.0.borrow().authorized.is_empty());
