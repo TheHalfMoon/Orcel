@@ -1044,7 +1044,6 @@ dependencies = [
  "orcel-contracts",
  "orcel-platform",
  "orcel-policy",
- "orcel-provider-git",
  "orcel-tunnel",
  "serde",
  "serde_json",
@@ -1123,7 +1122,6 @@ version = "0.2.0"
 dependencies = [
  "orcel-contracts",
  "orcel-platform",
- "serde",
  "serde_json",
 ]
 

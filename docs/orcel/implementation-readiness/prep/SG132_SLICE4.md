@@ -22,47 +22,6 @@ process and git operations of this slice are WP1-15 executors running on WP1-10'
 that names the shell/process executor, only inside `orceld fc-worker` in that dispatch's service-made job, after
 the person's fresh approval of that exact action. No request capability or MCP tool reaches it yet (section 6).
 
-**Git is off (founder decision of 2026-11-23).** Git is off until it runs confined, inside an OS sandbox. What this
-document says about the seven git operations describes them as built and is what they go back to; until then:
-
-- One compiled constant decides (`crates/orcel-provider-git/src/confinement.rs`, `PROCESS_CONFINED = cfg!(test)`): it
-  holds only while `orcel-provider-git`'s own unit tests are compiled, never for a dependent crate or an integration
-  test. No environment variable, configuration, registry value, request field, policy or Cargo feature changes it.
-- `confinement::require()` is the first line of `GitProvider::new` and `GitProvider::with_program` and runs at every
-  place a Git process is started (`run_plain_full`, `run_fetch_raw`, `run_push_raw`, and both methods of
-  `HardenedPushTransport`). `WorkerOp::check_arguments` calls it for the git family, so `fc.git` refuses before a
-  lease is used, the person is asked or a worker starts; orceld's entry calls it for every Safe `git.*` request, local
-  or remote, before any remote-session lease, policy, approval or journal step.
-- A well-formed request answers `PROVIDER_UNAVAILABLE`, "Git is off until it runs confined"; a malformed one, or one the
-  surface, profile or workspace checks refuse first, answers with that refusal. Tool names and schemas are unchanged;
-  the tools' descriptions say Git is off, the app API reports `git` unavailable, `fc.status` does not list `fc.git` as
-  usable, `workspace.get` does not name Git, and `orcel full-control standing grant` refuses a Git operation before
-  anything is pinned, sent or shown. All of them read the same constant.
-- A Git change an earlier run left interrupted reconciles as unknown and is never retried.
-- Outside this switch: it covers the Git operations only. A Git program the owner registered for `process.spawn`, or
-  Git started by a program that was approved to run, is outside it; the rules of `process.spawn` and `fc.process` `run`
-  are unchanged.
-- Tests: `orcel-provider-git`'s suites, with real Git, are that crate's unit tests now (the worker's own Git tests moved
-  there, `src/worker_operations_tests.rs`); `tests/off_until_confined.rs` checks the refusal as a dependent crate sees
-  it and that every place Git is started asks first; `crates/orceld/tests/git_off.rs` checks a real `orceld`.
-- Coverage lost while Git is off, to be restored with it (orceld's test build finds Git off as every build does):
-  - Git succeeding through the real worker: the seven operations in `orceld.exe fc-worker` inside a job, their replies,
-    and `fc_worker_exec.rs` `git_provider` (which lease root becomes the workspace root, and the repository's path
-    relative to it), `run_git` (which provider calls each operation makes, and the log's bound) and `git_program`. Kept:
-    a repository outside the roots is refused, and the provider's own behaviour through `with_program`.
-  - `fc.git` through `fc_requests`: each change asking on every call with the digest the service records, the calling
-    client as the principal, and `LEASE_REQUIRED` without a lease. Kept: the same rules for `run`, and for Git
-    operations in the dispatcher's tests with a stand-in worker.
-  - Safe-mode changes through orceld's dispatch: an approved stage and commit, a denied one, a repository that changed
-    during the prompt, an `expected_head` that does not match, and their journal lines (pending, dispatched, settled or
-    abandoned; a commit journaled without its message). Kept: the provider's own state checks.
-  - Approved fetch and push through orceld's dispatch: the previews, the refusal by a denied or unavailable approval,
-    and the flow from the preview through the address check, the approval, the checks after it and the transport. Kept:
-    the push digest, a mismatched credential reference, and the provider's fetch and push suites.
-  - Reconciliation of an interrupted branch or commit as done or not done. Every one is unknown meanwhile, so the
-    detached-head and missing-branch cases hold trivially, and the crash tests journal a Git change themselves.
-  - The standing grant's parsing of Git operations, which it refuses. Kept: the scope's own checks.
-
 ## 1. The operations (`crates/orceld/src/fc_worker.rs`, `fc_worker_exec.rs`)
 
 `WorkerOp` gains one process operation and seven git operations. Every one is a closed JSON shape
@@ -312,12 +271,45 @@ show it.
   with `~` followed by a digit, empty components and `.` segments (`./a.txt`). A missing component (a tracked file
   deleted from the working tree) ends the check, since Git takes the rest from the index. Full Control's own paths
   (repository, working folder, program) are resolved by the worker to their on-disk names before use, and the
-  repository-relative path it hands the provider is computed from those resolved names. Tests with real Git: `orcel-provider-git/src/nested_gitfile_tests.rs`. Cost: every operation's repository
+  repository-relative path it hands the provider is computed from those resolved names. Tests with real Git: `orcel-provider-git/tests/nested_gitfile.rs`. Cost: every operation's repository
   resolution walks the working tree (outside ignored folders) and asks `check-ignore` once per folder level, so a
   large tree costs time on every call; a walk that runs into the provider's 30 s per-command limit or the worker's
   60 s limit fails closed, as do the entry and depth caps. Residuals: very large working trees outside ignored
   folders are refused rather than walked. A same-user process could add a nested `.git` file between the walk and Git's own walk
   (the same TOCTOU class as the configuration gate).
+- **What the provider requires of a repository (reviews of #847 and #849; Safe mode too).** Reading a repository's
+  files and refusing what Git would follow elsewhere is **defence in depth, NOT a boundary**: Git has more ways to
+  leave a repository than a parser can list, and a later Git adds more. The boundary is to be OS confinement of the
+  Git process, which is being designed. Until then, before Git runs the provider requires:
+  - **Extensions:** `noop`, `worktreeConfig`, `preciousObjects`, `relativeWorktrees` (booleans), `objectFormat`
+    (`sha1`, `sha256`), `refStorage` (`files` exactly) and `partialClone` (a plain remote name), in `config` and
+    `config.worktree`, whatever their case. Any other, or another value, refuses the repository.
+  - **Further keys refused:** `rerere.*`, `bundle.*`, `fetch.bundleURI`, `fetch.bundleCreationToken`,
+    `core.unsetenvvars`, `core.virtualFilesystem`, and a `file:` URL that is not a plain local `file:///` path.
+  - **Pointers:** a `.git` file and a `commondir` only in Git's own form (the exact prefix, the path, line ends at the
+    end), no surrounding or non-ASCII whitespace, and on Windows no path relative to a drive or its root.
+  - **The same repository:** a `.git` Git would not accept refuses instead of looking further up, and the top level,
+    Git directory and common directory Git reports must be the ones the gate read.
+  - **Git folder:** its refs, logs, objects (with `objects/info` and `objects/pack`) and the files Git writes there are
+    not links or junctions; no alternate store; no `MERGE_RR` or `rr-cache` (rerere and the untracked cache are also
+    turned off on every command).
+  - **Index:** every name, over the whole index (256 MiB of listing; larger is refused), is a plain UTF-8 path: not
+    absolute, no empty, `.`, `..` or `.git` component. On Windows also no backslash, colon, trailing dot or space,
+    control character or device name; elsewhere those are ordinary names. On Windows no folder above an entry is a
+    link or junction.
+  - **Working tree:** on Windows no junction that is not ignored; a path to stage is link-free. The nested walk goes on
+    where Git does: below a nested `.git` Git does not accept, and below one the index has files in.
+  - **Branches:** made with `update-ref` (only if new, also not in another case or as a folder of another) and
+    `symbolic-ref HEAD`, without a checkout. Push and fetch evidence is written to the ref itself.
+  With these, no operation the provider offers is known to write a working tree file; the tests run `add`, `restore
+  --staged`, `commit`, branch creation and the reads over a sparse checkout. Full Control's `write_text` and `mkdir`
+  also refuse a Git directory by its content (`HEAD` with `objects` and `refs`, or with `commondir`, or `config`
+  beside two of the first three). Tests: `review847_confinement.rs`, `repository_shape.rs`,
+  `fc_worker_filesystem_never_writes_into_a_git_directory_by_content`. Repositories refused now and not before:
+  reftable or another extension, rerere in use, a junction that is not ignored, alternates by any name. Left: a hard
+  link to a file Git writes in place, and a same-user process changing a file or folder between the check and Git's
+  use of it. A branch creation that ends between its two commands leaves a branch HEAD does not name (reconciled as
+  unknown).
 - **Approval binding.** The per-action approval binds the request (paths, message, branch), not the file contents
   staged at that moment (the Safe-mode git mutation binds that material); the worker's own state check still
   refuses a repository that changed between its read and its write.
@@ -349,17 +341,68 @@ show it.
    ([SG132_SLICE5.md](SG132_SLICE5.md)) did the desktop host's job and the acknowledgement, slice 6 the MCP principal;
    the others remain.
 
+## Git operation classes (founder decision of 2026-12-02)
+
+The founder approved restoring Git "where it can be genuinely authorized and enforced", with read operations,
+workspace modifications, commits, pushes, merges and destructive operations separated, and without blanket shell
+authority. This supersedes, for engineering, the decision of 2026-11-23 that kept every Git operation off until Git
+runs inside an OS sandbox. The review of #847 (#849) is part of the same change.
+
+| Class | Scope | Operations | Approval |
+| --- | --- | --- | --- |
+| read | `git.read` | status, diff, log, fetch and push previews, the state reads approvals are bound to | none |
+| workspace modification | `git.workspace` | stage, unstage, create a branch without a checkout | Windows dialog on every call |
+| commit | `git.commit` | commit the staged change | Windows dialog on every call |
+| push (and fetch) | `git.push` | push one ref fast-forward, fetch one ref into a remote-tracking ref | Windows dialog on every call |
+| merge | `git.merge` | none | not offered |
+| destructive | `git.destructive` | none: reset --hard, clean, branch delete, force push, history rewrite | not offered |
+
+How each rule is enforced:
+
+- orceld finds the class of every `git.*` and `fc.git` request (`classes::request_class`) and refuses a request of a
+  class that is not offered, or one that names no Git operation Orcel offers, before any remote-session lease, policy,
+  approval or journal step (`crates/orceld/src/git_classes.rs`).
+- Every Git process the provider starts passes `classes::admit_argv` where it starts (the plain runner, fetch and
+  push): only Orcel's own `-c` overrides may stand before the subcommand, only listed subcommands and forms run, and a
+  form of the merge or destructive class is refused whatever asked for it. Git is never given a shell, a caller's
+  command line or a subcommand a caller names.
+- Approvals are the existing ones: orceld's approval broker, whose prompt is the Windows approval dialog, single-use
+  and bound to the digest of exactly what runs; the Full Control dialog names the class. No in-app control approves.
+  No standing approval covers a Git class: the dispatcher never applies one and `orcel full-control standing grant`
+  offers no Git operation.
+- No shell authority: Full Control Git needs the lease's filesystem executor, not the shell/process executor, so a
+  lease that admits Git admits no program run; `fc_process_run` still refuses Git and everything under a Git
+  installation.
+- Execution evidence: after a Git request ran, orceld appends a `state` event to its hash-chained audit log
+  (`detail.source` `orcel.git-execution/1`) with the class, its scope and approval rule, the outcome, the refs and
+  object ids Git reported, and the SHA-256 of the whole result, before the outcome record. A success whose evidence
+  cannot be written is answered as an audit failure.
+
+Confinement to the repository Git reports, in addition to #849's checks (known extensions only, no links in the parts
+of the Git folder Git writes through, the reported Git directory, common directory and top level equal to the checked
+ones, the index, pointer files and recorded state): the repository's own configuration is refused when it names hooks,
+an include, an external diff or text conversion, a merge driver or a diff or merge tool, a credential helper or prompt,
+an alias, a file system monitor (`core.fsmonitor`, the older built-in switch, the monitor's own settings), an SSH
+command or proxy, a transport or URL rewrite, an editor, pager, signing or trailer program, another worktree, files
+outside the repository (`core.excludesFile`, `core.attributesFile`, `mailmap.file`, `commit.template`,
+`blame.ignoreRevsFile`, `init.templateDir`), or any submodule setting; a `.gitmodules` file refuses it too. Filter
+drivers stay neutralized, not refused. Each refused configuration has a test with real Git
+(`crates/orcel-provider-git/tests/git_operation_classes.rs`).
+
+Not done, on the founder action list (`EXECUTION_FRONTIER.md`): running Git inside an OS sandbox, which the merge and
+destructive classes wait for. It does not block the read, workspace, commit and push classes. Parsing the
+configuration stays defence in depth, not a boundary.
+
 ## Tests
 
-At this slice's head (Windows, unelevated). Since Git was turned off (above), the Git ones among orceld's are refusal
-tests and the rest moved to `orcel-provider-git`:
+At head (Windows, unelevated):
 
 - `cargo test -p orceld --bin orceld -- fc_worker full_control_dispatch`: 11 dispatcher tests (2 new) with a fake
   service, launcher and approval; 16 `fc_worker` tests (10 new: 9 Windows-only with real jobs, real programs and
   real Git, plus the helper entry point).
 - `cargo test -p orcel-authority`: unit, `console_harness`, `dispatch_jobs` (UI restrictions read back) and
   `install_script` suites; `cargo test -p orcel-provider-git`: the provider with an explicit program, the
-  configuration gate (`repo_config::tests`, now `src/review824_config_gate_tests.rs`), and the existing suites, of which
+  configuration gate (`repo_config::tests`, `tests/review824_config_gate.rs`), and the existing suites, of which
   three now expect the gate's earlier refusal (a signing program, an include, URL and HTTP keys at push preview).
 - `cargo test -p orceld --bin orceld -- git_`: the Safe-mode git capabilities on the gated provider.
 - Some unrelated orceld tests fail on this PC because of its AppData permissions (`InsecureAcl`, before this

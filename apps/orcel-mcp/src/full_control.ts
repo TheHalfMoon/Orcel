@@ -1,6 +1,5 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import * as z from "zod/v4";
-import { GIT_OFF } from "./git_off.js";
 import { KernelClient } from "./kernel.js";
 import { projectKernelResult } from "./result.js";
 
@@ -185,6 +184,8 @@ const LEASE =
 const ASKS = "Asks the person a fresh Windows approval on every call.";
 const COVERED = "Covered by the lease: no per-call approval (founder decision, SG-000132 amendment of 2026-11-19).";
 const READS = "Read-only; asks nothing.";
+const GIT_LEASE =
+  "The lease must include files (the filesystem executor): Git needs no programs (shells), and only Orcel's own fixed Git commands run, confined to the repository Git reports.";
 
 export function registerFullControlTools(server: McpServer, kernel: KernelClient, defaultWorkspace: string): void {
   // Each tool sends one worker operation: `{op, ...fields}`, with no target.
@@ -264,7 +265,7 @@ export function registerFullControlTools(server: McpServer, kernel: KernelClient
   server.registerTool(
     "fc_process_run",
     {
-      description: `Run one program (an absolute .exe inside the roots, no shell) with an argument list and working folder, for at most 50 s and 65536 bytes of output, inside a Job Object, under Full Control. ${ASKS} The lease must include programs (shells). ${LEASE}`,
+      description: `Run one program (an absolute .exe inside the roots, no shell) with an argument list and working folder, for at most 50 s and 65536 bytes of output, inside a Job Object, under Full Control. ${ASKS} ${GIT_LEASE} ${LEASE}`,
       inputSchema: fcRunSchema(defaultWorkspace)
     },
     async ({ workspace_id, program, args, cwd, timeout_ms, max_output_bytes }) =>
@@ -274,7 +275,7 @@ export function registerFullControlTools(server: McpServer, kernel: KernelClient
   server.registerTool(
     "fc_git_status",
     {
-      description: `${GIT_OFF}Git status of one repository inside the roots under Full Control. ${READS} The lease must include programs (shells). ${LEASE}`,
+      description: `Git status of one repository inside the roots under Full Control. ${READS} ${GIT_LEASE} ${LEASE}`,
       inputSchema: fcRepositorySchema(defaultWorkspace)
     },
     async ({ workspace_id, repository }) => send(workspace_id, { capability: "fc.git", operation: "git_status" }, { repository })
@@ -283,7 +284,7 @@ export function registerFullControlTools(server: McpServer, kernel: KernelClient
   server.registerTool(
     "fc_git_diff",
     {
-      description: `${GIT_OFF}Git diff (working tree, or staged) of one repository inside the roots under Full Control. ${READS} The lease must include programs (shells). ${LEASE}`,
+      description: `Git diff (working tree, or staged) of one repository inside the roots under Full Control. ${READS} ${GIT_LEASE} ${LEASE}`,
       inputSchema: fcDiffSchema(defaultWorkspace)
     },
     async ({ workspace_id, repository, staged }) => send(workspace_id, { capability: "fc.git", operation: "git_diff" }, { repository, staged })
@@ -292,7 +293,7 @@ export function registerFullControlTools(server: McpServer, kernel: KernelClient
   server.registerTool(
     "fc_git_log",
     {
-      description: `${GIT_OFF}Git log (at most 100 commits) of one repository inside the roots under Full Control. ${READS} The lease must include programs (shells). ${LEASE}`,
+      description: `Git log (at most 100 commits) of one repository inside the roots under Full Control. ${READS} ${GIT_LEASE} ${LEASE}`,
       inputSchema: fcLogSchema(defaultWorkspace)
     },
     async ({ workspace_id, repository, max_count }) =>
@@ -302,7 +303,7 @@ export function registerFullControlTools(server: McpServer, kernel: KernelClient
   server.registerTool(
     "fc_git_stage",
     {
-      description: `${GIT_OFF}Stage 1 to 128 repository-relative paths in one repository under Full Control. ${ASKS} The lease must include programs (shells). ${LEASE}`,
+      description: `Stage 1 to 128 repository-relative paths in one repository under Full Control. ${ASKS} ${GIT_LEASE} ${LEASE}`,
       inputSchema: fcPathsSchema(defaultWorkspace)
     },
     async ({ workspace_id, repository, paths }) => send(workspace_id, { capability: "fc.git", operation: "git_add" }, { repository, paths })
@@ -311,7 +312,7 @@ export function registerFullControlTools(server: McpServer, kernel: KernelClient
   server.registerTool(
     "fc_git_unstage",
     {
-      description: `${GIT_OFF}Unstage 1 to 128 repository-relative paths in one repository under Full Control. ${ASKS} The lease must include programs (shells). ${LEASE}`,
+      description: `Unstage 1 to 128 repository-relative paths in one repository under Full Control. ${ASKS} ${GIT_LEASE} ${LEASE}`,
       inputSchema: fcPathsSchema(defaultWorkspace)
     },
     async ({ workspace_id, repository, paths }) => send(workspace_id, { capability: "fc.git", operation: "git_unstage" }, { repository, paths })
@@ -320,7 +321,7 @@ export function registerFullControlTools(server: McpServer, kernel: KernelClient
   server.registerTool(
     "fc_git_commit",
     {
-      description: `${GIT_OFF}Commit what is staged in one repository, with a message of at most 8192 bytes, under Full Control. ${ASKS} The lease must include programs (shells). ${LEASE}`,
+      description: `Commit what is staged in one repository, with a message of at most 8192 bytes, under Full Control. ${ASKS} ${GIT_LEASE} ${LEASE}`,
       inputSchema: fcCommitSchema(defaultWorkspace)
     },
     async ({ workspace_id, repository, message }) =>
@@ -330,7 +331,7 @@ export function registerFullControlTools(server: McpServer, kernel: KernelClient
   server.registerTool(
     "fc_git_branch_create",
     {
-      description: `${GIT_OFF}Create one branch at the current commit of one repository and switch to it under Full Control. ${ASKS} The lease must include programs (shells). ${LEASE}`,
+      description: `Create one branch at the current commit of one repository and switch to it under Full Control. ${ASKS} ${GIT_LEASE} ${LEASE}`,
       inputSchema: fcBranchSchema(defaultWorkspace)
     },
     async ({ workspace_id, repository, branch }) =>

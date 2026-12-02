@@ -807,6 +807,14 @@ impl GitProvider {
         dest: &str,
         pinned: &IpAddr,
     ) -> Result<(), GitProviderError> {
+        // Review of #849: the fetched ref is itself, not a name for another
+        // (`fetch` has no `--no-deref`).
+        if self.run_git(repo, &["symbolic-ref", "-q", dest]).is_ok() {
+            return Err(GitProviderError::new(
+                FailureCode::CapabilityDenied,
+                "the fetch destination ref is a symbolic ref",
+            ));
+        }
         let resolve_value = format!("+{}:{}:{}", destination.hostname, destination.port, pinned);
         let refspec = format!("{source}:{dest}");
         // libcurl opens this path itself and has no `/dev/null` mapping.
@@ -858,7 +866,7 @@ impl GitProvider {
         use std::thread;
         use std::time::{Duration, Instant};
 
-        crate::confinement::require()?;
+        crate::classes::admit_argv(args)?;
         // Review of #824: the configuration gate before Git runs.
         crate::repo_config::check_repository(&self.workspace_root, repo)?;
         let neutral = crate::neutralizing_args(repo)?;
