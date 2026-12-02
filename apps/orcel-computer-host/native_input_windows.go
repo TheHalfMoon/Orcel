@@ -300,14 +300,7 @@ func focusBoundWindow(hwnd windows.HWND) (changed bool, err error) {
 // focusHeld moves the focus only at a guarded boundary, and records on the
 // guard that the focus moved, so a later stop is reported as a change.
 func focusHeld(g *inputGuard, hwnd windows.HWND) error {
-	if err := g.check(); err != nil {
-		return err
-	}
-	changed, err := focusBoundWindow(hwnd)
-	if changed {
-		g.markChanged()
-	}
-	return err
+	return g.ownChange(func() (bool, error) { return focusBoundWindow(hwnd) })
 }
 
 func realMouseMove(g *inputGuard, x, y int) error {

@@ -222,8 +222,10 @@ type inputGuard struct {
 	// baseline is the last-input tick that is accounted for: the person's
 	// tick the hold ended on, then the tick Orcel's own last call left.
 	baseline uint32
-	// lastStart and lastEnd bound Orcel's previous delivery call.
+	// lastStart and lastEnd bound Orcel's previous delivery call or focus
+	// change; ownWindow is set once there is one.
 	lastStart, lastEnd uint32
+	ownWindow          bool
 	// calls counts the delivery calls made; changed is set once Orcel
 	// moved the focus; held is set once the person was seen, and nothing
 	// more is sent after it.
@@ -257,19 +259,58 @@ func (g *inputGuard) check() error {
 	}
 	if seen, running := g.detector.realInputSeen(); !running || seen != g.seen {
 		g.held = true
-		return userActive("the person took over the keyboard or pointer, so the rest of the input was not sent")
+		return userActive("the person took over the keyboard or pointer (seen by the input hook), so the rest of the input was not sent")
 	}
 	live, err := g.clock.lastInputTick()
 	if err != nil {
 		g.held = true
 		return userActive("the last-input time is unreadable (%v), so the rest of the input was not sent", err)
 	}
-	if live == g.baseline || (g.calls > 0 && withinOwnCall(live, g.lastStart, g.lastEnd)) {
+	if live == g.baseline || (g.ownWindow && withinOwnCall(live, g.lastStart, g.lastEnd)) {
 		g.baseline = live
 		return nil
 	}
 	g.held = true
-	return userActive("the person took over the keyboard or pointer, so the rest of the input was not sent")
+	return userActive("the person took over the keyboard or pointer (the last-input time moved), so the rest of the input was not sent")
+}
+
+// focusSettleMS is how long after Orcel moved the focus the system may
+// still deliver the events that activation itself causes.
+const focusSettleMS uint32 = 50
+
+// ownChange runs one of Orcel's own non-injecting changes (moving the
+// focus) at a guarded boundary. Activating a window can make the system
+// itself produce input events and move the last-input time; those are
+// Orcel's doing, not the person's. So the window of the call, and a short
+// settle after it, count like one of Orcel's own delivery calls: hook
+// events in it are absorbed and a last-input tick in it is accepted. The
+// next boundary checks again as usual. do reports whether it changed
+// anything.
+func (g *inputGuard) ownChange(do func() (bool, error)) error {
+	if err := g.check(); err != nil {
+		return err
+	}
+	start, err := g.clock.nowTick()
+	if err != nil {
+		g.held = true
+		return userActive("the clock is unreadable (%v), so the rest of the input was not sent", err)
+	}
+	changed, doErr := do()
+	if !changed {
+		return doErr
+	}
+	g.changed = true
+	g.clock.sleep(focusSettleMS)
+	end, err := g.clock.nowTick()
+	if err != nil {
+		end = start + focusSettleMS
+	}
+	g.ownWindow = true
+	g.lastStart, g.lastEnd = start, end
+	if seen, running := g.detector.realInputSeen(); running {
+		g.seen = seen
+	}
+	return doErr
 }
 
 // deliver runs one delivery call after the boundary check and records its
@@ -289,6 +330,7 @@ func (g *inputGuard) deliver(send func() error) error {
 		end = start + ownEventTrailMS
 	}
 	g.calls++
+	g.ownWindow = true
 	g.lastStart, g.lastEnd = start, end
 	return sendErr
 }

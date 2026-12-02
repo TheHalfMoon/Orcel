@@ -338,6 +338,53 @@ func TestStopAfterAFocusChangeIsNeverUserActive(t *testing.T) {
 	}
 }
 
+// Moving the focus is Orcel's own doing: events the activation itself
+// causes, inside the call and its settle, are not the person's; anything
+// after that is.
+func TestEventsCausedByOrcelsFocusChangeAreNotThePersons(t *testing.T) {
+	world := &fakeWorld{now: 10_000, last: 1_000}
+	guard, _ := newInputGuard(world, world, 1_000)
+	err := guard.ownChange(func() (bool, error) {
+		world.advance(20)
+		world.last = world.now
+		world.person++
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("own focus change: %v", err)
+	}
+	if !guard.hasChanged() {
+		t.Fatal("the focus change was not recorded")
+	}
+	if err := guard.deliver(world.inject); err != nil {
+		t.Fatalf("the send after the focus change was held: %v", err)
+	}
+	// The person after the settle is the person.
+	world.advance(5)
+	world.touches = []uint32{world.now + 3}
+	world.advance(10)
+	if err := guard.deliver(world.inject); !isUserActive(err) {
+		t.Fatalf("the person after the focus change was not seen: %v", err)
+	}
+	// A focus that did not change leaves no window and no change.
+	world = &fakeWorld{now: 10_000, last: 1_000}
+	guard, _ = newInputGuard(world, world, 1_000)
+	if err := guard.ownChange(func() (bool, error) { return false, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if guard.hasChanged() || guard.ownWindow {
+		t.Fatal("an unchanged focus was recorded as a change")
+	}
+	// The person before the focus change stops it before it happens.
+	world = &fakeWorld{now: 10_000, last: 1_000, touches: []uint32{10_001}}
+	guard, _ = newInputGuard(world, world, 1_000)
+	world.advance(5)
+	ran := false
+	if err := guard.ownChange(func() (bool, error) { ran = true; return true, nil }); !isUserActive(err) || ran {
+		t.Fatalf("focus moved after the person acted: err=%v ran=%v", err, ran)
+	}
+}
+
 func TestOwnInputRecordTravelsThroughTheWorkerEnvironment(t *testing.T) {
 	record := ownInputRecord{OwnTick: 4_294_967_000, UserTick: 12}
 	parsed := parseOwnInput(formatOwnInput(record))
