@@ -321,80 +321,25 @@ fn advance_epoch(value: u64) -> Result<u64, PolicyError> {
 /// including when the process dies. Every change to the store takes it, so a revoke and a
 /// grant can't interleave and lose one of the two. It is held for microseconds, never across
 /// a person's approval, so a revoke never waits behind a Windows Hello prompt.
-struct StoreLock {
-    _file: std::fs::File,
-}
+type StoreLock = crate::store_lock::StoreLock;
 
 /// How long a change waits for another change to the store to finish.
 const STORE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn lock_store(path: &Path) -> Result<StoreLock, PolicyError> {
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| invalid("full-control authority state path has no file name"))?;
-    let mut lock_name = file_name.to_os_string();
-    lock_name.push(".lock");
-    let lock_path = path.with_file_name(lock_name);
-    if let Some(parent) = lock_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| {
-            unavailable(format!("create full-control authority directory: {error}"))
-        })?;
+    if path.file_name().is_none() {
+        return Err(invalid(
+            "full-control authority state path has no file name",
+        ));
     }
-    let deadline = std::time::Instant::now() + STORE_LOCK_WAIT;
-    loop {
-        if let Some(file) = try_lock_file(&lock_path)? {
-            return Ok(StoreLock { _file: file });
+    crate::store_lock::lock_beside(path, STORE_LOCK_WAIT).map_err(|error| match error {
+        crate::store_lock::StoreLockError::Busy => {
+            unavailable("full-control authority state is busy with another change; try again")
         }
-        if std::time::Instant::now() >= deadline {
-            return Err(unavailable(
-                "full-control authority state is busy with another change; try again",
-            ));
+        crate::store_lock::StoreLockError::Io(error) => {
+            unavailable(format!("lock full-control authority state: {error}"))
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-}
-
-/// Windows: an open that shares nothing, so a second open fails with a sharing violation
-/// until this handle closes.
-#[cfg(windows)]
-fn try_lock_file(path: &Path) -> Result<Option<std::fs::File>, PolicyError> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const ERROR_SHARING_VIOLATION: i32 = 32;
-    match std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(0)
-        .open(path)
-    {
-        Ok(file) => Ok(Some(file)),
-        Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
-        Err(error) => Err(unavailable(format!(
-            "lock full-control authority state: {error}"
-        ))),
-    }
-}
-
-/// Unix: an exclusive advisory `flock` on an owner-only lock file.
-#[cfg(unix)]
-fn try_lock_file(path: &Path) -> Result<Option<std::fs::File>, PolicyError> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
-        .map_err(|error| unavailable(format!("lock full-control authority state: {error}")))?;
-    match paths::try_lock_exclusive(&file) {
-        Ok(true) => Ok(Some(file)),
-        Ok(false) => Ok(None),
-        Err(error) => Err(unavailable(format!(
-            "lock full-control authority state: {error}"
-        ))),
-    }
+    })
 }
 
 /// Authority-reducing invalidation used on runtime restart and emergency stop.
