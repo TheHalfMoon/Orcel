@@ -5,8 +5,8 @@
 use crate::anchor::{AnchorOutcome, Anchorer, UNANCHORED_NOTE};
 use crate::chain::forced::{self, Collisions, Fault};
 use crate::chain::{
-    chain_error_in, move_aside, ChainError, ChainErrorText, ChainLink, ChainWriter, EventDraft,
-    ASIDE_ATTEMPTS, MAX_EVENT_BYTES,
+    chain_error_in, move_aside, waiting_for_turn, ChainError, ChainErrorText, ChainLink,
+    ChainWriter, EventDraft, FairTurn, ASIDE_ATTEMPTS, MAX_EVENT_BYTES,
 };
 use crate::verify::{verify_file, verify_with_anchors, Verdict};
 use crate::{AuditLogger, ORCELD_LOG};
@@ -4574,5 +4574,148 @@ fn chain_a_writer_given_a_short_name_is_refused() -> TestResult {
     names.sort();
     assert_eq!(names, ["audit-chain.jsonl", "audit-chain.jsonl.lock"]);
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Waits up to 20 s until `ready` holds.
+fn until(what: &str, ready: impl Fn() -> bool) -> TestResult {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !ready() {
+        if std::time::Instant::now() > deadline {
+            return Err(format!("still not {what} after 20 s"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+/// Threads waiting for one turn are served in the order they came, also
+/// when each asks again the moment it lets go (it goes behind everyone
+/// waiting), and none gives up while every holder lets go promptly. Each
+/// holder lets go only once every other thread with turns left is in line,
+/// so the order does not depend on how the threads are scheduled.
+#[test]
+fn chain_a_turn_serves_its_waiters_in_order() -> TestResult {
+    const THREADS: usize = 4;
+    const TURNS: u64 = 3;
+    let turn = Arc::new(FairTurn::new());
+    let later = || std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let left: Arc<Vec<AtomicU64>> = Arc::new((0..THREADS).map(|_| AtomicU64::new(TURNS)).collect());
+    let first = turn.take(later()).map_err(|e| e.to_string())?;
+    let mut threads = Vec::new();
+    for n in 0..THREADS {
+        let (its_turn, order, left) = (Arc::clone(&turn), Arc::clone(&order), Arc::clone(&left));
+        threads.push(std::thread::spawn(move || -> TestResult {
+            for _ in 0..TURNS {
+                let had = its_turn.take(later()).map_err(|e| format!("{n}: {e}"))?;
+                left[n].fetch_sub(1, Ordering::SeqCst);
+                order
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(n);
+                let others = (0..THREADS)
+                    .filter(|other| *other != n && left[*other].load(Ordering::SeqCst) > 0)
+                    .count();
+                until("all in line", || its_turn.waiting() == others)?;
+                drop(had);
+            }
+            Ok(())
+        }));
+        until("in line", || turn.waiting() == n + 1)?;
+    }
+    drop(first);
+    for thread in threads {
+        thread.join().map_err(|_| "a waiter panicked")??;
+    }
+    let order = order
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(order, [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]);
+    Ok(())
+}
+
+/// A waiter whose deadline passes gives up with `Busy` then, not before,
+/// and leaves the line: the one behind it is served next. The first
+/// waiter's deadline is long enough (5 s) that the second is in line behind
+/// it well before it gives up, even on a busy machine.
+#[test]
+fn chain_a_turn_waiter_that_gives_up_leaves_the_line() -> TestResult {
+    const IMPATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+    let turn = Arc::new(FairTurn::new());
+    let now = std::time::Instant::now;
+    let held = turn
+        .take(now() + std::time::Duration::from_secs(60))
+        .map_err(|e| e.to_string())?;
+    let impatient = {
+        let turn = Arc::clone(&turn);
+        std::thread::spawn(move || {
+            let started = now();
+            let result = turn.take(started + IMPATIENCE);
+            (started.elapsed(), matches!(result, Err(ChainError::Busy)))
+        })
+    };
+    until("in line", || turn.waiting() == 1)?;
+    let patient = {
+        let turn = Arc::clone(&turn);
+        std::thread::spawn(move || {
+            turn.take(now() + std::time::Duration::from_secs(60))
+                .map(drop)
+                .map_err(|e| e.to_string())
+        })
+    };
+    until("both in line", || turn.waiting() == 2)?;
+    let (took, busy) = impatient.join().map_err(|_| "the impatient one panicked")?;
+    assert!(busy, "it got the turn while it was held");
+    assert!(took >= IMPATIENCE, "{took:?}");
+    assert_eq!(turn.waiting(), 1);
+    drop(held);
+    patient.join().map_err(|_| "the patient one panicked")??;
+    assert_eq!(turn.waiting(), 0);
+    Ok(())
+}
+
+/// Writers of one chain in this process, all queued behind a holder of its
+/// lock (here a reset made ready), all append once it lets go, and none
+/// gets `Busy`. (Each takes the lock twice per append, and when it asks the
+/// second time depends on how the threads are scheduled, so the order of
+/// the records is not checked here; the order of the turn is checked above.)
+#[test]
+fn chain_writers_queued_in_this_process_all_append() -> TestResult {
+    let dir = sandbox("fair-order")?;
+    let path = dir.join("audit-chain.jsonl");
+    write(&path, 3)?;
+    let lock_path = dir.join("audit-chain.jsonl.lock");
+    let ready = crate::prepare_reset(&path, ORCELD_LOG).map_err(|e| e.to_string())?;
+    let mut threads = Vec::new();
+    for n in 0..6_u64 {
+        let writer = ChainWriter::open(&path, ORCELD_LOG).map_err(|e| e.to_string())?;
+        threads.push(std::thread::spawn(move || {
+            writer
+                .append(draft(100 + n))
+                .map(drop)
+                .map_err(|e| format!("{n}: {e}"))
+        }));
+        let queued = usize::try_from(n + 1).map_err(|e| e.to_string())?;
+        until("in line", || waiting_for_turn(&lock_path) == queued)?;
+    }
+    drop(ready);
+    let results: Vec<_> = threads
+        .into_iter()
+        .map(|thread| thread.join().unwrap_or(Err("panicked".to_owned())))
+        .collect();
+    let appended = events(&path);
+    let verdict = verify_file(&path).map_err(|e| e.to_string());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    let mut ids: Vec<_> = appended?
+        .into_iter()
+        .filter_map(|event| event.request_id)
+        .filter(|id| id.starts_with("r-10"))
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["r-100", "r-101", "r-102", "r-103", "r-104", "r-105"]);
+    assert_eq!(verdict?.verdict, Verdict::Intact);
     Ok(())
 }
