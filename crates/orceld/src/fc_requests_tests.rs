@@ -446,9 +446,9 @@ fn fc_requests_without_a_lease_every_tool_refuses_lease_required() {
             "{op:?}"
         );
     }
-    // A lease without shells covers files and Git (founder decision of
-    // 2026-12-02: Git needs the filesystem executor, never shells), and no
-    // program run.
+    // A lease without shells covers files and Git, and no program run.
+    // Founder decision of 2026-12-02 ("Yes, reads covered"): Git reads run
+    // without asking, and each Git change asks exactly once.
     let files_only = FakePort::installed(vec![lease(
         '2',
         LeaseScope::DesktopFullUser {

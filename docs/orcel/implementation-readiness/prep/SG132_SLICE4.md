@@ -70,7 +70,7 @@ the person's fresh approval of that exact action. No request capability or MCP t
   job when the outcome is reported.
 - `CREATE_NO_WINDOW`; never `CREATE_BREAKAWAY_FROM_JOB` (the job refuses it anyway).
 
-**Git** (`Family::Git`, executor `shell_process`): `git_status`, `git_diff` (`staged`), `git_log` (`max_count`
+**Git** (`Family::Git`, executor `shell_process`; since the founder decision of 2026-12-02, `filesystem`, which covers Git reads without asking while every Git change still asks): `git_status`, `git_diff` (`staged`), `git_log` (`max_count`
 1 to 100), `git_add` (`paths`), `git_unstage` (`paths`), `git_commit` (`message`), `git_branch_create` (`branch`),
 each with `repository`, an existing folder inside the roots. Not offered: fetch, push, pull, clone, remote, config,
 credential, submodule, gc, checkout or switch to another commit, restore of the working tree, merge, rebase, apply,
@@ -178,7 +178,7 @@ program's descendants) never holds orceld's request or reply pipe; the reply lim
   outcome. Without a covering lease the person is never asked. Git reads and filesystem operations do not ask in
   this slice. The production adapter (orceld's `ApprovalBroker`, whose prompt is the Windows approval dialog,
   never an in-app control) arrives with the request capabilities (section 6).
-- Leases cover only what the spec says: `shell_process` for process and git (granted only with `shells`), the
+- Leases cover only what the spec says: `shell_process` for process (granted only with `shells`) and, since the founder decision of 2026-12-02, `filesystem` for git (reads covered, every change asks), the
   lease's roots for every path, the lease's client and task. Standing approvals (WP1-14) do not exist yet, so every
   covered action asks.
 

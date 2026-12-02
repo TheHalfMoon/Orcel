@@ -92,8 +92,10 @@ Full User desktop control (local only):
       With the Orcel authority service installed: record a grant intent, print a
       one-time code, then lock (Win+L) and unlock; the service shows the scope and
       code, and after Yes Windows Hello signs. Default scope: desktop input only,
-      no roots, no shells, 30 minutes. Without the service: the deprecated per-user
-      grant of this exact live Orcel runtime session (Windows Hello). Agents, MCP,
+      no roots, no shells, 30 minutes. The filesystem executor also covers Git reads
+      (status, diff, log) in the roots without asking; every Git change asks each
+      time. Without the service: the deprecated per-user grant of this exact live
+      Orcel runtime session (Windows Hello). Agents, MCP,
       donors, relay, and remote callers cannot mint, widen, or renew a lease.
   orcel full-control revoke               Revoke Full User desktop input immediately.
   orcel full-control status               Show Safe/Full User state and expiry.
@@ -874,15 +876,15 @@ mod tests {
     use std::fs;
 
     /// The Windows help is byte for byte the text before macOS had its own (SHA-256 pinned;
-    /// re-pinned for the Git operation classes' line), and Linux keeps the Windows text with
-    /// its own tunnel words.
+    /// re-pinned for the Git operation classes' lines and Git reads under the filesystem
+    /// executor), and Linux keeps the Windows text with its own tunnel words.
     #[test]
     fn the_windows_help_is_unchanged() {
         use orcel_lifecycle::per_os::Os;
         let windows = super::help_for(Os::Windows);
         assert_eq!(
             orcel_lifecycle::manifest::sha256_bytes(windows.as_bytes()),
-            "ca76d2d6eed4978aa622683659ca634db63b70f57c9989d05328d30352ff74b5"
+            "34a7737d96284fb708bf9fa76255f4da19274606c58e3e4497aad3981ed8ee84"
         );
         assert_eq!(
             super::help_for(Os::Linux),

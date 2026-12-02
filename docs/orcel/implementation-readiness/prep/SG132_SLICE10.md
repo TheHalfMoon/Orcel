@@ -54,7 +54,7 @@ satisfies all of these is that **a standing approval is issued with its lease, t
 - **Client:** the lease's `principal_id`, which must be a `cl-` client reference (the one `fc_status` reports): "one
   identified client". A free label such as `orcel-owner` is refused.
 - **Task:** the lease's declared task.
-- **Executors:** `shell_process` only in this slice (process runs and Git changes), and only if the lease grants it.
+- **Executors:** `shell_process` only in this slice (process runs and Git changes), and only if the lease grants it. Since the founder decision of 2026-12-02, Git needs `filesystem` instead (Git reads covered without asking), and no standing approval covers a Git change.
   `admin` is refused (`CAPABILITY_DENIED`, "the authority service never elevates"), so is `remote`.
 - **Operations** (an addition to the spec 4.15 struct, needed because one executor carries both a run and the Git
   changes): some of `run`, `git_add`, `git_unstage`, `git_commit`, `git_branch_create`, the operations that otherwise
