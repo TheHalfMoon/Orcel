@@ -524,7 +524,6 @@ func TestAFocusChangeExcusesNothing(t *testing.T) {
 	}
 }
 
-
 func TestOwnInputRecordTravelsThroughTheWorkerEnvironment(t *testing.T) {
 	record := ownInputRecord{OwnTick: 4_294_967_000, UserTick: 12}
 	parsed := parseOwnInput(formatOwnInput(record))
