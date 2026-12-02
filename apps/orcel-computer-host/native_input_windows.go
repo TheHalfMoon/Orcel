@@ -230,6 +230,11 @@ func (h *heldAction) end() *ownInputRecord {
 // failure after the focus already moved.
 func heldFailure(req hostRequest, g *inputGuard, err error, code string) hostResponse {
 	changed := g != nil && g.hasChanged()
+	if g != nil && isUserActive(err) {
+		if _, ok := g.detector.(*personInputHook); ok {
+			err = userActive("%s (%s)", err.Error(), describePersonEvents())
+		}
+	}
 	if isUserActive(err) {
 		if !changed {
 			return failure(req.ID, userActiveCode, err.Error())

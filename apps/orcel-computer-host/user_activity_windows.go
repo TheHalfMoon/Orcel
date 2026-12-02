@@ -19,6 +19,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"runtime"
 	"sync"
@@ -118,6 +119,10 @@ type personInputHook struct {
 
 var (
 	personEvents   atomic.Uint64
+	// personKinds splits personEvents into four counts, for the hold
+	// message only: keyboard or mouse, and not injected or injected
+	// without Orcel's marker. Nothing else about an event is kept.
+	personKinds [4]atomic.Uint64
 	hookRunning    atomic.Bool
 	hookCallbacks  sync.Once
 	keyboardHookCB uintptr
@@ -125,12 +130,29 @@ var (
 	hookMu         sync.Mutex
 )
 
+// countPersonEvent counts one of the person's events. base is 0 for the
+// keyboard hook and 2 for the mouse hook.
+func countPersonEvent(base int, injected bool) {
+	personEvents.Add(1)
+	if injected {
+		base++
+	}
+	personKinds[base].Add(1)
+}
+
+// describePersonEvents is the four counts, for a hold message.
+func describePersonEvents() string {
+	return fmt.Sprintf("input hook counts: keyboard %d not injected, %d injected by another program; mouse %d not injected, %d injected by another program",
+		personKinds[0].Load(), personKinds[1].Load(), personKinds[2].Load(), personKinds[3].Load())
+}
+
 func makeHookCallbacks() {
 	keyboardHookCB = windows.NewCallback(func(code, wParam, lParam uintptr) uintptr {
 		if int32(code) == hcAction && lParam != 0 {
 			event := *(**kbdLLHookStruct)(unsafe.Pointer(&lParam))
-			if isPersonEvent(event.flags&llkhfInjected != 0, event.dwExtraInfo, orcelInputMarker) {
-				personEvents.Add(1)
+			injected := event.flags&llkhfInjected != 0
+			if isPersonEvent(injected, event.dwExtraInfo, orcelInputMarker) {
+				countPersonEvent(0, injected)
 			}
 		}
 		next, _, _ := procCallNextHookEx.Call(0, code, wParam, lParam)
@@ -139,8 +161,9 @@ func makeHookCallbacks() {
 	mouseHookCB = windows.NewCallback(func(code, wParam, lParam uintptr) uintptr {
 		if int32(code) == hcAction && lParam != 0 {
 			event := *(**msLLHookStruct)(unsafe.Pointer(&lParam))
-			if isPersonEvent(event.flags&llmhfInjected != 0, event.dwExtraInfo, orcelInputMarker) {
-				personEvents.Add(1)
+			injected := event.flags&llmhfInjected != 0
+			if isPersonEvent(injected, event.dwExtraInfo, orcelInputMarker) {
+				countPersonEvent(2, injected)
 			}
 		}
 		next, _, _ := procCallNextHookEx.Call(0, code, wParam, lParam)
@@ -186,6 +209,9 @@ func startPersonInputHook() (*personInputHook, error) {
 		}
 		defer procUnhookWindowsHookEx.Call(mouse)
 		personEvents.Store(0)
+		for i := range personKinds {
+			personKinds[i].Store(0)
+		}
 		hookRunning.Store(true)
 		defer hookRunning.Store(false)
 		ready <- nil
