@@ -1127,9 +1127,12 @@ pub(crate) fn takes_authority_away(request: &RequestEnvelope) -> bool {
 /// Granting authority is not done here and stays refused without a
 /// record ([`audit_before_dispatch`]).
 ///
-/// Each record waits for the chain's lock at most 10 s from when it began,
-/// over every attempt it makes to take it, never behind a long line of
-/// ordinary records (`AuditLogger::taking_authority_away`). The caller
+/// The dispatch record waits for the chain's lock about 1 s at most
+/// (`LockWait::Brief`), still first whenever the lock is free; the outcome
+/// record at most 10 s (`AuditLogger::taking_authority_away`). Each bound
+/// is per record, over every attempt it makes to take the lock (an anchor
+/// marker the record makes due included), never behind a long line of
+/// ordinary records. The caller
 /// always gets the real result: a revoke that ran is never reported failed
 /// because a record was not written. What the chain did not take is kept
 /// in the plain log for later: `DISPATCHED_UNRECORDED` when the dispatch
@@ -1142,7 +1145,12 @@ pub(crate) fn run_taking_away(
     run: impl FnOnce(&RequestEnvelope) -> Result<Value, ProviderError>,
 ) -> ResponseEnvelope {
     let audit = audit.taking_authority_away();
-    let recorded = audit.record_dispatch(&request, policy_revision).is_ok();
+    // Record first, but wait for the chain only about a second: the revoke
+    // runs either way, so a longer wait would only delay it.
+    let recorded = audit
+        .waiting(orcel_audit::LockWait::Brief)
+        .record_dispatch(&request, policy_revision)
+        .is_ok();
     let result = run(&request);
     if !recorded {
         eprintln!(
@@ -1166,15 +1174,18 @@ pub(crate) fn run_taking_away(
 
 /// The response of an authority-reducing request (a revoke) that ran
 /// although its dispatch record could not be written: the plain log says
-/// `DISPATCHED_UNRECORDED` (the chain cannot take it), and the caller gets
-/// the real result, never an internal error for want of a record.
+/// `DISPATCHED_UNRECORDED`, synced to disk before the chain is tried
+/// again (about 1 s at most), and the caller gets the real result, never
+/// an internal error for want of a record.
 fn finish_unrecorded(
     audit: &AuditLogger,
     request: RequestEnvelope,
     policy_revision: &str,
     result: Result<Value, ProviderError>,
 ) -> ResponseEnvelope {
-    let _ = audit.record(&request, policy_revision, "DISPATCHED_UNRECORDED");
+    let _ = audit
+        .waiting(orcel_audit::LockWait::Brief)
+        .record_unrecorded_dispatch(&request, policy_revision, None);
     respond(request, policy_revision, result)
 }
 
@@ -2162,7 +2173,8 @@ mod tests {
     /// Review: with the audit chain held (busy), a workspace trust revoke, the
     /// emergency revoke (its first step: the epoch, and every browser session
     /// ended) and a lease revoke each still take effect through
-    /// `run_taking_away`, give the caller their real result, and are noted
+    /// `run_taking_away` within a few seconds (their dispatch records wait
+    /// about a second), give the caller their real result, and are noted
     /// `DISPATCHED_UNRECORDED` in the plain log.
     #[test]
     fn take_aways_take_effect_while_the_audit_chain_is_busy() {
@@ -2234,6 +2246,7 @@ mod tests {
             .expect("first record");
         let held = orcel_audit::prepare_reset(audit.chain().path(), orcel_audit::ORCELD_LOG)
             .expect("hold the chain");
+        let began = std::time::Instant::now();
         let emergency = {
             let audit = audit.clone();
             let request = shaped("emergency", "trust.revoke_emergency", "revoke");
@@ -2279,6 +2292,7 @@ mod tests {
         );
         let (emergency, ended) = emergency.join().expect("the emergency revoke panicked");
         let (lease, revoked) = lease.join().expect("the lease revoke panicked");
+        let took = began.elapsed();
         drop(held);
         let plain_text = fs::read_to_string(&plain).expect("plain log");
         let still_trusted = trust_store.get("default").trusted;
@@ -2300,6 +2314,12 @@ mod tests {
         assert_eq!(ended, vec![browser_broker::EndReason::EmergencyStop]);
         assert!(lease.error.is_none(), "{:?}", lease.error);
         assert!(revoked, "the lease revoke did not run");
+        // Each dispatch record and each retry waits about a second at most,
+        // not the 10 s an outcome record may wait.
+        assert!(
+            took < std::time::Duration::from_secs(8),
+            "the take-aways took {took:?} with the chain busy"
+        );
         for id in ["trust", "emergency", "lease"] {
             let noted = format!("\"request_id\":\"{id}\"");
             assert!(

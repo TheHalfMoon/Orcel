@@ -6,7 +6,7 @@ use crate::anchor::{AnchorOutcome, Anchorer, UNANCHORED_NOTE};
 use crate::chain::forced::{self, Collisions, Fault};
 use crate::chain::{
     chain_error_in, move_aside, patience_ends, waiting_for_turn, ChainError, ChainErrorText,
-    ChainLink, ChainWriter, EventDraft, FairTurn, LockWait, ASIDE_ATTEMPTS, LOCK_WAIT,
+    ChainLink, ChainWriter, EventDraft, FairTurn, LockWait, ASIDE_ATTEMPTS, BRIEF_WAIT, LOCK_WAIT,
     LOCK_WAIT_MOST, MAX_EVENT_BYTES,
 };
 use crate::verify::{verify_file, verify_with_anchors, Verdict};
@@ -4755,6 +4755,12 @@ fn chain_a_writer_waits_while_the_line_moves_but_not_past_the_most() {
         patience_ends(started, Some(started + 7 * second), LOCK_WAIT),
         started + LOCK_WAIT
     );
+    // Its dispatch record waits about a second at most.
+    assert_eq!(
+        patience_ends(started, Some(started + second / 2), BRIEF_WAIT),
+        started + BRIEF_WAIT
+    );
+    assert!(BRIEF_WAIT <= second);
 }
 
 /// Many writers of one chain in this process, lined up for its lock on a

@@ -992,11 +992,21 @@ fn audit_stop(
         Some(outcome) => {
             audit.record_with_caller(&request, &shared.facts.policy_revision, outcome, &caller)
         }
-        None => audit.record_dispatch_with_caller(
-            &request,
-            &shared.facts.policy_revision,
-            Some(&caller),
-        ),
+        // The dispatch record waits for the chain about a second at most:
+        // the stop runs either way. When it is not written, the plain log
+        // says `DISPATCHED_UNRECORDED` (synced to disk), as for a revoke.
+        None => {
+            let brief = audit.waiting(orcel_audit::LockWait::Brief);
+            brief
+                .record_dispatch_with_caller(&request, &shared.facts.policy_revision, Some(&caller))
+                .inspect_err(|_| {
+                    let _ = brief.record_unrecorded_dispatch(
+                        &request,
+                        &shared.facts.policy_revision,
+                        Some(&caller),
+                    );
+                })
+        }
     };
     if let Err(failure) = written {
         eprintln!("orceld app api: task.stop audit write failed: {failure}");

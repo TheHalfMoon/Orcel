@@ -196,10 +196,38 @@ impl AuditLogger {
     /// not written is the caller's to decide (orceld runs every one).
     #[must_use]
     pub fn taking_authority_away(&self) -> Self {
+        self.waiting(LockWait::Prompt)
+    }
+
+    /// This logger, its chain records waiting for the chain's lock as
+    /// `wait` says (per record, over every time it takes the lock).
+    #[must_use]
+    pub fn waiting(&self, wait: LockWait) -> Self {
         Self {
-            wait: LockWait::Prompt,
+            wait,
             ..self.clone()
         }
+    }
+
+    /// Notes that `request`, which only takes authority away, ran or runs
+    /// without its dispatch record in the chain: the plain line
+    /// `DISPATCHED_UNRECORDED` first, synced to disk so that it outlives a
+    /// crash, then the same record in the chain, waiting as this logger
+    /// does. An error says what could not be written.
+    pub fn record_unrecorded_dispatch(
+        &self,
+        request: &RequestEnvelope,
+        policy_revision: &str,
+        caller: Option<&AuditCaller>,
+    ) -> io::Result<()> {
+        let event = self.event(request, policy_revision, "DISPATCHED_UNRECORDED", caller);
+        let noted = self.write_plain(&event, true);
+        let chained = self
+            .chain
+            .append_waiting(chain_draft(&event, request, caller, false), self.wait)
+            .map(|_| ())
+            .map_err(io::Error::from);
+        noted.and(chained)
     }
 
     /// The hash chain every record is written to first.
@@ -303,7 +331,15 @@ impl AuditLogger {
         let chained = self
             .chain
             .append_waiting(chain_draft(event, request, caller, false), self.wait);
+        let written = self.write_plain(event, false);
+        // A record the chain refused is a failed record, even when the plain
+        // line was written.
+        chained.map_err(io::Error::from)?;
+        written
+    }
 
+    /// Writes `event`'s plain line; `durable` syncs it to disk.
+    fn write_plain(&self, event: &AuditEvent<'_>, durable: bool) -> io::Result<()> {
         // One whole line in one write. Several orcelds (one per client session) append to the
         // same log, and an append-mode write lands at the end in one piece; written in parts, as
         // `to_writer` does, two records could interleave.
@@ -315,16 +351,19 @@ impl AuditLogger {
         };
         serde_json::to_writer(&mut line, event)?;
         line.push(b'\n');
-        let written = open_options()
-            .open(&self.path)
-            .and_then(|mut file| file.write_all(&line).and_then(|()| file.flush()));
+        let written = open_options().open(&self.path).and_then(|mut file| {
+            file.write_all(&line).and_then(|()| {
+                if durable {
+                    file.sync_data()
+                } else {
+                    file.flush()
+                }
+            })
+        });
         if written.is_err() {
             // A failed write may have left part of the line.
             self.check_tail.store(true, Ordering::Release);
         }
-        // A record the chain refused is a failed record, even when the plain
-        // line was written.
-        chained.map_err(io::Error::from)?;
         written
     }
 }

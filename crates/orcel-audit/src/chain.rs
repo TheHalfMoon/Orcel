@@ -121,11 +121,16 @@ pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// How long an append waits for the lock at most, also while writers ahead
 /// of it in this process keep letting go of it (a slow disk, a long line).
 pub(crate) const LOCK_WAIT_MOST: Duration = Duration::from_secs(60);
+/// How long the dispatch record of something that takes authority away
+/// waits for the lock at most ([`LockWait::Brief`]).
+pub(crate) const BRIEF_WAIT: Duration = Duration::from_secs(1);
 
 /// How long one record waits for the chain's lock at most, over every
 /// attempt it makes to take it (an append takes the lock two or three
 /// times: the opening check, the record, an anchor when one is due), all
-/// counted from when the record began.
+/// counted from when the record began. An anchor marker that a record
+/// makes due is written within the same record's wait: for a record that
+/// takes authority away, within what is left of its short wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockWait {
     /// While the line of writers in this process keeps moving, up to
@@ -136,6 +141,11 @@ pub enum LockWait {
     /// record of something that takes authority away (a revoke, a task
     /// stop), which must not wait long behind ordinary records.
     Prompt,
+    /// [`BRIEF_WAIT`] (1 s) from when it began: the dispatch record of
+    /// something that takes authority away and runs whether or not it is
+    /// recorded, so that a busy chain delays it by about a second at most.
+    /// It is still written first whenever the lock is free.
+    Brief,
 }
 
 impl LockWait {
@@ -143,6 +153,7 @@ impl LockWait {
         match self {
             Self::Patient => LOCK_WAIT_MOST,
             Self::Prompt => LOCK_WAIT,
+            Self::Brief => BRIEF_WAIT,
         }
     }
 }
@@ -1743,7 +1754,8 @@ impl ChainWriter {
     }
 
     /// [`Self::append`], waiting for the chain's lock as `wait` says, over
-    /// every attempt this record makes to take it, from now.
+    /// every attempt this record makes to take it, from now: an anchor
+    /// marker it makes due gets only what is left of that wait.
     pub fn append_waiting(
         &self,
         draft: EventDraft,

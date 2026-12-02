@@ -721,14 +721,17 @@ mod tests {
         }
     }
 
-    /// The code of the function `name` in `source` (comments left out), up
-    /// to the first line that closes a top-level item.
+    /// The code of the function `name` in `source` (comments left out, CRLF
+    /// read as LF), up to the first line that closes a top-level item.
     fn code_of(source: &str, name: &str) -> String {
+        let source = source.replace("\r\n", "\n");
         let start = source
             .find(&format!("fn {name}("))
             .unwrap_or_else(|| panic!("no fn {name}"));
         let rest = &source[start..];
-        let end = rest.find("\n}\n").unwrap_or(rest.len());
+        let end = rest
+            .find("\n}\n")
+            .unwrap_or_else(|| panic!("fn {name} has no end"));
         rest[..end]
             .lines()
             .map(|line| line.split("//").next().unwrap_or_default())
@@ -737,21 +740,48 @@ mod tests {
     }
 
     /// Review: every request that only takes authority away runs through
-    /// `run_taking_away`, whose records use the short wait, and the app
-    /// API's `task.stop` records with the short wait too. Taking either
-    /// away fails here.
+    /// `run_taking_away`, whose records use the short waits, before any
+    /// `audit_before_dispatch` that would refuse it; and the app API's
+    /// `task.stop` records with the short waits too. Taking any of that away
+    /// fails here.
     #[test]
     fn audit_chain_take_aways_are_wired_to_the_short_wait() {
         let main = include_str!("sg000039_main.rs");
         let app = include_str!("app_api.rs");
-        assert!(code_of(main, "run_taking_away").contains(".taking_authority_away()"));
-        assert!(code_of(app, "audit_stop").contains(".taking_authority_away()"));
-        for handler in ["handle_browser_lease", "handle_envelope", "handle_request"] {
+        let run = code_of(main, "run_taking_away");
+        assert!(run.contains(".taking_authority_away()"), "{run}");
+        assert!(run.contains("LockWait::Brief"), "{run}");
+        let stop = code_of(app, "audit_stop");
+        assert!(stop.contains(".taking_authority_away()"), "{stop}");
+        assert!(stop.contains("LockWait::Brief"), "{stop}");
+        assert!(stop.contains(".record_unrecorded_dispatch("), "{stop}");
+        // In `handle_envelope` the take-away is remote lease management; what
+        // comes before it serves other capabilities.
+        for (handler, from) in [
+            ("handle_browser_lease", ""),
+            (
+                "handle_envelope",
+                "if remote_lease::is_lease_management(&request.capability) {",
+            ),
+            ("handle_request", ""),
+        ] {
             let code = code_of(main, handler);
+            let at = code
+                .find(from)
+                .unwrap_or_else(|| panic!("{handler}: no {from}"));
+            let section = &code[at..];
+            let routed = section
+                .find("if takes_authority_away(&request) {")
+                .unwrap_or_else(|| panic!("{handler} does not route its revokes"));
+            let run = section
+                .find("run_taking_away(")
+                .unwrap_or_else(|| panic!("{handler} does not call run_taking_away"));
+            let refused = section
+                .find("audit_before_dispatch(")
+                .unwrap_or(section.len());
             assert!(
-                code.contains("if takes_authority_away(&request) {")
-                    && code.contains("run_taking_away("),
-                "{handler} does not run its revokes through run_taking_away"
+                routed < run && run < refused,
+                "{handler}: a revoke could reach audit_before_dispatch first"
             );
         }
     }
