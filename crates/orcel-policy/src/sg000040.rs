@@ -5,10 +5,13 @@ pub mod full_control_store;
 pub mod live_browser;
 pub mod protected_state;
 pub mod remote_session;
+#[cfg(test)]
+mod remote_session_race_tests;
 pub mod report;
 #[path = "sg000039.rs"]
 mod sg000039_legacy;
 pub mod shell_session;
+mod store_lock;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]

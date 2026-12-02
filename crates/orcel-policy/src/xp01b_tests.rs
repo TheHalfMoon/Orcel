@@ -337,6 +337,10 @@ impl Drop for LegacySeed {
     fn drop(&mut self) {
         if self.created_file {
             let _ = std::fs::remove_file(&self.file);
+            // A store's writer leaves its lock file beside it.
+            let mut lock = self.file.clone().into_os_string();
+            lock.push(".lock");
+            let _ = std::fs::remove_file(lock);
         }
         if self.created_dir {
             if let Some(dir) = self.file.parent() {

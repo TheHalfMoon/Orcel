@@ -8,9 +8,9 @@
 use orcel_approval::{ApprovalBroker, ApprovalPrompt, ConsumeExpectation};
 use orcel_contracts::{FailureCode, RemoteContext, RequestEnvelope};
 use orcel_policy::remote_session::{
-    self, build_lease, check_remote_dispatch, lease_request_digest, load_leases, pin_connection,
-    revoke_leases, save_leases, upsert_lease, GateEnvironment, LeaseRequest, ReadMode,
-    WorkstationState,
+    self, build_lease, check_remote_dispatch, create_lease_in_store, lease_request_digest,
+    load_leases, pin_in_store, revocation_mark, revoke_in_store, GateEnvironment, LeaseRequest,
+    ReadMode, WorkstationState,
 };
 use orcel_policy::{PolicyError, POLICY_REVISION};
 use orcel_provider_fs::ProviderError;
@@ -237,9 +237,8 @@ pub fn dispatch_lease_management(
                     ))
                 }
             };
-            let leases = load_leases(ctx.lease_path);
-            let (next, revoked) = revoke_leases(&leases, target.as_deref(), (ctx.now_ms)());
-            save_leases(ctx.lease_path, &next).map_err(provider_error)?;
+            let revoked = revoke_in_store(ctx.lease_path, target.as_deref(), (ctx.now_ms)())
+                .map_err(provider_error)?;
             Ok(json!({ "revoked": revoked }))
         }
         ("remote.lease.status", "get") => {
@@ -289,6 +288,9 @@ fn create_lease(
     let candidate =
         build_lease(&lease_request, lease_id, &env, &ctx.workspaces.ids).map_err(provider_error)?;
     let digest = lease_request_digest(&lease_request, POLICY_REVISION);
+    // Read before the prompt: a revoke written while it is open refuses this
+    // lease when it is stored, so revocation always wins.
+    let approved_at = revocation_mark(ctx.lease_path);
     let prompt = ApprovalPrompt::new_strong(
         request.workspace_id.clone(),
         POLICY_REVISION,
@@ -339,9 +341,8 @@ fn create_lease(
             "workspace trust or workstation state changed during approval; lease creation fails closed",
         ));
     }
-    let leases = load_leases(ctx.lease_path);
-    let next = upsert_lease(&leases, lease.clone(), env.now_ms).map_err(provider_error)?;
-    save_leases(ctx.lease_path, &next).map_err(provider_error)?;
+    create_lease_in_store(ctx.lease_path, lease.clone(), env.now_ms, &approved_at)
+        .map_err(provider_error)?;
     Ok(lease_summary(&lease, env.now_ms))
 }
 
@@ -387,11 +388,21 @@ pub fn gate_remote(
     };
     let grant = check_remote_dispatch(&leases, request, remote, &env).map_err(provider_error)?;
     if let Some(connection) = &grant.pin_connection {
-        let pinned = pin_connection(&leases, &remote.remote_connection_id, connection);
-        save_leases(ctx.lease_path, &pinned).map_err(|_| {
+        // Pinned under the store's lock, after checking the lease again as it
+        // is now: a revoke since the check above is never undone.
+        pin_in_store(
+            ctx.lease_path,
+            &remote.remote_connection_id,
+            connection,
+            |current| check_remote_dispatch(current, request, remote, &env).map(|_| ()),
+        )
+        .map_err(|error| {
             ProviderError::new(
                 FailureCode::RemoteSessionInactive,
-                "the remote-session lease could not record its connection; failing closed",
+                format!(
+                    "the remote-session lease could not record its connection; failing closed: {}",
+                    error.message
+                ),
             )
         })?;
     }
@@ -493,10 +504,7 @@ pub fn authorize_enrollment(
 
 /// Emergency revoke invalidates every remote-session lease immediately.
 pub fn revoke_all(lease_path: &Path, now_ms: u64) -> Result<usize, ProviderError> {
-    let leases = load_leases(lease_path);
-    let (next, revoked) = revoke_leases(&leases, None, now_ms);
-    save_leases(lease_path, &next).map_err(provider_error)?;
-    Ok(revoked)
+    revoke_in_store(lease_path, None, now_ms).map_err(provider_error)
 }
 
 #[cfg(test)]
@@ -828,6 +836,72 @@ mod tests {
             gate_remote(ctx, &soft, &trust, &read_request(), &remote())
         }));
         let _ = std::fs::remove_dir_all(&fixture.dir);
+    }
+
+    /// A broker whose approval prompt is answered only after an emergency
+    /// revoke was written: the person approves a lease that a revoke made
+    /// while the prompt was open has already ended.
+    struct RevokedWhilePrompting<'a, B> {
+        inner: B,
+        lease_path: &'a Path,
+    }
+
+    impl<B: ApprovalBroker> ApprovalBroker for RevokedWhilePrompting<'_, B> {
+        fn request_token(
+            &self,
+            prompt: &ApprovalPrompt,
+        ) -> Result<orcel_approval::ApprovedToken, orcel_approval::ApprovalError> {
+            revoke_all(self.lease_path, T0).expect("revoke while the prompt is open");
+            self.inner.request_token(prompt)
+        }
+
+        fn consume(
+            &self,
+            token: &orcel_approval::ApprovedToken,
+            expected: &ConsumeExpectation,
+            now_ms: u64,
+        ) -> Result<(), orcel_approval::ApprovalError> {
+            self.inner.consume(token, expected, now_ms)
+        }
+    }
+
+    #[test]
+    fn a_revoke_while_the_creation_prompt_is_open_wins_over_the_creation() {
+        for renewal in [false, true] {
+            let (fixture, trust) = if renewal {
+                created_fixture("revoked-renewal")
+            } else {
+                let fixture = Fixture::new("revoked-create");
+                let trust = trusted_store(&fixture.dir);
+                (fixture, trust)
+            };
+            let broker = RevokedWhilePrompting {
+                inner: strong_broker(&fixture, TestPresenceVerifier::verified()),
+                lease_path: &fixture.lease_path,
+            };
+            let error = with_ctx(&fixture, |ctx| {
+                dispatch_lease_management(ctx, &broker, &trust, &create_request())
+            })
+            .expect_err("a revoke during the approval refuses the creation");
+            assert_eq!(error.code, FailureCode::TargetStale, "{}", error.message);
+            assert!(
+                load_leases(&fixture.lease_path)
+                    .iter()
+                    .all(|lease| lease.revoked),
+                "no live lease is left after the revoke"
+            );
+            let soft = FixedApprovalBroker(ApprovalDecision::Approved);
+            assert_inactive(with_ctx(&fixture, |ctx| {
+                gate_remote(ctx, &soft, &trust, &read_request(), &remote())
+            }));
+            // Asking again after the revoke creates the lease.
+            let again = strong_broker(&fixture, TestPresenceVerifier::verified());
+            with_ctx(&fixture, |ctx| {
+                dispatch_lease_management(ctx, &again, &trust, &create_request())
+            })
+            .expect("a creation approved after the revoke is stored");
+            let _ = std::fs::remove_dir_all(&fixture.dir);
+        }
     }
 
     #[test]

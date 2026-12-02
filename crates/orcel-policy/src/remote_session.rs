@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::PolicyError;
 
@@ -671,15 +672,170 @@ pub fn lease_request_digest(request: &LeaseRequest, policy_revision: &str) -> St
 struct StoredLeases {
     schema: String,
     leases: Vec<RemoteSessionLease>,
+    /// A fresh token written by every revoke (see [`RevocationMark`]). A store
+    /// no revoke has written yet has none, as stores written before it did.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    revocation: String,
     checksum: String,
 }
 
-fn leases_checksum(leases: &[RemoteSessionLease]) -> String {
+fn leases_checksum(leases: &[RemoteSessionLease], revocation: &str) -> String {
     let body = serde_json::to_vec(leases).unwrap_or_default();
     let mut hasher = Sha256::new();
     hasher.update(LEASE_STORE_SCHEMA.as_bytes());
     hasher.update(&body);
+    if !revocation.is_empty() {
+        hasher.update(b"\nrevocation\n");
+        hasher.update(revocation.as_bytes());
+    }
     hex_lower(&hasher.finalize())
+}
+
+/// How long a change to the lease store waits for another change to finish.
+/// After that it is refused as busy, with nothing changed; it never writes
+/// without the lock.
+pub const LEASE_STORE_LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// Which revoke a lease creation was approved after. `orceld` reads it before
+/// it asks for the STRONG approval, and the creation is refused if any revoke
+/// was written since, so a revoke made while the approval prompt was open
+/// always wins over the lease being approved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevocationMark(String);
+
+/// What the store holds, read without its lock.
+struct StoreState {
+    leases: Vec<RemoteSessionLease>,
+    revocation: String,
+}
+
+/// For reading without the lock (dispatch and the revocation mark). A missing
+/// store has no leases and no revoke yet. An unreadable, corrupt or tampered
+/// one has no leases, and a mark of its bytes, so a revoke or a rewrite since
+/// is still seen. Changes never use this; they use [`read_state_for_change`].
+fn read_state(path: &Path) -> StoreState {
+    let empty = |revocation: String| StoreState {
+        leases: Vec::new(),
+        revocation,
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return empty(String::new()),
+        Err(error) => return empty(format!("unreadable:{}", error.kind())),
+    };
+    let unreadable = || format!("unreadable:{}", hex_lower(&Sha256::digest(&bytes)));
+    let Ok(stored) = serde_json::from_slice::<StoredLeases>(&bytes) else {
+        return empty(unreadable());
+    };
+    if stored.schema != LEASE_STORE_SCHEMA
+        || stored.checksum != leases_checksum(&stored.leases, &stored.revocation)
+        || stored.leases.len() > MAX_LEASES
+    {
+        return empty(unreadable());
+    }
+    StoreState {
+        leases: stored.leases,
+        revocation: stored.revocation,
+    }
+}
+
+/// The store as a change must see it, read with its lock held. A missing
+/// store is empty. Any other read error, and a corrupt, tampered or
+/// oversized store, refuses the change with `INTERNAL_ERROR` and nothing is
+/// written, so a transient or partial read never saves an empty list over
+/// leases it could not see. Dispatch still fails closed meanwhile:
+/// [`load_leases`] reads such a store as having no leases.
+fn read_state_for_change(path: &Path) -> Result<StoreState, PolicyError> {
+    let refused = |why: String| {
+        internal(format!(
+            "the remote-session lease store {why}; nothing was changed. Until it is readable no remote request is allowed; remove remote_leases.json to start again with no leases"
+        ))
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(StoreState {
+                leases: Vec::new(),
+                revocation: String::new(),
+            })
+        }
+        Err(error) => return Err(refused(format!("could not be read ({error})"))),
+    };
+    let stored = serde_json::from_slice::<StoredLeases>(&bytes)
+        .map_err(|error| refused(format!("is not a lease store ({error})")))?;
+    if stored.schema != LEASE_STORE_SCHEMA {
+        return Err(refused(format!("has schema {}", stored.schema)));
+    }
+    if stored.checksum != leases_checksum(&stored.leases, &stored.revocation) {
+        return Err(refused("fails its checksum".into()));
+    }
+    if stored.leases.len() > MAX_LEASES {
+        return Err(refused(format!("holds {} leases", stored.leases.len())));
+    }
+    Ok(StoreState {
+        leases: stored.leases,
+        revocation: stored.revocation,
+    })
+}
+
+fn internal(message: String) -> PolicyError {
+    PolicyError {
+        code: FailureCode::InternalError,
+        message,
+    }
+}
+
+/// Atomically replaces the store: a fresh temp file beside it, then a rename.
+/// Only [`change_store`] calls it, with the store's lock held.
+fn write_state(path: &Path, state: &StoreState) -> Result<(), PolicyError> {
+    if state.leases.len() > MAX_LEASES {
+        return Err(invalid("too many remote-session leases"));
+    }
+    let stored = StoredLeases {
+        schema: LEASE_STORE_SCHEMA.into(),
+        leases: state.leases.clone(),
+        revocation: state.revocation.clone(),
+        checksum: leases_checksum(&state.leases, &state.revocation),
+    };
+    let bytes = serde_json::to_vec_pretty(&stored)
+        .map_err(|error| invalid(format!("serialize lease store: {error}")))?;
+    files::write_private_atomic(path, &bytes)
+        .map_err(|error| internal(format!("write lease store: {error}")))
+}
+
+/// One read-modify-write of the store under its lock (`<store>.lock`, shared
+/// by every `orceld` and CLI process of the user). `change` sees the store as
+/// it is now, never an earlier copy, so no other change is lost. When the
+/// lock is not free within [`LEASE_STORE_LOCK_WAIT`] the change is refused
+/// with `PROVIDER_UNAVAILABLE` and nothing is written. When the store can't
+/// be read whole (see [`read_state_for_change`]) the change is refused with
+/// `INTERNAL_ERROR` and the store is left as it is.
+fn change_store<T>(
+    path: &Path,
+    change: impl FnOnce(&mut StoreState) -> Result<T, PolicyError>,
+) -> Result<T, PolicyError> {
+    if path.file_name().is_none() {
+        return Err(internal("lease store path has no file name".into()));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| internal(format!("create lease store directory: {error}")))?;
+    }
+    let _lock = crate::store_lock::lock_beside(path, LEASE_STORE_LOCK_WAIT).map_err(|error| {
+        match error {
+            crate::store_lock::StoreLockError::Busy => PolicyError {
+                code: FailureCode::ProviderUnavailable,
+                message: "the remote-session lease store is busy with another change; nothing was changed, try again".into(),
+            },
+            crate::store_lock::StoreLockError::Io(error) => {
+                internal(format!("lock the remote-session lease store: {error}"))
+            }
+        }
+    })?;
+    let mut state = read_state_for_change(path)?;
+    let result = change(&mut state)?;
+    write_state(path, &state)?;
+    Ok(result)
 }
 
 /// Protected lease store location: `ORCEL_REMOTE_LEASE_PATH`, else
@@ -707,46 +863,98 @@ pub fn default_lease_store_path_from(
 /// Load the lease store. A missing, unreadable, corrupt, or tampered store
 /// yields no leases, so every remote request fails closed.
 pub fn load_leases(path: &Path) -> Vec<RemoteSessionLease> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
-    let Ok(stored) = serde_json::from_slice::<StoredLeases>(&bytes) else {
-        return Vec::new();
-    };
-    if stored.schema != LEASE_STORE_SCHEMA
-        || stored.checksum != leases_checksum(&stored.leases)
-        || stored.leases.len() > MAX_LEASES
-    {
-        return Vec::new();
-    }
-    stored.leases
+    read_state(path).leases
 }
 
-/// Atomically replace the lease store.
+/// The store's [`RevocationMark`] now. Read it before asking for a lease's
+/// approval and pass it to [`create_lease_in_store`].
+pub fn revocation_mark(path: &Path) -> RevocationMark {
+    RevocationMark(read_state(path).revocation)
+}
+
+/// The store's leases, or why the file is not a whole, well-formed store.
+#[cfg(test)]
+pub(crate) fn read_store_strictly(path: &Path) -> Result<Vec<RemoteSessionLease>, String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("read: {error}"))?;
+    let stored = serde_json::from_slice::<StoredLeases>(&bytes)
+        .map_err(|error| format!("parse: {error}"))?;
+    if stored.schema != LEASE_STORE_SCHEMA {
+        return Err(format!("schema {}", stored.schema));
+    }
+    if stored.checksum != leases_checksum(&stored.leases, &stored.revocation) {
+        return Err("checksum does not match".into());
+    }
+    if stored.leases.len() > MAX_LEASES {
+        return Err(format!("{} leases", stored.leases.len()));
+    }
+    Ok(stored.leases)
+}
+
+/// Replace the store's leases, under its lock. The revocation mark is kept.
 pub fn save_leases(path: &Path, leases: &[RemoteSessionLease]) -> Result<(), PolicyError> {
     if leases.len() > MAX_LEASES {
         return Err(invalid("too many remote-session leases"));
     }
-    let stored = StoredLeases {
-        schema: LEASE_STORE_SCHEMA.into(),
-        leases: leases.to_vec(),
-        checksum: leases_checksum(leases),
-    };
-    let bytes = serde_json::to_vec_pretty(&stored)
-        .map_err(|error| invalid(format!("serialize lease store: {error}")))?;
-    let internal = |message: String| PolicyError {
-        code: FailureCode::InternalError,
-        message,
-    };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| internal(format!("create lease store directory: {error}")))?;
-    }
-    if path.file_name().is_none() {
-        return Err(internal("lease store path has no file name".into()));
-    }
-    files::write_private_atomic(path, &bytes)
-        .map_err(|error| internal(format!("write lease store: {error}")))
+    change_store(path, |state| {
+        state.leases = leases.to_vec();
+        Ok(())
+    })
+}
+
+/// Store a new lease (or the replacement for its remote connection), under the
+/// store's lock. Refused with `TARGET_STALE`, storing nothing, when a revoke
+/// was written after `approved_at` was read: revocation always wins over a
+/// creation or renewal that was approved meanwhile.
+pub fn create_lease_in_store(
+    path: &Path,
+    lease: RemoteSessionLease,
+    now_ms: u64,
+    approved_at: &RevocationMark,
+) -> Result<(), PolicyError> {
+    change_store(path, |state| {
+        if state.revocation != approved_at.0 {
+            return Err(PolicyError {
+                code: FailureCode::TargetStale,
+                message: "remote-session leases were revoked while this lease was being approved; nothing was created, ask again".into(),
+            });
+        }
+        state.leases = upsert_lease(&state.leases, lease, now_ms)?;
+        Ok(())
+    })
+}
+
+/// Revoke the lease for one remote connection, or every lease when `None`,
+/// under the store's lock, and write a new revocation mark (even when nothing
+/// was live), so a creation approved meanwhile is refused. Returns how many
+/// live leases it ended.
+pub fn revoke_in_store(
+    path: &Path,
+    remote_connection_id: Option<&str>,
+    now_ms: u64,
+) -> Result<usize, PolicyError> {
+    change_store(path, |state| {
+        let (next, count) = revoke_leases(&state.leases, remote_connection_id, now_ms);
+        state.leases = next;
+        state.revocation = files::unique_token();
+        Ok(count)
+    })
+}
+
+/// Pin `connection_id` on the lease for `remote_connection_id`, under the
+/// store's lock. `still_permitted` sees the leases as they are now and must
+/// accept them, so a lease revoked since the caller's check is never pinned
+/// or brought back.
+pub fn pin_in_store(
+    path: &Path,
+    remote_connection_id: &str,
+    connection_id: &str,
+    still_permitted: impl FnOnce(&[RemoteSessionLease]) -> Result<(), PolicyError>,
+) -> Result<(), PolicyError> {
+    change_store(path, |state| {
+        still_permitted(&state.leases)?;
+        state.leases = pin_connection(&state.leases, remote_connection_id, connection_id);
+        Ok(())
+    })
 }
 
 /// Insert or replace the lease for one remote connection, pruning expired
@@ -1345,7 +1553,67 @@ pub(crate) mod tests {
         );
         std::fs::write(&path, b"{not json").unwrap();
         assert!(load_leases(&path).is_empty());
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // The store and its lock; no temp file is left behind.
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["remote_leases.json", "remote_leases.json.lock"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_is_never_written_over() {
+        let dir =
+            std::env::temp_dir().join(format!("orcel-lease-unreadable-{}", files::unique_token()));
+        let path = dir.join("remote_leases.json");
+        save_leases(&path, &[lease()]).unwrap();
+        let mark = revocation_mark(&path);
+        let refused = |result: Result<(), PolicyError>, what: &str| {
+            let error = result.expect_err(what);
+            assert_eq!(error.code, FailureCode::InternalError, "{what}");
+        };
+        // Corrupt, and a valid store whose checksum no longer matches.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let tampered = text.replace("\"orcel.write\"", "\"orcel.execute\"");
+        assert_ne!(text, tampered);
+        for bytes in [b"{not json".to_vec(), tampered.into_bytes()] {
+            std::fs::write(&path, &bytes).unwrap();
+            refused(
+                revoke_in_store(&path, None, NOW).map(drop),
+                "a revoke of every lease",
+            );
+            refused(
+                revoke_in_store(&path, Some("rc-1"), NOW).map(drop),
+                "a revoke of one lease",
+            );
+            refused(
+                create_lease_in_store(&path, lease(), NOW, &mark),
+                "a creation",
+            );
+            refused(
+                pin_in_store(&path, &lease().remote_connection_id, "cn-1", |_| Ok(())),
+                "a pin",
+            );
+            refused(save_leases(&path, &[]), "a save");
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                bytes,
+                "the store was rewritten"
+            );
+            // Dispatch meanwhile sees no lease, so it fails closed.
+            assert!(load_leases(&path).is_empty());
+        }
+        // A read error other than not-found: the store's name is a folder.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        refused(
+            revoke_in_store(&path, None, NOW).map(drop),
+            "a revoke over an unreadable store",
+        );
+        assert!(path.is_dir(), "the unreadable store was replaced");
+        assert!(load_leases(&path).is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 
