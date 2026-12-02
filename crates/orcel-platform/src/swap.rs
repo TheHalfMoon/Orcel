@@ -14,12 +14,18 @@
 //! still change (its names, attributes, extended attributes, named streams,
 //! owner, group and DACL) is checked when it is made and again just before
 //! the rename; each check holds when it runs, and nothing else about it
-//! (its SACL, timestamps, object id) is checked. Opening a file can wait
-//! without limit on an opportunistic lock that another program running as
-//! the same user holds and never lets go, and so can linking, renaming or
-//! deleting it (the rename that puts the new file in place included). On
-//! Unix, where no elevated command does this, names are checked just before
-//! they are used. A process that writes to the
+//! (its SACL, timestamps, object id) is checked. On Windows, opening a file
+//! waits for another program to let go of an opportunistic lock on it, and
+//! so does renaming or deleting it (the rename that puts the new file in
+//! place included), and a program running as the same user can hold one
+//! without ever letting it go. Nothing here limits that wait: a caller that
+//! must not wait without limit calls these under
+//! [`crate::deadline::bounded`], which gives up what still waits at its
+//! deadline, as the audit chain does. A link is made through the old file's
+//! handle: while that is open, another program can hold only a lock that
+//! linking does not wait for (read, or read and handle caching, on the file
+//! or its folder). On Unix, where no elevated command does this, names are
+//! checked just before they are used. A process that writes to the
 //! directory without taking the lock can still interfere; what it puts at
 //! one of the names is neither copied nor linked nor deleted nor taken for
 //! the new file, but it can be replaced by it in the moment between the last

@@ -402,10 +402,13 @@ First try to keep the trail:
    moment it runs; nothing else about the file (its audit list, timestamps, object id) is checked. On a
    volume without hard links the old file is locked against writing from before it is copied until it is
    replaced, but its length can still be changed, and a program that mapped it for writing before can still
-   change it; the reset then finds the change and refuses. A program running as you can also make a writer,
-   the reset while it is made ready, the rename that ends it, or the deletes that take its names away
-   again after a failure, wait without limit, by holding an
-   opportunistic lock on the chain or its lock file and never letting it go; stop it to go on. The chain's lock stays held while the Orcel Authority box is
+   change it; the reset then finds the change and refuses. A program running as you can also hold an
+   opportunistic lock on the chain or its lock file and never let it go. Opening, renaming or deleting that
+   file then waits for it, but never for longer than about 10 seconds: a writer, the reset while it is made
+   ready, and the move aside give up with busy, having changed nothing, and so does the rename that ends the
+   reset. When the rename is given up, the names made ready are removed again; one whose delete still waits
+   stays, and the message names it with what to do, as above. Find and stop that program, then run the step
+   again. The chain's lock stays held while the Orcel Authority box is
    open (up to about 7 minutes), so an Orcel client still running waits about 10 seconds and then refuses
    with busy. That wait is bounded within one process too, so under heavy contention a writer queued behind
    others in the same orceld can also get busy. The lock belongs to the chain's path, so a writer refuses a
