@@ -586,7 +586,7 @@ pub(crate) fn git_candidates() -> Vec<PathBuf> {
 /// The Git program the git operations run: the provider's pinned program
 /// (`orcel_provider_git::git_program`), the one every Orcel Git command
 /// runs. A per-user install is never run, only refused by `run`.
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn git_program() -> Result<PathBuf, ProviderError> {
     orcel_provider_git::git_program()
         .map(Path::to_path_buf)

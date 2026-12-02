@@ -873,15 +873,16 @@ mod tests {
     }
     use std::fs;
 
-    /// The Windows help is byte for byte the text before macOS had its own (SHA-256 pinned),
-    /// and Linux keeps the Windows text with its own tunnel words.
+    /// The Windows help is byte for byte the text before macOS had its own (SHA-256 pinned;
+    /// re-pinned for the Git operation classes' line), and Linux keeps the Windows text with
+    /// its own tunnel words.
     #[test]
     fn the_windows_help_is_unchanged() {
         use orcel_lifecycle::per_os::Os;
         let windows = super::help_for(Os::Windows);
         assert_eq!(
             orcel_lifecycle::manifest::sha256_bytes(windows.as_bytes()),
-            "22a4f4d7a25273fbeeca55df128628daf090a14b9f350347def70151d0d83510"
+            "ca76d2d6eed4978aa622683659ca634db63b70f57c9989d05328d30352ff74b5"
         );
         assert_eq!(
             super::help_for(Os::Linux),
