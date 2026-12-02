@@ -1305,7 +1305,7 @@ mod tests {
             "b.txt filter=sample\n",
         )
         .unwrap();
-        git(&root, &["config", "filter.one.clean", &program]);
+        git(&root, &["config", "filter.sample.clean", &program]);
         fs::write(root.join("a.txt"), "two\n").unwrap();
         git(&root, &["add", "a.txt"]);
         // Positive control, then a fresh timestamp for the provider.
