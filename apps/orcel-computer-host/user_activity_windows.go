@@ -64,15 +64,26 @@ var orcelInputMarker = func() uintptr {
 	return value
 }()
 
+// The hook reads only an event's flags (injected or not) and dwExtraInfo
+// (Orcel's marker or not), and only counts. Which key, the scan code, the
+// pointer position and the wheel data are blank fields: they keep the C
+// layout and cannot be read, so nothing about what the person typed or
+// where they pointed is stored, logged or forwarded.
 type kbdLLHookStruct struct {
-	vkCode, scanCode, flags, time uint32
-	dwExtraInfo                   uintptr
+	_           uint32 // vkCode
+	_           uint32 // scanCode
+	flags       uint32
+	_           uint32 // time
+	dwExtraInfo uintptr
 }
 
 type msLLHookStruct struct {
-	ptX, ptY                int32
-	mouseData, flags, time uint32
-	dwExtraInfo             uintptr
+	_           int32  // pt.x
+	_           int32  // pt.y
+	_           uint32 // mouseData
+	flags       uint32
+	_           uint32 // time
+	dwExtraInfo uintptr
 }
 
 type winMsg struct {
