@@ -33,7 +33,7 @@
 
 use crate::actuation::{target_digest, ActuationTarget, ApprovalToken, FormInput, SupportedAction};
 use crate::confinement::AdmittedDestination;
-use crate::discovery::{discover_engine, SearchConfig};
+use crate::discovery::{select_worker_engine, EngineReport, SearchConfig};
 use crate::error::{HostError, UnavailableReason};
 use crate::observation::{DocumentIdentity, ObservationScope, ObservedNode, PageIdentity};
 use crate::proto::{decode_frame, write_frame};
@@ -422,6 +422,10 @@ pub enum WorkerHostReply {
     Opened {
         lifetime: String,
         pinned: String,
+        /// WPB-01a: the engine this lifetime runs on and any verified
+        /// engine passed over for it (kinds and versions, never a path).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine: Option<EngineReport>,
     },
     /// The host binding for the action, and where it goes (the URL a
     /// navigation or click opens, or the link a download reads), for the
@@ -1441,7 +1445,10 @@ fn open(
         None => None,
     };
     let pin = destination.pin();
-    let engine = discover_engine(&SearchConfig::production())?;
+    // WPB-01a: the first installed engine that verifies and that the worker
+    // is qualified on; any engine passed over is named in the reply.
+    let choice = select_worker_engine(&SearchConfig::production())?;
+    let (engine, engine_report) = (choice.engine, choice.report);
     // SG-000135 OB-04: a persistent Orcel-managed profile is used in place
     // (checked, never removed); otherwise a fresh ephemeral one.
     let (profile_dir, persistent) = match &args.persistent_profile {
@@ -1498,6 +1505,7 @@ fn open(
         WorkerHostReply::Opened {
             lifetime: nonce,
             pinned: pin.to_string(),
+            engine: Some(engine_report),
         },
     ))
 }

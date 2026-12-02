@@ -111,7 +111,10 @@ pub use crawl::{
     MAX_PATH_PATTERNS, MAX_PATH_PATTERN_BYTES, MAX_SITEMAPS, MAX_SKIPPED_REPORTED,
 };
 pub use crawl_scope::PatternKind;
-pub use discovery::{discover_engine, Engine, EngineKind, SearchConfig};
+pub use discovery::{
+    discover_engine, select_worker_engine, Engine, EngineChoice, EngineKind, EngineReport,
+    PassOverReason, PassedOver, SearchConfig,
+};
 pub use error::{DownloadFailure, HostError, UnavailableReason};
 pub use exposure::{
     is_admissible_live_shape, is_denied_shape, is_live_exposed, is_qualified_shape, profile_tools,

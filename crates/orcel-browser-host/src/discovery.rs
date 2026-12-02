@@ -8,6 +8,7 @@
 //! personal-browser fallback.
 
 use crate::error::{HostError, UnavailableReason};
+use serde::{Deserialize, Serialize};
 #[cfg(all(not(windows), not(target_os = "macos")))]
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,16 @@ pub enum EngineKind {
 }
 
 impl EngineKind {
+    /// The name a report gives this kind: `edge` or `chromium` (Google
+    /// Chrome and Chromium both run as `chromium`, as the web contract's
+    /// engine names them).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Edge => "edge",
+            Self::Chromium => "chromium",
+        }
+    }
+
     fn executable_names(&self) -> &'static [&'static str] {
         match self {
             Self::Edge => &["msedge.exe", "msedge", "Microsoft Edge"],
@@ -220,6 +231,11 @@ impl SearchConfig {
 /// Discover, probe, and verify one engine. Fails closed with
 /// [`UnavailableReason`] when nothing suitable exists.
 pub fn discover_engine(search: &SearchConfig) -> Result<Engine, HostError> {
+    first_verified(candidates(search), verify_candidate)
+}
+
+/// Every candidate path `search` names, in discovery order.
+fn candidates(search: &SearchConfig) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     candidates.extend(
         search
@@ -230,7 +246,124 @@ pub fn discover_engine(search: &SearchConfig) -> Result<Engine, HostError> {
     if search.system {
         candidates.extend(platform_candidates());
     }
-    first_verified(candidates, verify_candidate)
+    candidates
+}
+
+/// WPB-01a: the most engines one report names as passed over. Discovery
+/// has at most a handful of candidates; the cap only bounds the reply.
+pub const MAX_PASSED_OVER: usize = 8;
+
+/// Why engine selection passed over an engine that verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PassOverReason {
+    /// The live worker is not qualified on this engine's kind and major
+    /// (A10, `QUALIFIED_WORKER_ENGINES`).
+    NotQualified,
+}
+
+/// A verified engine that selection did not choose: its kind and version,
+/// never its path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PassedOver {
+    /// `edge` or `chromium` (`EngineKind::as_str`).
+    pub engine: String,
+    pub version: String,
+    pub reason: PassOverReason,
+}
+
+/// WPB-01a: the engine a lifetime runs on, and every verified engine passed
+/// over before it, so a fallback is reported and never silent (C-08). It
+/// names kinds and versions only, never a path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineReport {
+    /// `edge` or `chromium` (`EngineKind::as_str`).
+    pub engine: String,
+    pub version: String,
+    /// In discovery order, at most `MAX_PASSED_OVER`.
+    pub passed_over: Vec<PassedOver>,
+}
+
+impl EngineReport {
+    /// Whether selection fell back past another verified engine.
+    pub fn fell_back(&self) -> bool {
+        !self.passed_over.is_empty()
+    }
+}
+
+/// The engine selection chose, with its report.
+#[derive(Debug, Clone)]
+pub struct EngineChoice {
+    pub engine: Engine,
+    pub report: EngineReport,
+}
+
+/// WPB-01a engine selection for the live worker: the first candidate, in
+/// discovery order, that verifies exactly as `discover_engine` verifies it
+/// and that the worker is qualified on. A verified engine the worker is not
+/// qualified on is passed over and named in the report, so one installed
+/// browser that updated past the qualified majors no longer stops a session
+/// while another qualified browser is installed. When the first verified
+/// engine is qualified, the choice is the engine `discover_engine` returns.
+///
+/// Nothing is widened: the launch still re-verifies the chosen engine and
+/// refuses one the worker is not qualified on (A10), and a candidate that
+/// fails verification is never chosen. With no qualified engine the answer
+/// is typed: a verification that ran out of time first (#503: it might have
+/// been usable), then `UnsupportedEngine` when an engine verified but is not
+/// qualified, else `NoEngine`.
+///
+/// The idea of naming the engine that ran is agent-browser's
+/// (`cli/src/native/actions.rs`, the session's `engine` field, Apache-2.0,
+/// at `b06e2533`); no code is copied, and agent-browser's engine launchers,
+/// which use a debugging port, are not used.
+pub fn select_worker_engine(search: &SearchConfig) -> Result<EngineChoice, HostError> {
+    first_qualified(candidates(search), verify_candidate)
+}
+
+fn first_qualified(
+    candidates: Vec<PathBuf>,
+    verify: impl Fn(&Path) -> Result<Engine, HostError>,
+) -> Result<EngineChoice, HostError> {
+    let mut timed_out = false;
+    let mut unqualified = false;
+    let mut passed_over = Vec::new();
+    for path in candidates {
+        match verify(&path) {
+            Ok(engine) if engine.worker_qualified() => {
+                let report = EngineReport {
+                    engine: engine.kind.as_str().to_owned(),
+                    version: engine.version.clone(),
+                    passed_over,
+                };
+                return Ok(EngineChoice { engine, report });
+            }
+            Ok(engine) => {
+                unqualified = true;
+                if passed_over.len() < MAX_PASSED_OVER {
+                    passed_over.push(PassedOver {
+                        engine: engine.kind.as_str().to_owned(),
+                        version: engine.version.clone(),
+                        reason: PassOverReason::NotQualified,
+                    });
+                }
+            }
+            Err(HostError::Unavailable(UnavailableReason::VerificationTimedOut)) => {
+                timed_out = true;
+            }
+            Err(HostError::Unavailable(_)) => continue,
+            Err(other) => return Err(other),
+        }
+    }
+    Err(HostError::Unavailable(if timed_out {
+        UnavailableReason::VerificationTimedOut
+    } else if unqualified {
+        UnavailableReason::UnsupportedEngine
+    } else {
+        UnavailableReason::NoEngine
+    }))
 }
 
 /// The first candidate that verifies. A candidate refused as unavailable is
@@ -1530,5 +1663,154 @@ mod tests {
             Err(HostError::Unavailable(_))
         ));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// WPB-01a: a deterministic stand-in for verification, by path name:
+    /// `edge-<version>` and `chrome-<version>` verify as that kind and
+    /// version; `timeout` and `io` fail as named; anything else is refused.
+    fn stand_in_verify(path: &Path) -> Result<Engine, HostError> {
+        let name = path.to_string_lossy().into_owned();
+        let (kind, version) = match name.split_once('-') {
+            Some(("edge", version)) => (EngineKind::Edge, version),
+            Some(("chrome", version)) => (EngineKind::Chromium, version),
+            _ => {
+                return Err(match name.as_str() {
+                    "timeout" => HostError::Unavailable(UnavailableReason::VerificationTimedOut),
+                    "io" => HostError::Platform("stand-in platform failure".into()),
+                    _ => HostError::Unavailable(UnavailableReason::UnsupportedEngine),
+                })
+            }
+        };
+        Ok(Engine::for_tests_at(path.to_path_buf(), kind, version))
+    }
+
+    fn paths_of(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    fn select(names: &[&str]) -> Result<EngineChoice, HostError> {
+        first_qualified(paths_of(names), stand_in_verify)
+    }
+
+    fn unavailable_reason(result: Result<EngineChoice, HostError>) -> Option<UnavailableReason> {
+        match result {
+            Err(HostError::Unavailable(reason)) => Some(reason),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn wpb01a_a_qualified_first_engine_is_chosen_as_before_with_no_fallback() {
+        let names = ["edge-157.0.4341.60", "chrome-158.0.8127.89"];
+        let choice = select(&names).expect("a qualified engine");
+        assert_eq!(choice.engine.path, PathBuf::from(names[0]));
+        assert_eq!(
+            choice.report,
+            EngineReport {
+                engine: "edge".into(),
+                version: "157.0.4341.60".into(),
+                passed_over: Vec::new(),
+            }
+        );
+        assert!(!choice.report.fell_back());
+        // The engine `discover_engine` returns for the same candidates.
+        let discovered =
+            first_verified(paths_of(&names), stand_in_verify).expect("the first verified engine");
+        assert_eq!(discovered.path, choice.engine.path);
+    }
+
+    #[test]
+    fn wpb01a_an_engine_past_the_qualified_majors_is_passed_over_and_reported() {
+        // Edge updated past the qualified majors and a qualified Chrome is
+        // installed: discovery alone returns Edge, which the launch refuses.
+        let names = ["edge-158.0.4400.10", "chrome-158.0.8127.89"];
+        let first =
+            first_verified(paths_of(&names), stand_in_verify).expect("the first verified engine");
+        assert!(!first.worker_qualified());
+        let choice = select(&names).expect("the qualified Chrome");
+        assert_eq!(choice.engine.path, PathBuf::from(names[1]));
+        assert!(choice.engine.worker_qualified());
+        assert!(choice.report.fell_back());
+        assert_eq!(
+            choice.report,
+            EngineReport {
+                engine: "chromium".into(),
+                version: "158.0.8127.89".into(),
+                passed_over: vec![PassedOver {
+                    engine: "edge".into(),
+                    version: "158.0.4400.10".into(),
+                    reason: PassOverReason::NotQualified,
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn wpb01a_candidates_that_fail_verification_are_never_chosen_or_reported() {
+        let choice = select(&["bad", "chrome-157.0.8103.79"]).expect("the qualified Chrome");
+        assert_eq!(choice.report.engine, "chromium");
+        assert!(choice.report.passed_over.is_empty());
+        // A later candidate that verifies still wins over an earlier timeout.
+        let choice = select(&["timeout", "edge-156.0.4314.42"]).expect("the qualified Edge");
+        assert_eq!(choice.report.engine, "edge");
+        assert!(!choice.report.fell_back());
+    }
+
+    #[test]
+    fn wpb01a_with_no_qualified_engine_the_refusal_stays_typed() {
+        // Only unqualified engines: unsupported, as the launch refuses them.
+        assert_eq!(
+            unavailable_reason(select(&["edge-158.0.1.2", "chrome-159.0.1.2"])),
+            Some(UnavailableReason::UnsupportedEngine)
+        );
+        // A timeout outranks an unqualified engine (#503: it might have been
+        // usable), in either order.
+        for names in [["timeout", "edge-158.0.1.2"], ["edge-158.0.1.2", "timeout"]] {
+            assert_eq!(
+                unavailable_reason(select(&names)),
+                Some(UnavailableReason::VerificationTimedOut)
+            );
+        }
+        // Nothing usable at all: no engine.
+        assert_eq!(
+            unavailable_reason(select(&["bad", "bad"])),
+            Some(UnavailableReason::NoEngine)
+        );
+        assert_eq!(
+            unavailable_reason(select(&[])),
+            Some(UnavailableReason::NoEngine)
+        );
+        // A failure that is not "unavailable" stops selection, as in
+        // discovery.
+        assert!(matches!(
+            select(&["io", "chrome-158.0.8127.89"]),
+            Err(HostError::Platform(_))
+        ));
+    }
+
+    #[test]
+    fn wpb01a_the_report_is_bounded_and_names_no_path() {
+        let mut names: Vec<String> = (0..12).map(|n| format!("edge-158.0.{n}.1")).collect();
+        names.push("chrome-158.0.8127.89".into());
+        let choice = first_qualified(names.iter().map(PathBuf::from).collect(), stand_in_verify)
+            .expect("the qualified Chrome");
+        assert_eq!(choice.report.passed_over.len(), MAX_PASSED_OVER);
+        assert_eq!(choice.report.passed_over[0].version, "158.0.0.1");
+        let wire = serde_json::to_value(&choice.report).expect("serializes");
+        assert_eq!(
+            wire["passed_over"][0],
+            serde_json::json!({"engine": "edge", "version": "158.0.0.1", "reason": "not_qualified"})
+        );
+        // Only the three named fields cross, never a path, and an unknown
+        // field is refused on the way back.
+        assert_eq!(wire.as_object().map(|map| map.len()), Some(3));
+        assert!(!wire.to_string().contains("chrome-"));
+        let mut extra = wire.clone();
+        extra["path"] = serde_json::json!("C:/x");
+        assert!(serde_json::from_value::<EngineReport>(extra).is_err());
+        assert_eq!(
+            serde_json::from_value::<EngineReport>(wire).expect("round trip"),
+            choice.report
+        );
     }
 }

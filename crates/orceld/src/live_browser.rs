@@ -534,6 +534,9 @@ pub struct LiveBrowser {
     lifetime: Option<String>,
     /// The origin the current lifetime admitted (slice 3c).
     lifetime_origin: Option<String>,
+    /// WPB-01a: the engine the latest lifetime ran on and any verified
+    /// engine passed over for it, as the host reported it.
+    engine: Option<orcel_browser_host::EngineReport>,
     /// The workspace the live page belongs to (slice 3c).
     page_workspace: Option<String>,
     /// The page-store record of the lifetime's page (slice 2b).
@@ -1087,6 +1090,7 @@ impl LiveBrowser {
             supervisor,
             lifetime: None,
             lifetime_origin: None,
+            engine: None,
             page_workspace: None,
             page: None,
             pages: PageStore::load_or_create(state.pages.clone()),
@@ -1250,6 +1254,21 @@ impl LiveBrowser {
         self.full_access
             .as_ref()
             .map(|access| access.status(now_ms()))
+    }
+
+    /// WPB-01a: the engine the session's latest lifetime ran on and every
+    /// verified engine passed over for it, for `browser_task_status`
+    /// (`null` before the first lifetime). Kinds and versions, never a path.
+    pub(crate) fn engine_status(&self) -> serde_json::Value {
+        match &self.engine {
+            Some(report) => serde_json::json!({
+                "engine": report.engine,
+                "version": report.version,
+                "fell_back": report.fell_back(),
+                "passed_over": report.passed_over,
+            }),
+            None => serde_json::Value::Null,
+        }
     }
 
     /// SG-000135 OB-08: what is true now for a lease decision on `page_id`.
@@ -1444,7 +1463,10 @@ impl LiveBrowser {
             host: host.into(),
             fixture_spki: fixture_spki.into(),
         })? {
-            WorkerHostReply::Opened { lifetime, .. } => {
+            WorkerHostReply::Opened {
+                lifetime, engine, ..
+            } => {
+                self.engine = engine;
                 // The lifetime's page, server-allocated in the page store
                 // and bound to the workspace and this lifetime.
                 match self.pages.open_page(
@@ -1554,7 +1576,10 @@ impl LiveBrowser {
             policy_revision: LIFETIME_POLICY_REVISION,
             url: url.into(),
         })? {
-            WorkerHostReply::Opened { lifetime, .. } => {
+            WorkerHostReply::Opened {
+                lifetime, engine, ..
+            } => {
+                self.engine = engine;
                 self.lifetime = Some(lifetime);
                 self.lifetime_origin = Some(validated.origin.clone());
                 Ok(())
@@ -1583,7 +1608,10 @@ impl LiveBrowser {
             host: E2E_FIXTURE_HOST.into(),
             fixture_spki: fixture_spki.into(),
         })? {
-            WorkerHostReply::Opened { lifetime, .. } => {
+            WorkerHostReply::Opened {
+                lifetime, engine, ..
+            } => {
+                self.engine = engine;
                 self.lifetime = Some(lifetime);
                 self.lifetime_origin = Some(origin.to_owned());
                 Ok(())
@@ -3614,6 +3642,7 @@ mod tests {
             supervisor: Supervisor::new(),
             lifetime: None,
             lifetime_origin: None,
+            engine: None,
             page_workspace: None,
             page: None,
             pages: PageStore::load_or_create(folder.join("pages.jsonl")),
@@ -3655,6 +3684,47 @@ mod tests {
     /// SG-000135 OB-07b: once a page of the session was a sign-in page,
     /// every agent-facing URL loses its query and fragment values (a GET
     /// sign-in form puts the password in the query).
+    /// WPB-01a: `browser_task_status` names the engine the host reported
+    /// for the latest lifetime and any engine passed over for it, read from
+    /// the host's own `opened` frame; before any lifetime it is `null`.
+    #[test]
+    fn wpb01a_status_names_the_engine_the_host_reported() {
+        use orcel_browser_host::worker_host::WorkerHostReply;
+        let dir = scratch("wpb01a-engine-status");
+        let mut browser = hostless(false, None, &dir);
+        assert_eq!(browser.engine_status(), serde_json::Value::Null);
+        let frame = serde_json::json!({
+            "frame": "opened",
+            "lifetime": "00112233445566778899aabbccddeeff",
+            "pinned": "127.0.0.1",
+            "engine": {
+                "engine": "chromium",
+                "version": "158.0.8127.89",
+                "passed_over": [
+                    {"engine": "edge", "version": "158.0.4400.10", "reason": "not_qualified"}
+                ]
+            }
+        });
+        let WorkerHostReply::Opened { engine, .. } =
+            serde_json::from_value::<WorkerHostReply>(frame).expect("an opened frame")
+        else {
+            panic!("not an opened frame");
+        };
+        browser.engine = engine;
+        assert_eq!(
+            browser.engine_status(),
+            serde_json::json!({
+                "engine": "chromium",
+                "version": "158.0.8127.89",
+                "fell_back": true,
+                "passed_over": [
+                    {"engine": "edge", "version": "158.0.4400.10", "reason": "not_qualified"}
+                ]
+            })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn ob07b_agent_urls_are_redacted_and_strict_after_a_sign_in() {
         let dir = scratch("ob07b-agent-url");
