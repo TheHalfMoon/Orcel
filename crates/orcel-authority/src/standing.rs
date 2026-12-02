@@ -807,8 +807,17 @@ impl AuthorityCore {
                     (StandingState::Active, None) => "active",
                     _ => "ended",
                 };
+                // Review of #885: a Git operation in a record from before the
+                // decision of 2026-12-02 is shown as never covered.
+                let never_covered: Vec<&String> = record
+                    .approval
+                    .operations
+                    .iter()
+                    .filter(|operation| operation_capability(operation) == Some("fc.git"))
+                    .collect();
                 json!({
                     "approval": record.approval,
+                    "never_covered": never_covered,
                     "state": state,
                     "ended_by": record.ended_by.as_deref().or(ended_by),
                     "ended_at_ms": record.ended_at_ms,

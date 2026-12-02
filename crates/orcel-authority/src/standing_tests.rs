@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::core::standing::{
-    pin_program, PinnedProgram, StandingApproval, StandingScope, GIT_NEVER_STANDING,
+    pin_program, Cover, PinnedProgram, StandingApproval, StandingScope, GIT_NEVER_STANDING,
     INDICATOR_HEARTBEAT_MS, STANDING_OPERATIONS,
 };
 use crate::protocol::StandingClaim;
@@ -450,6 +450,44 @@ fn standing_never_names_or_covers_a_git_change() {
         }
     }
     assert_eq!(STANDING_OPERATIONS, ["run"]);
+    // A record from before the decision that names a Git change covers none.
+    let old = StandingApproval {
+        contract: crate::core::standing::STANDING_CONTRACT.to_owned(),
+        id: format!("sa-{}", "1".repeat(32)),
+        lease_id: format!("al-{}", "1".repeat(32)),
+        principal_id: client_ref(),
+        task: TASK.to_owned(),
+        executors: vec![ExecutorClass::ShellProcess, ExecutorClass::Filesystem],
+        operations: vec!["run".to_owned(), "git_commit".to_owned()],
+        roots: vec![REPO.to_owned()],
+        origins: Vec::new(),
+        commands: vec![pin(TOOL)],
+        issued_at_ms: 1,
+        expires_at_ms: u64::MAX,
+    };
+    let paths = vec![REPO.to_owned()];
+    for executor in [ExecutorClass::ShellProcess, ExecutorClass::Filesystem] {
+        let refused = old
+            .check_cover(&Cover {
+                lease_id: &old.lease_id,
+                principal_id: &old.principal_id,
+                task: &old.task,
+                executor,
+                capability: "fc.git",
+                operation: "git_commit",
+                paths: &paths,
+                program: None,
+                origin: None,
+                now_ms: 2,
+            })
+            .err();
+        assert!(
+            refused
+                .as_ref()
+                .is_some_and(|error| error.message.contains(GIT_NEVER_STANDING)),
+            "{refused:?}"
+        );
+    }
 }
 
 #[test]

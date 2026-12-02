@@ -1753,7 +1753,8 @@ fn fc_dispatch_standing_covers_a_run_only_with_its_pinned_contents_and_file() {
     )
     .expect("covered");
     assert_eq!(*launched.pinned.borrow(), vec![Some(test_pin(REPO_TOOL))]);
-    // A commit is covered without a program, and the worker gets no pin.
+    // A commit is never covered by the standing approval: it asks in the
+    // dialog (approved here), and the worker gets no pin.
     let launched = launcher(&port);
     crate::full_control_dispatch::run_in_worker_pinned(
         &port,
@@ -1765,7 +1766,7 @@ fn fc_dispatch_standing_covers_a_run_only_with_its_pinned_contents_and_file() {
         5,
         &|_| None,
     )
-    .expect("covered commit");
+    .expect("an approved commit");
     assert_eq!(*launched.pinned.borrow(), vec![None]);
 }
 

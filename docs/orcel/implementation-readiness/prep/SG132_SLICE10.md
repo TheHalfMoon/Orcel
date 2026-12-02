@@ -57,10 +57,10 @@ satisfies all of these is that **a standing approval is issued with its lease, t
 - **Executors:** `shell_process` only in this slice (process runs and Git changes), and only if the lease grants it. Since the founder decision of 2026-12-02, Git needs `filesystem` instead (Git reads covered without asking), and no standing approval covers a Git change.
   `admin` is refused (`CAPABILITY_DENIED`, "the authority service never elevates"), so is `remote`.
 - **Operations** (an addition to the spec 4.15 struct, needed because one executor carries both a run and the Git
-  changes): some of `run`, `git_add`, `git_unstage`, `git_commit`, `git_branch_create`, the operations that otherwise
-  ask on every call (the 2026-11-19 amendment). Reads and the lease-covered writes never ask, and deletion does not
-  exist; none of them can be named. Since the founder decision of 2026-12-02 only `run` can be named: the service
-  refuses a standing approval that names a Git change, and never lets one cover it; each Git change asks.
+  changes): `run`, the one operation that otherwise asks on every call and may be named. The 2026-11-19 amendment
+  also allowed the four Git changes; since the founder decision of 2026-12-02 the service refuses a standing approval
+  that names one and never lets one cover it (`List` marks one in an older record as never covered), so each Git
+  change asks. Reads and the lease-covered writes never ask, and deletion does not exist; none of them can be named.
 - **Folders** (`roots`): 1 to 8, each inside the lease's roots; every path a covered dispatch names must lie inside
   one of them.
 - **Programs** (`commands`): required with `run` (1 to 8), none without it; absolute `.exe` paths inside the folders,
@@ -185,16 +185,16 @@ All of these wait for WP1-12 (no heartbeat exists, so the installed service refu
 
 - a real `orcel full-control standing grant` through the installed service: the box shows the standing paragraph,
   Hello signs, Event Log 4101 has the `orcel-standing/1` entry beside the lease's;
-- `fc_process_run` and `fc_git_commit` through a real MCP client running without a prompt inside the approval, and
-  asking outside it;
+- `fc_process_run` through a real MCP client running without a prompt inside the approval, and asking outside it;
+  `fc_git_commit` asking every time, inside the approval too;
 - Win+L, Stop and `orcel full-control standing revoke` ending it on the installed service;
 - a pinned program rebuilt or replaced in its folder after the grant asking again through a real client.
 
 ## 7. Residuals
 
 1. **Nothing is in effect until WP1-12.** By design (section 2).
-2. **Arguments are not bound.** A covered run may pass any arguments to a pinned program, and a covered commit or
-   branch any message or name. Pinning narrows a run to exact bytes; nothing narrows its arguments, and a pinned
+2. **Arguments are not bound.** A covered run may pass any arguments to a pinned program (Git changes are never
+   covered, so each commit message and branch name is shown in the dialog). Pinning narrows a run to exact bytes; nothing narrows its arguments, and a pinned
    program that itself reads files (a compiler, a script interpreter) does whatever those files say.
 3. **orceld's claims.** Which path is the program, its pin at `Authorize`, and whether the caller is remote are
    orceld's claims (orceld is the configured trusted image, as for every `Authorize` claim); the service records them

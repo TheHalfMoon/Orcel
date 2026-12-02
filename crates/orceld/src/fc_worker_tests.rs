@@ -1334,8 +1334,10 @@ mod windows {
             let install = crate::fc_worker::exec::plain(&install);
             for (tool, by_folder) in [
                 (r"cmd\scalar.exe", false),
-                (r"usr\bin\env.exe", true),
+                (r"usr\bin\env.exe", false),
                 (r"usr\bin\tr.exe", true),
+                (r"usr\bin\cat.exe", true),
+                (r"usr\bin\ls.exe", true),
                 (r"mingw64\bin\git-upload-pack.exe", false),
             ] {
                 let tool = install.join(tool);

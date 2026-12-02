@@ -498,6 +498,8 @@ fn standing_requests_over_the_pipe_fail_closed() {
         task: "t".into(),
         standing: StandingScope {
             executors: vec![ExecutorClass::ShellProcess],
+            // Refused before validation: orceld is not the owner CLI, and
+            // the owner check runs first (a Git operation is refused anyway).
             operations: vec!["git_commit".into()],
             roots: vec![r"C:\work\repo".into()],
             origins: Vec::new(),
