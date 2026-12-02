@@ -121,6 +121,28 @@ pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// How long an append waits for the lock at most, also while writers ahead
 /// of it in this process keep letting go of it (a slow disk, a long line).
 pub(crate) const LOCK_WAIT_MOST: Duration = Duration::from_secs(60);
+
+/// How long an append waits for the chain's lock at most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockWait {
+    /// While the line of writers in this process keeps moving, up to
+    /// [`LOCK_WAIT_MOST`] (60 s): an ordinary dispatch, which is refused
+    /// when its record is not written.
+    Patient,
+    /// [`LOCK_WAIT`] (10 s) from when it began, however the line moves: a
+    /// record of something that takes authority away (a revoke, a task
+    /// stop), which must not wait long behind ordinary records.
+    Prompt,
+}
+
+impl LockWait {
+    fn most(self) -> Duration {
+        match self {
+            Self::Patient => LOCK_WAIT_MOST,
+            Self::Prompt => LOCK_WAIT,
+        }
+    }
+}
 /// How long a writer waits for the holder to hold a reset file's opening.
 pub const OPENING_ANCHOR_WAIT: Duration = Duration::from_secs(3);
 /// How long a writer that asked already waits for what the holder holds: the
@@ -201,7 +223,11 @@ pub const RECOVERY_HINT: &str = "run `orceld audit-verify` to see where; \
 pub enum ChainError {
     /// The file could not be read or written.
     Io(String),
-    /// Another writer held the lock past [`LOCK_WAIT`].
+    /// The lock was not had in time: [`LOCK_WAIT`] passed in which no
+    /// writer in this process let go of it, or the writer's longest wait
+    /// was over ([`LOCK_WAIT_MOST`], 60 s, for an ordinary append; for one
+    /// that takes authority away, [`LOCK_WAIT`] from when it began, see
+    /// [`LockWait`]).
     Busy,
     /// The file on disk does not verify at `seq`; nothing was appended.
     Broken { seq: u64, reason: String },
@@ -985,16 +1011,22 @@ pub(crate) fn waiting_for_turn(lock_path: &Path) -> usize {
 /// When a writer that began to wait for the chain's lock at `started` gives
 /// up with [`ChainError::Busy`], if this process last let go of the lock at
 /// `released`: [`LOCK_WAIT`] after it began or after the lock was last let go
-/// of, whichever is later, and never later than [`LOCK_WAIT_MOST`] after it
-/// began. A line of writers in this process that keeps moving, however
-/// slowly each append goes (a slow disk syncing every line), is not a stuck
-/// holder; one that holds the lock and does not let go is, and so is a
-/// writer in another process that does not.
-pub(crate) fn patience_ends(started: Instant, released: Option<Instant>) -> Instant {
+/// of, whichever is later, and never later than `most` after it began
+/// ([`LockWait`]). A line of writers in this process that keeps moving,
+/// however slowly each append goes (a slow disk syncing every line), is not
+/// a stuck holder; one that holds the lock and does not let go is, and so
+/// is a writer in another process that does not. A time past what an
+/// `Instant` can hold gives up at once (fail closed).
+pub(crate) fn patience_ends(
+    started: Instant,
+    released: Option<Instant>,
+    most: Duration,
+) -> Instant {
     let moved = released
         .filter(|released| *released > started)
         .unwrap_or(started);
-    (moved + LOCK_WAIT).min(started + LOCK_WAIT_MOST)
+    let last = started.checked_add(most).unwrap_or(started);
+    moved.checked_add(LOCK_WAIT).unwrap_or(started).min(last)
 }
 
 /// How long one writer waits for the chain's lock, see [`patience_ends`].
@@ -1002,13 +1034,15 @@ pub(crate) fn patience_ends(started: Instant, released: Option<Instant>) -> Inst
 struct Patience {
     path_turn: &'static PathTurn,
     started: Instant,
+    most: Duration,
 }
 
 impl Patience {
-    fn new(lock_path: &Path) -> Self {
+    fn new(lock_path: &Path, wait: LockWait) -> Self {
         Self {
             path_turn: process_turn(lock_path),
             started: Instant::now(),
+            most: wait.most(),
         }
     }
 
@@ -1016,7 +1050,7 @@ impl Patience {
     /// process lets go of the lock.
     fn deadline(&self) -> Instant {
         let released = self.path_turn.passing().released;
-        patience_ends(self.started, released)
+        patience_ends(self.started, released, self.most)
     }
 }
 
@@ -1043,7 +1077,7 @@ impl Drop for Held {
 }
 
 fn lock(lock_path: &Path) -> Result<Held, ChainError> {
-    lock_until(lock_path, Patience::new(lock_path))
+    lock_until(lock_path, Patience::new(lock_path, LockWait::Patient))
 }
 
 /// [`lock`], giving up with [`ChainError::Busy`] as `patience` says.
@@ -1608,8 +1642,11 @@ impl ChainWriter {
     /// the first in line tries the cursor (which only the short
     /// [`Self::cursor`] takes otherwise). The order is entry, cursor, this
     /// process's turn, OS lock; the entry is let go once the cursor is had.
-    fn cursor_and_lock(&self) -> Result<(MutexGuard<'_, Cursor>, Held), ChainError> {
-        let patience = Patience::new(&self.lock_path);
+    fn cursor_and_lock(
+        &self,
+        wait: LockWait,
+    ) -> Result<(MutexGuard<'_, Cursor>, Held), ChainError> {
+        let patience = Patience::new(&self.lock_path, wait);
         let entry = self.entry.take_until(|| patience.deadline())?;
         let cursor = loop {
             match self.cursor.try_lock() {
@@ -1675,8 +1712,17 @@ impl ChainWriter {
     /// is due an anchor, asks the anchorer (outside the file lock) and
     /// records its answer as an `anchor` event.
     pub fn append(&self, draft: EventDraft) -> Result<Appended, ChainError> {
-        self.anchor_opening_if_due()?;
-        let (mut appended, link, reset) = self.append_one(draft, None)?;
+        self.append_waiting(draft, LockWait::Patient)
+    }
+
+    /// [`Self::append`], waiting for the chain's lock as `wait` says.
+    pub fn append_waiting(
+        &self,
+        draft: EventDraft,
+        wait: LockWait,
+    ) -> Result<Appended, ChainError> {
+        self.anchor_opening_if_due(wait)?;
+        let (mut appended, link, reset) = self.append_one(draft, None, wait)?;
         if anchor_due(&appended.event) {
             let outcome = self
                 .anchorer()
@@ -1694,7 +1740,7 @@ impl ChainWriter {
             }
             let refused = refused.then(|| appended.at.clone());
             appended.anchor = Some(
-                self.append_one(marker, refused.as_ref())
+                self.append_one(marker, refused.as_ref(), wait)
                     .map(|_| outcome)
                     .map_err(|error| error.to_string()),
             );
@@ -1708,9 +1754,10 @@ impl ChainWriter {
         &self,
         draft: EventDraft,
         refused: Option<&AnchorRef>,
+        wait: LockWait,
     ) -> Result<(Appended, Option<ChainLink>, Option<String>), ChainError> {
         let record_refusal = refused.is_some();
-        let (mut cursor, _lock) = self.cursor_and_lock()?;
+        let (mut cursor, _lock) = self.cursor_and_lock(wait)?;
         match refused {
             Some(refused) => self.sync_to_record(&mut cursor, refused)?,
             None => self.sync(&mut cursor)?,
@@ -1742,9 +1789,9 @@ impl ChainWriter {
     /// other writers or this one for long. A refusal fails the chain closed;
     /// no answer in time, or an unavailable holder, refuses this append and
     /// the next one tries again.
-    fn anchor_opening_if_due(&self) -> Result<(), ChainError> {
+    fn anchor_opening_if_due(&self, wait: LockWait) -> Result<(), ChainError> {
         let pending = {
-            let (mut cursor, _lock) = self.cursor_and_lock()?;
+            let (mut cursor, _lock) = self.cursor_and_lock(wait)?;
             self.sync(&mut cursor)?;
             match (&cursor.file_id, cursor.opening_unanchored, &cursor.refused) {
                 (Some(file_id), true, None) => Some((file_id.clone(), cursor.reset.clone())),
@@ -1767,7 +1814,7 @@ impl ChainWriter {
                  holder did not hold it: {reason}"
             )));
         }
-        let (mut cursor, _lock) = self.cursor_and_lock()?;
+        let (mut cursor, _lock) = self.cursor_and_lock(wait)?;
         match &outcome {
             AnchorOutcome::Refused { .. } => self.sync_to_record(&mut cursor, &at)?,
             _ => self.sync(&mut cursor)?,

@@ -26,7 +26,7 @@ pub mod verify;
 pub use anchor::{AnchorOutcome, Anchorer, HeldState, LocalMarker};
 pub use chain::{
     chain_path_for, move_aside, open_after_reset, prepare_reset, Appended, ChainError, ChainLink,
-    ChainWriter, EventDraft, MovedAside, ResetOpened, ResetReady,
+    ChainWriter, EventDraft, LockWait, MovedAside, ResetOpened, ResetReady,
 };
 pub use redact::sha256_hex;
 pub use verify::{verify_file, verify_with_anchors, verify_with_holder, Verdict, VerifyReport};
@@ -61,6 +61,8 @@ pub struct AuditLogger {
     /// that overlaps another writer's append can see it half done, so it runs only when there
     /// is reason to; checking every record would also add a read open per request.
     check_tail: Arc<AtomicBool>,
+    /// How long this logger's chain records wait for the chain's lock.
+    wait: LockWait,
 }
 
 /// The longest client-supplied field a record keeps, and the longest target. The client chooses
@@ -177,11 +179,26 @@ impl AuditLogger {
             path,
             chain: Arc::new(chain),
             check_tail: Arc::new(AtomicBool::new(torn)),
+            wait: LockWait::Patient,
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// This logger, for the records of a request that only takes authority
+    /// away (a revoke, a task stop): they wait for the chain's lock at most
+    /// `LOCK_WAIT` (10 s) from when they began ([`LockWait::Prompt`]), never
+    /// the up to 60 s an ordinary dispatch waits behind a line that keeps
+    /// moving. Whether the action still runs when its record is not
+    /// written is the caller's to decide, as before.
+    #[must_use]
+    pub fn taking_authority_away(&self) -> Self {
+        Self {
+            wait: LockWait::Prompt,
+            ..self.clone()
+        }
     }
 
     /// The hash chain every record is written to first.
@@ -219,7 +236,7 @@ impl AuditLogger {
     ) -> io::Result<()> {
         let event = self.event(request, policy_revision, "", caller);
         self.chain
-            .append(chain_draft(&event, request, caller, true))
+            .append_waiting(chain_draft(&event, request, caller, true), self.wait)
             .map(|_| ())
             .map_err(io::Error::from)
     }
@@ -284,7 +301,7 @@ impl AuditLogger {
         // The chain first: it is the record that verifies.
         let chained = self
             .chain
-            .append(chain_draft(event, request, caller, false));
+            .append_waiting(chain_draft(event, request, caller, false), self.wait);
 
         // One whole line in one write. Several orcelds (one per client session) append to the
         // same log, and an append-mode write lands at the end in one piece; written in parts, as

@@ -686,6 +686,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }
+    /// Review: revokes, the emergency revoke and nothing else are recorded
+    /// as taking authority away, so their records wait for the chain's lock
+    /// only a short fixed time (`orcel_audit::LockWait::Prompt`).
+    #[test]
+    fn audit_chain_revokes_take_authority_away() {
+        let shaped = |capability: &str, operation: &str| RequestEnvelope {
+            capability: capability.into(),
+            operation: operation.into(),
+            ..request(1)
+        };
+        for (capability, operation) in [
+            ("browser.lease.revoke", "revoke"),
+            ("remote.lease.revoke", "revoke"),
+            ("workspace.trust.revoke", "revoke"),
+            ("trust.revoke_emergency", "revoke"),
+        ] {
+            assert!(
+                crate::takes_authority_away(&shaped(capability, operation)),
+                "{capability}"
+            );
+        }
+        for (capability, operation) in [
+            ("fs.search", "search"),
+            ("workspace.trust.grant", "grant"),
+            ("browser.lease.list", "list"),
+            ("remote.lease.revoke", "list"),
+        ] {
+            assert!(
+                !crate::takes_authority_away(&shaped(capability, operation)),
+                "{capability}"
+            );
+        }
+    }
+
     /// Every call to a dispatch function (any `dispatch*` function or
     /// `authorize_enrollment`) inside one of orceld's request entry points
     /// (any `handle_*` function), discovered by scanning the source, is

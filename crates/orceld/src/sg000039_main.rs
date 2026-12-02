@@ -890,6 +890,15 @@ fn handle_browser_lease(
     // runs, its outcome is `DISPATCHED_UNRECORDED` in the plain log, and the
     // caller gets its real result.
     let revoke = request.capability == "browser.lease.revoke";
+    // Its records wait for the chain's lock only a short fixed time, never
+    // behind a long line of ordinary records.
+    let prompt;
+    let audit = if revoke {
+        prompt = audit.taking_authority_away();
+        &prompt
+    } else {
+        audit
+    };
     let unrecorded = if revoke {
         audit.record_dispatch(&request, POLICY_REVISION).is_err()
     } else {
@@ -1053,11 +1062,23 @@ fn handle_request(
 /// dispatch is refused, until the operator runs `orceld audit-verify` to
 /// see why and `orceld audit-move-aside`, which keeps the file and opens a
 /// new one linked to its last verifiable record.
+///
+/// The record of a request that only takes authority away
+/// ([`takes_authority_away`]) waits for the chain's lock at most 10 s from
+/// when it began; an ordinary one waits while the line of writers ahead of
+/// it keeps moving, up to 60 s (`orcel_audit::LockWait`).
 pub(crate) fn audit_before_dispatch(
     audit: &AuditLogger,
     request: &RequestEnvelope,
     policy_revision: &str,
 ) -> Result<(), Box<ResponseEnvelope>> {
+    let prompt;
+    let audit = if takes_authority_away(request) {
+        prompt = audit.taking_authority_away();
+        &prompt
+    } else {
+        audit
+    };
     audit
         .record_dispatch(request, policy_revision)
         .map_err(|error| {
@@ -1068,6 +1089,20 @@ pub(crate) fn audit_before_dispatch(
                 format!("audit write failed before dispatch; nothing was dispatched: {error}"),
             ))
         })
+}
+
+/// Whether `request` only takes authority away (a revoke of a lease, of a
+/// workspace's trust, or the emergency revoke), so that its audit records
+/// must not wait long for the chain's lock behind ordinary ones. (`task.stop`
+/// on the app API is recorded the same way, in `app_api`.)
+pub(crate) fn takes_authority_away(request: &RequestEnvelope) -> bool {
+    matches!(
+        (request.capability.as_str(), request.operation.as_str()),
+        ("browser.lease.revoke", "revoke")
+            | ("remote.lease.revoke", "revoke")
+            | ("workspace.trust.revoke", "revoke")
+            | ("trust.revoke_emergency", "revoke")
+    )
 }
 
 /// The response of an authority-reducing request (a revoke) that ran

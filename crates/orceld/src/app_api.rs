@@ -945,6 +945,10 @@ fn audit_stop(
     let Some(audit) = &shared.audit else {
         return;
     };
+    // A stop only takes authority away: its records wait for the chain's
+    // lock only a short fixed time, never behind a long line of ordinary
+    // records, so the stop is not held up by them.
+    let audit = audit.taking_authority_away();
     let task_id = params
         .get("task_id")
         .and_then(Value::as_str)
