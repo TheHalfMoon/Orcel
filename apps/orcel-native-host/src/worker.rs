@@ -1310,12 +1310,12 @@ impl UnitDriver for LiveUnits<'_> {
     }
 }
 
-/// The human-input binding around a planned sequence of delivery units.
-///
 /// How many times the quiet wait may sleep out a remainder before the input
 /// is held (a sleep that returns early, or a tick that moved by jitter only).
 const QUIET_ROUNDS: u32 = 4;
 
+/// The human-input binding around a planned sequence of delivery units.
+///
 /// The three-second manual-intervention rule: the person must have been quiet
 /// for [`input::QUIET_MS`] before the first unit. The kernel read its baseline
 /// right after the Approve click, so a person still typing or moving then has
@@ -1392,7 +1392,14 @@ pub(crate) async fn deliver_sequence(
                     "human input continued after the approval, so the input was held and not sent; try again once the person has been idle for three seconds",
                 )
             }
-            (Ok(after), Ok(now)) => (now_clock, quiet_tick) = (after, now),
+            (Ok(after), Ok(now)) => {
+                // The later of the two readings, so jitter never shortens
+                // the quiet period.
+                if (now.wrapping_sub(quiet_tick) as i32) > 0 {
+                    quiet_tick = now;
+                }
+                now_clock = after;
+            }
             (Err(message), _) | (_, Err(message)) => return unreadable(message),
         }
     }

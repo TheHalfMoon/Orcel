@@ -17,15 +17,16 @@ import (
 // input, the instants the person touches the machine, what the hook counted
 // and what Orcel sent.
 type fakeWorld struct {
-	now        uint32
-	last       uint32
-	touches    []uint32
-	hook       hookCounts
-	hookDown   bool
-	hookDeaf   bool
-	unreadable bool
-	sleeps     []uint32
-	sent       int
+	now         uint32
+	last        uint32
+	touches     []uint32
+	hook        hookCounts
+	hookDown    bool
+	hookDeaf    bool
+	hookRemoved bool
+	unreadable  bool
+	sleeps      []uint32
+	sent        int
 }
 
 // advance moves the clock; every touch in the interval is a hardware event
@@ -35,7 +36,9 @@ func (w *fakeWorld) advance(ms uint32) {
 	for _, touch := range w.touches {
 		if touch > w.now && touch <= until {
 			w.last = touch
-			w.hook.hardware++
+			if !w.hookRemoved {
+				w.hook.hardware++
+			}
 		}
 	}
 	w.now = until
@@ -70,7 +73,7 @@ func (w *fakeWorld) counts() (hookCounts, bool) {
 func (w *fakeWorld) inject() error {
 	w.advance(1)
 	w.last = w.now
-	if !w.hookDeaf {
+	if !w.hookDeaf && !w.hookRemoved {
 		w.hook.own++
 	}
 	w.advance(1)
@@ -442,19 +445,15 @@ func TestStopAfterAFocusChangeIsNeverUserActive(t *testing.T) {
 	}
 }
 
-// Moving the focus is Orcel's own doing: events the system itself injects
-// for the activation, inside the call and its settle, are absorbed. A
-// hardware event in that window is the person, and holds.
-func TestAFocusChangeAbsorbsOnlyTheSystemsInjectedEvents(t *testing.T) {
+// Moving the focus injects nothing, so nothing during it is excused: any of
+// the person's events the hook counts holds, and so does a last-input tick
+// that moved, which also catches input made while the hook was silently
+// removed. A hold after the focus moved is a change (outcome_unknown).
+func TestAFocusChangeExcusesNothing(t *testing.T) {
+	// Nobody touches anything: the send after the focus change goes.
 	world := &fakeWorld{now: 10_000, last: 1_000}
 	guard := guardFor(t, world, 1_000)
-	err := guard.ownChange(func() (bool, error) {
-		world.advance(20)
-		world.last = world.now
-		world.hook.foreign++
-		return true, nil
-	})
-	if err != nil {
+	if err := guard.ownChange(func() (bool, error) { world.advance(20); return true, nil }); err != nil {
 		t.Fatalf("own focus change: %v", err)
 	}
 	if !guard.hasChanged() {
@@ -463,47 +462,56 @@ func TestAFocusChangeAbsorbsOnlyTheSystemsInjectedEvents(t *testing.T) {
 	if err := guard.deliver(1, world.inject); err != nil {
 		t.Fatalf("the send after the focus change was held: %v", err)
 	}
-	// The person after the settle is the person.
-	world.advance(5)
-	world.touches = []uint32{world.now + 3}
-	world.advance(10)
-	if err := guard.deliver(1, world.inject); !isUserActive(err) {
-		t.Fatalf("the person after the focus change was not seen: %v", err)
-	}
 
-	// A hardware event while the focus moves is the person: held, and the
-	// focus has already moved, so it is a change (outcome_unknown).
-	world = &fakeWorld{now: 10_000, last: 1_000}
+	// A hardware event while the focus moves holds the first send.
+	world = &fakeWorld{now: 10_000, last: 1_000, touches: []uint32{10_010}}
 	guard = guardFor(t, world, 1_000)
-	world.touches = []uint32{10_010}
-	err = guard.ownChange(func() (bool, error) {
-		world.advance(20)
-		return true, nil
-	})
-	if !isUserActive(err) {
-		t.Fatalf("a hardware event during the focus change was absorbed: %v", err)
+	if err := guard.ownChange(func() (bool, error) { world.advance(20); return true, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := guard.deliver(1, world.inject); !isUserActive(err) || world.sent != 0 {
+		t.Fatalf("input was sent after the person typed while the focus moved: %v", err)
 	}
 	if !guard.hasChanged() {
 		t.Fatal("a hold after the focus moved must not read as nothing changed")
 	}
-	if err := guard.deliver(1, world.inject); !isUserActive(err) || world.sent != 0 {
-		t.Fatalf("input was sent after the person was seen: %v", err)
-	}
-	// The same during the settle after the call.
+
+	// Another program's injected event while the focus moves holds too.
 	world = &fakeWorld{now: 10_000, last: 1_000}
 	guard = guardFor(t, world, 1_000)
-	world.touches = []uint32{10_030}
-	if err := guard.ownChange(func() (bool, error) { world.advance(5); return true, nil }); !isUserActive(err) {
-		t.Fatalf("a hardware event during the settle was absorbed: %v", err)
+	err := guard.ownChange(func() (bool, error) {
+		world.advance(20)
+		world.last = world.now
+		world.hook.foreign++
+		return true, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := guard.deliver(1, world.inject); !isUserActive(err) || world.sent != 0 {
+		t.Fatalf("an injected event during the focus change was excused: %v", err)
 	}
 
-	// A focus that did not change leaves no window and no change.
+	// The hook was silently removed during the hold: it counts nothing, not
+	// even hardware. The person types while the focus moves. The tick still
+	// shows it, and nothing is sent.
+	world = &fakeWorld{now: 10_000, last: 1_000, touches: []uint32{10_010}}
+	guard = guardFor(t, world, 1_000)
+	world.hookRemoved = true
+	if err := guard.ownChange(func() (bool, error) { world.advance(200); return true, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := guard.deliver(1, world.inject); !isUserActive(err) || world.sent != 0 {
+		t.Fatalf("input followed the person's typing past a removed hook: %v", err)
+	}
+
+	// A focus that did not change records no change.
 	world = &fakeWorld{now: 10_000, last: 1_000}
 	guard = guardFor(t, world, 1_000)
 	if err := guard.ownChange(func() (bool, error) { return false, nil }); err != nil {
 		t.Fatal(err)
 	}
-	if guard.hasChanged() || guard.ownWindow {
+	if guard.hasChanged() {
 		t.Fatal("an unchanged focus was recorded as a change")
 	}
 	// The person before the focus change stops it before it happens.
@@ -515,6 +523,7 @@ func TestAFocusChangeAbsorbsOnlyTheSystemsInjectedEvents(t *testing.T) {
 		t.Fatalf("focus moved after the person acted: err=%v ran=%v", err, ran)
 	}
 }
+
 
 func TestOwnInputRecordTravelsThroughTheWorkerEnvironment(t *testing.T) {
 	record := ownInputRecord{OwnTick: 4_294_967_000, UserTick: 12}

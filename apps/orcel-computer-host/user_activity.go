@@ -67,10 +67,6 @@ const ownEventLeadMS uint32 = 32
 
 const ownEventTrailMS uint32 = 64
 
-// focusSettleMS is how long after Orcel moved the focus the system may
-// still deliver the events that activation itself injects.
-const focusSettleMS uint32 = 50
-
 // hookLivenessWaitMS bounds how long a boundary waits for the hook to report
 // Orcel's own events, in hookLivenessStepMS steps.
 const hookLivenessWaitMS uint32 = 200
@@ -275,8 +271,8 @@ type inputGuard struct {
 	// tick the hold ended on, then the tick Orcel's own last call left.
 	baseline uint32
 
-	// lastStart and lastEnd bound Orcel's previous delivery call or focus
-	// change; ownWindow is set once there is one.
+	// lastStart and lastEnd bound Orcel's previous delivery call;
+	// ownWindow is set once there is one.
 	lastStart uint32
 	lastEnd   uint32
 	ownWindow bool
@@ -322,21 +318,31 @@ func (g *inputGuard) check() error {
 	counts, running := g.detector.counts()
 	if !running {
 		g.held = true
-		return userActive("the person's keyboard and pointer activity can no longer be observed, so the rest of the input was not sent")
+		return userActive("the input hook stopped, so the person's activity cannot be determined and the rest of the input was not sent")
 	}
 	want := g.seen.own + g.ownSent
-	for waited := uint32(0); counts.own < want && waited < hookLivenessWaitMS; waited += hookLivenessStepMS {
-		g.clock.sleep(hookLivenessStepMS)
-		counts, running = g.detector.counts()
-		if !running {
-			break
+	if counts.own < want {
+		// The wait is measured on the clock, not by counting sleeps, which
+		// can each last longer than asked.
+		start, clockErr := g.clock.nowTick()
+		for clockErr == nil && running && counts.own < want {
+			now, err := g.clock.nowTick()
+			if err != nil || now-start >= hookLivenessWaitMS {
+				break
+			}
+			g.clock.sleep(hookLivenessStepMS)
+			counts, running = g.detector.counts()
 		}
 	}
-	if g.personSeen(counts) {
+	if running && g.personSeen(counts) {
 		g.held = true
 		return userActive("the person took over the keyboard or pointer (seen by the input hook), so the rest of the input was not sent")
 	}
-	if !running || counts.own < want {
+	if !running {
+		g.held = true
+		return userActive("the input hook stopped, so the person's activity cannot be determined and the rest of the input was not sent")
+	}
+	if counts.own < want {
 		g.held = true
 		return userActive("the input hook stopped seeing Orcel's own input, so the person's activity cannot be determined and the rest of the input was not sent")
 	}
@@ -354,44 +360,21 @@ func (g *inputGuard) check() error {
 }
 
 // ownChange runs one of Orcel's own non-injecting changes (moving the
-// focus) at a guarded boundary. Activating a window can make the system
-// inject events of its own and move the last-input time. Only those are
-// absorbed: an injected event without Orcel's marker during the call and a
-// short settle after it is taken as the activation's, and the last-input
-// tick may then lie in that window. Any hardware event in it is the person,
-// and holds (outcome_unknown, since the focus moved). do reports whether it
-// changed anything.
+// focus) at a guarded boundary. Moving the focus injects no input, so
+// nothing during it is absorbed or excused: the next boundary checks as
+// usual, the hook must count none of the person's events (hardware or
+// injected by another program), and the last-input tick must still be
+// exactly the baseline. A dead hook therefore cannot hide input made while
+// the focus moved: the tick still shows it. A hold after the focus moved is
+// outcome_unknown. do reports whether it changed anything.
 func (g *inputGuard) ownChange(do func() (bool, error)) error {
 	if err := g.check(); err != nil {
 		return err
 	}
-	start, err := g.clock.nowTick()
-	if err != nil {
-		g.held = true
-		return userActive("the clock is unreadable (%v), so the rest of the input was not sent", err)
-	}
 	changed, doErr := do()
-	if !changed {
-		return doErr
+	if changed {
+		g.changed = true
 	}
-	g.changed = true
-	g.clock.sleep(focusSettleMS)
-	end, err := g.clock.nowTick()
-	if err != nil {
-		end = start + focusSettleMS
-	}
-	counts, running := g.detector.counts()
-	if !running {
-		g.held = true
-		return userActive("the person's keyboard and pointer activity can no longer be observed, so the rest of the input was not sent")
-	}
-	if counts.hardware != g.seen.hardware {
-		g.held = true
-		return userActive("the person used the keyboard or pointer while Orcel moved the focus, so the rest of the input was not sent")
-	}
-	g.seen.foreign = counts.foreign
-	g.ownWindow = true
-	g.lastStart, g.lastEnd = start, end
 	return doErr
 }
 
