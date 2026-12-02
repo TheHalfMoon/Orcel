@@ -24,6 +24,7 @@ type fakeWorld struct {
 	hookDown    bool
 	hookDeaf    bool
 	hookRemoved bool
+	oversleep   uint32
 	unreadable  bool
 	sleeps      []uint32
 	sent        int
@@ -58,8 +59,13 @@ func (w *fakeWorld) lastInputTick() (uint32, error) {
 	return w.last, nil
 }
 
+// sleep records the request and advances the clock; with oversleep set,
+// each sleep lasts that many times longer than asked, as SleepEx can.
 func (w *fakeWorld) sleep(ms uint32) {
 	w.sleeps = append(w.sleeps, ms)
+	if w.oversleep > 1 {
+		ms *= w.oversleep
+	}
 	w.advance(ms)
 }
 
@@ -383,6 +389,28 @@ func TestADeafHookHoldsWithinABoundedWait(t *testing.T) {
 	if waited := world.now - before; waited < hookLivenessWaitMS || waited > hookLivenessWaitMS+hookLivenessStepMS {
 		t.Fatalf("waited %d ms for the canary, want about %d", waited, hookLivenessWaitMS)
 	}
+	// Sleeps that last three times longer than asked do not stretch the
+	// wait: it is measured on the clock, not by counting sleeps.
+	world = &fakeWorld{now: 10_000, last: 1_000, oversleep: 3}
+	guard = guardFor(t, world, 1_000)
+	if err := guard.deliver(1, world.inject); err != nil {
+		t.Fatal(err)
+	}
+	world.hookDeaf = true
+	if err := guard.deliver(1, world.inject); err != nil {
+		t.Fatal(err)
+	}
+	before = world.now
+	asked := len(world.sleeps)
+	if err := guard.deliver(1, world.inject); !isUserActive(err) {
+		t.Fatalf("a deaf hook was trusted: %v", err)
+	}
+	if waited := world.now - before; waited < hookLivenessWaitMS || waited > hookLivenessWaitMS+3*hookLivenessStepMS {
+		t.Fatalf("with long sleeps the canary wait took %d ms, want at most %d", waited, hookLivenessWaitMS+3*hookLivenessStepMS)
+	}
+	if slept := len(world.sleeps) - asked; slept >= int(hookLivenessWaitMS/hookLivenessStepMS) {
+		t.Fatalf("the canary wait counted %d sleeps instead of reading the clock", slept)
+	}
 	// A hook that reports late, within the wait, is fine.
 	world = &fakeWorld{now: 10_000, last: 1_000}
 	guard = guardFor(t, world, 1_000)
@@ -433,7 +461,7 @@ func TestStopAfterAFocusChangeIsNeverUserActive(t *testing.T) {
 	if guard.hasChanged() {
 		t.Fatal("a fresh guard reports a change")
 	}
-	guard.markChanged()
+	guard.changed = true
 	if !guard.hasChanged() {
 		t.Fatal("a focus change was not recorded")
 	}

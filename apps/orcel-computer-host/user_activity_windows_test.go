@@ -120,3 +120,85 @@ func TestOrcelsMarkedInjectionIsNotThePersonsLive(t *testing.T) {
 		t.Log("the last-input tick did not move for the injected event; the hook is then the only in-action detector")
 	}
 }
+
+// Gated: moving the focus must not move the last-input tick, or every input
+// into a window that is not already in front would be held. Two disposable
+// windows are opened; the second is put in front, then the focus moves to
+// the first, and GetLastInputInfo must read the same tick before and after.
+// Then the real path runs: the hook, a guard on the live clock, ownChange
+// moving the focus back, and the next boundary, which must not hold. Run
+// only on an idle session with ORCEL_TAKEOVER_FOCUS_LIVE=1; CI sets it on
+// Windows. It injects one mouse move to the pointer's own position first,
+// which is what lets a background process move the focus.
+func TestFocusMoveLeavesTheLastInputTickLive(t *testing.T) {
+	if os.Getenv("ORCEL_TAKEOVER_FOCUS_LIVE") != "1" {
+		t.Skip("set ORCEL_TAKEOVER_FOCUS_LIVE=1 on an idle session to move the focus between two disposable windows")
+	}
+	if err := requireInteractiveStation(); err != nil {
+		t.Fatalf("no interactive window station: %v", err)
+	}
+	first := launchNativeTestWindow(t)
+	second := launchNativeTestWindow(t)
+	var point struct{ X, Y int32 }
+	if ok, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&point))); ok == 0 {
+		t.Fatal("GetCursorPos failed")
+	}
+	nx, ny := virtualScreenNormalizedPoint(int(point.X), int(point.Y))
+	move := mouseEvent(mouseeventfMove|mouseeventfAbsolute|mouseeventfVirtualDesk, nx, ny, 0)
+	if err := sendInputs([]tagINPUT{move}); err != nil {
+		t.Fatalf("inject: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if _, err := focusBoundWindow(second.hwnd); err != nil {
+		t.Fatalf("put the second window in front: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	before, err := currentLastInputTick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed, err := focusBoundWindow(first.hwnd)
+	if err != nil {
+		t.Fatalf("move the focus to the first window: %v", err)
+	}
+	if !changed {
+		t.Fatal("the first window was already in front: the focus did not move")
+	}
+	time.Sleep(100 * time.Millisecond)
+	after, err := currentLastInputTick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("moving the focus moved the last-input tick from %d to %d", before, after)
+	}
+
+	hook, err := startPersonInputHook()
+	if err != nil {
+		t.Fatalf("install the low-level hooks: %v", err)
+	}
+	defer hook.stop()
+	seen, running := hook.counts()
+	if !running {
+		t.Fatal("the hook is not running")
+	}
+	baseline, err := currentLastInputTick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard, err := newInputGuard(systemActivityClock{}, hook, baseline, seen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := guard.ownChange(func() (bool, error) { return focusBoundWindow(second.hwnd) }); err != nil {
+		t.Fatalf("the focus move was held: %v", err)
+	}
+	if !guard.hasChanged() {
+		t.Fatal("the guarded focus move did not move the focus")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if err := guard.check(); err != nil {
+		t.Fatalf("the boundary after a focus move held: %v", err)
+	}
+}

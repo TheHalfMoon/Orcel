@@ -285,10 +285,6 @@ type inputGuard struct {
 	held    bool
 }
 
-// markChanged records that Orcel changed the person's screen (it moved the
-// focus) without an injection call.
-func (g *inputGuard) markChanged() { g.changed = true }
-
 // hasChanged reports whether this action changed anything yet: a stop after
 // that is outcome_unknown, never user_active.
 func (g *inputGuard) hasChanged() bool { return g.calls > 0 || g.changed }
@@ -371,6 +367,9 @@ func (g *inputGuard) ownChange(do func() (bool, error)) error {
 	if err := g.check(); err != nil {
 		return err
 	}
+	// No earlier delivery window carries over the focus move: the next
+	// boundary needs the tick to be exactly the baseline.
+	g.ownWindow = false
 	changed, doErr := do()
 	if changed {
 		g.changed = true
