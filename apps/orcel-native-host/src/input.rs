@@ -24,6 +24,8 @@
 //!   repeated before each chunk.
 //! - [`tick_is_fresh`] is the human-input binding: input is refused when the
 //!   user touched the keyboard or pointer after the kernel read the tick.
+//! - [`QUIET_MS`] is the three-second manual-intervention rule: the first
+//!   unit waits until the person has been idle that long.
 //! - [`occluded_at`] is the z-order check for macOS (X11 uses the XP-07
 //!   exposure check). A window the stacking order cannot prove clear is not
 //!   a target.
@@ -74,12 +76,16 @@ const MAX_COORDINATE: i64 = 1_000_000;
 /// jitter only. The readers have at most 10 ms resolution, so a keystroke or a
 /// pointer move after the read is above this.
 pub const TICK_TOLERANCE_MS: u32 = 30;
-/// The person must have been quiet this long before the first unit: the
-/// baseline the kernel read is taken right after the Approve click, and a
-/// person still typing or moving at that moment is not a person who agreed to
-/// this input. The worker waits out the remainder and requires the tick not to
-/// move meanwhile.
-pub const QUIET_MS: u32 = 250;
+/// The founder's three-second manual-intervention rule: the person must have
+/// been quiet this long before the first unit, so the agent never competes
+/// with them for the keyboard or pointer. The baseline the kernel read is
+/// taken right after the Approve click, and a person still typing or moving
+/// then is not a person who agreed to this input. The worker waits out the
+/// remainder and requires the tick not to move meanwhile; a move is
+/// `user_active`. The value is `QUIET_MS` of the browser takeover machine
+/// (`crates/orcel-browser-session/src/machine.rs`), the single source of
+/// truth; `quiet_period_is_the_browser_takeover_quiet` pins the two together.
+pub const QUIET_MS: u32 = 3_000;
 /// The most a window may move or resize between the plan and a unit, in
 /// points, before the plan is stale.
 pub const FRAME_DRIFT_POINTS: f64 = 1.0;
@@ -1353,12 +1359,42 @@ mod tests {
 
     #[test]
     fn the_person_must_have_been_quiet_before_the_first_unit() {
-        assert_eq!(quiet_remaining_ms(10_000, 9_000), 0);
+        assert_eq!(quiet_remaining_ms(10_000, 6_000), 0);
+        assert_eq!(quiet_remaining_ms(10_000, 9_000), 2_000);
         assert_eq!(quiet_remaining_ms(10_000, 10_000 - QUIET_MS), 0);
         assert_eq!(quiet_remaining_ms(10_000, 9_900), QUIET_MS - 100);
         assert_eq!(quiet_remaining_ms(10_000, 10_000), QUIET_MS);
         // An input stamped in the future of the clock is not quiet either.
         assert_eq!(quiet_remaining_ms(10_000, 10_500), QUIET_MS);
+    }
+
+    /// The three-second rule: held at 2999 ms after the person's last input,
+    /// released at exactly 3000 ms, and every newer input restarts it.
+    #[test]
+    fn held_at_2999_ms_and_released_at_3000_ms() {
+        assert_eq!(QUIET_MS, 3_000);
+        assert_eq!(quiet_remaining_ms(20_000 + 2_999, 20_000), 1);
+        assert_eq!(quiet_remaining_ms(20_000 + 3_000, 20_000), 0);
+        // A newer input at 21_000 resets it: 2999 ms after it is still held.
+        assert_eq!(quiet_remaining_ms(21_000 + 2_999, 21_000), 1);
+        assert_eq!(quiet_remaining_ms(21_000 + 3_000, 21_000), 0);
+        // Across the wrap of the millisecond clock.
+        assert_eq!(quiet_remaining_ms(2_999, 0), 1);
+        assert_eq!(quiet_remaining_ms(1_000, u32::MAX - 1_999), 0);
+    }
+
+    /// The browser takeover machine's `QUIET_MS` is the single source of
+    /// truth for the quiet period; this host may not drift from it.
+    #[test]
+    fn quiet_period_is_the_browser_takeover_quiet() {
+        let machine = include_str!("../../../crates/orcel-browser-session/src/machine.rs");
+        let declared = machine
+            .lines()
+            .find_map(|line| line.strip_prefix("pub const QUIET_MS: u64 = "))
+            .and_then(|rest| rest.strip_suffix(';'))
+            .expect("machine.rs declares pub const QUIET_MS: u64")
+            .replace('_', "");
+        assert_eq!(declared.parse::<u64>().unwrap(), u64::from(QUIET_MS));
     }
 
     fn window(id: u64, x: f64, y: f64, w: f64, h: f64, z: Option<i64>) -> WindowInfo {

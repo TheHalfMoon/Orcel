@@ -1,0 +1,104 @@
+//go:build windows
+
+// Copyright 2026 TheHalfMoon contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"os"
+	"testing"
+	"time"
+	"unsafe"
+)
+
+// The keyboard event overlays KEYBDINPUT on the INPUT union: its
+// dwExtraInfo must sit where Windows reads it, inside the union.
+func TestKeyboardEventCarriesTheMarkerInKeybdInputLayout(t *testing.T) {
+	event := keyEvent(0x41, 0x1e, keyeventfScancode)
+	overlay := (*keybdInput)(unsafe.Pointer(&event.mi))
+	if overlay.wVk != 0x41 || overlay.wScan != 0x1e || overlay.dwFlags != keyeventfScancode {
+		t.Fatalf("overlay=%+v", *overlay)
+	}
+	if overlay.dwExtraInfo != orcelInputMarker {
+		t.Fatalf("keyboard dwExtraInfo=%#x marker=%#x", overlay.dwExtraInfo, orcelInputMarker)
+	}
+	if unsafe.Sizeof(keybdInput{}) > unsafe.Sizeof(mouseInput{}) {
+		t.Fatal("KEYBDINPUT does not fit the INPUT union")
+	}
+	if mouseEvent(mouseeventfMove, 0, 0, 0).mi.dwExtraInfo != orcelInputMarker {
+		t.Fatal("mouse events do not carry the marker")
+	}
+	if orcelInputMarker == 0 {
+		t.Fatal("no marker: every injected event would count as the person's")
+	}
+}
+
+// The hook installs without elevation, reports itself running, and stops.
+// It only observes: it sends nothing and passes every event on unchanged.
+func TestPersonInputHookInstallsAndStops(t *testing.T) {
+	if err := requireInteractiveStation(); err != nil {
+		t.Skipf("no interactive window station: %v", err)
+	}
+	hook, err := startPersonInputHook()
+	if err != nil {
+		t.Fatalf("install the low-level hooks: %v", err)
+	}
+	if _, running := hook.realInputSeen(); !running {
+		hook.stop()
+		t.Fatal("the hook does not report running")
+	}
+	if _, err := startPersonInputHook(); err == nil {
+		t.Fatal("a second hook started while one runs")
+	}
+	hook.stop()
+	if _, running := hook.realInputSeen(); running {
+		t.Fatal("a stopped hook still reports running")
+	}
+	again, err := startPersonInputHook()
+	if err != nil {
+		t.Fatalf("reinstall: %v", err)
+	}
+	again.stop()
+}
+
+// Gated: injects one zero-distance relative mouse move, which moves nothing
+// on screen, and requires the hook to see it as Orcel's own while the
+// last-input tick moves. Run only on an idle session with
+// ORCEL_TAKEOVER_INJECT_LIVE=1; it never runs by default.
+func TestOrcelsMarkedInjectionIsNotThePersonsLive(t *testing.T) {
+	if os.Getenv("ORCEL_TAKEOVER_INJECT_LIVE") != "1" {
+		t.Skip("set ORCEL_TAKEOVER_INJECT_LIVE=1 on an idle session to inject one zero-distance mouse move")
+	}
+	if err := requireInteractiveStation(); err != nil {
+		t.Fatalf("no interactive window station: %v", err)
+	}
+	hook, err := startPersonInputHook()
+	if err != nil {
+		t.Fatalf("install the low-level hooks: %v", err)
+	}
+	defer hook.stop()
+	before, _ := hook.realInputSeen()
+	tickBefore, err := currentLastInputTick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sendInputs([]tagINPUT{mouseEvent(mouseeventfMove, 0, 0, 0)}); err != nil {
+		t.Fatalf("inject: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	after, running := hook.realInputSeen()
+	if !running {
+		t.Fatal("the hook stopped")
+	}
+	if after != before {
+		t.Fatalf("the hook counted %d person events around Orcel's own injection (was the session idle?)", after-before)
+	}
+	tickAfter, err := currentLastInputTick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tickAfter == tickBefore {
+		t.Log("the last-input tick did not move for the injected event; the hook is then the only in-action detector")
+	}
+}

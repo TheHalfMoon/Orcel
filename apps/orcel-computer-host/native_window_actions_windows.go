@@ -58,8 +58,15 @@ func nativeWindowAction(req hostRequest) hostResponse {
 	if _, _, err := validateBoundWindow(req); err != nil {
 		return failure(req.ID, "target_stale", err.Error())
 	}
-	if err := requireExpectedLastInput(req); err != nil {
-		return failure(req.ID, "cancelled", err.Error())
+	// The three-second rule: a window action moves focus and windows under
+	// the person, so it is held until they have been idle, like raw input.
+	held, err := beginHeldAction(req)
+	if err != nil {
+		return heldFailure(req, nil, err, userActiveCode)
+	}
+	defer held.hook.stop()
+	if _, _, err := validateBoundWindow(req); err != nil {
+		return failure(req.ID, "target_stale", err.Error())
 	}
 	hwnd := windows.HWND(uintptr(req.HWND))
 
@@ -97,10 +104,10 @@ func nativeWindowAction(req hostRequest) hostResponse {
 		return failure(req.ID, "capability_denied", "window action is not mapped")
 	}
 
-	if err := requireExpectedLastInput(req); err != nil && req.WindowAction == "focus" {
-		// Focus acquisition may itself race with human input. Report cancellation
+	if err := held.guard.check(); err != nil && req.WindowAction == "focus" {
+		// Focus acquisition may itself race with human input. Report it
 		// instead of silently continuing into a broader follow-on action.
-		return failure(req.ID, "cancelled", err.Error())
+		return failure(req.ID, userActiveCode, err.Error())
 	}
 	resp := success(req.ID)
 	resp.Action = &actionFact{State: "completed", Action: "window_" + req.WindowAction}
