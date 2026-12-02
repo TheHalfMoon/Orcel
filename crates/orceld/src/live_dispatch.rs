@@ -2331,6 +2331,10 @@ mod full {
         // prompt; a held page whose check is gone starts its way back.
         session.worker.check_challenge();
         let mut result = act(workspace, approval, request, session, action);
+        // WPB-01b: an action that opened a lifetime names its engine (and
+        // any fallback) on the audit chain, once per change.
+        let engine = session.worker.engine_status();
+        session.note_engine(engine);
         // An action that may have opened another document or tab is
         // followed by a check of what it opened; every reply says which
         // pages need the person.

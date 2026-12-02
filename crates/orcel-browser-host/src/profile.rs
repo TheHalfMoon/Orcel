@@ -94,6 +94,32 @@ pub fn mark_profile(dir: &Path, engine_fingerprint: &str) -> Result<AutomationPr
     })
 }
 
+/// WPB-01b: the engine fingerprint a marked profile directory was made
+/// for, read only (`None` for an unmarked directory or a marker that is
+/// not Orcel's). It decides which engine to prefer, never whether the
+/// directory is adopted: `adopt_profile` still checks the marker in full.
+#[cfg(any(
+    test,
+    all(
+        windows,
+        any(feature = "live-browser-test", feature = "live-browser-dev")
+    )
+))]
+pub fn marked_engine(dir: &Path) -> Option<String> {
+    let raw = fs::read(dir.join(MARKER_FILE)).ok()?;
+    if raw.len() > 4096 {
+        return None;
+    }
+    let marker: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    if marker.get("schema").and_then(|v| v.as_str()) != Some(MARKER_SCHEMA) {
+        return None;
+    }
+    marker
+        .get("engine_fingerprint")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+}
+
 /// Adopt an existing directory only if it carries our marker for this
 /// engine. Anything else is refused, never repaired.
 pub fn adopt_profile(dir: &Path, engine_fingerprint: &str) -> Result<AutomationProfile, HostError> {
@@ -184,6 +210,26 @@ mod tests {
         let dir = profile.dir().to_path_buf();
         profile.destroy().unwrap();
         assert!(!dir.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// WPB-01b: the engine a marked profile was made for is read back;
+    /// an unmarked or foreign directory names none.
+    #[test]
+    fn wpb01b_the_marked_engine_is_read_back_and_nothing_else() {
+        let root = temp_root("wpb01b-marked");
+        let data = root.join("data");
+        fs::create_dir_all(&data).unwrap();
+        assert_eq!(marked_engine(&data), None);
+        mark_profile(&data, "Chromium:C:/chrome/chrome.exe").unwrap();
+        assert_eq!(
+            marked_engine(&data).as_deref(),
+            Some("Chromium:C:/chrome/chrome.exe")
+        );
+        fs::write(data.join(MARKER_FILE), b"{\"engine_fingerprint\":\"x\"}").unwrap();
+        assert_eq!(marked_engine(&data), None, "not Orcel's marker schema");
+        fs::write(data.join(MARKER_FILE), b"not json").unwrap();
+        assert_eq!(marked_engine(&data), None);
         let _ = fs::remove_dir_all(&root);
     }
 

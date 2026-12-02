@@ -33,7 +33,7 @@
 
 use crate::actuation::{target_digest, ActuationTarget, ApprovalToken, FormInput, SupportedAction};
 use crate::confinement::AdmittedDestination;
-use crate::discovery::{select_worker_engine, EngineReport, SearchConfig};
+use crate::discovery::{select_worker_engine_for, EngineReport, SearchConfig};
 use crate::error::{HostError, UnavailableReason};
 use crate::observation::{DocumentIdentity, ObservationScope, ObservedNode, PageIdentity};
 use crate::proto::{decode_frame, write_frame};
@@ -1447,7 +1447,13 @@ fn open(
     let pin = destination.pin();
     // WPB-01a: the first installed engine that verifies and that the worker
     // is qualified on; any engine passed over is named in the reply.
-    let choice = select_worker_engine(&SearchConfig::production())?;
+    // WPB-01b: a persistent profile prefers the engine it was marked for
+    // (read only here; the profile check below adopts it in full).
+    let profile_family = match &args.persistent_profile {
+        Some(dir) => crate::profile::marked_engine(&crate::persistent_profile::checked_dir(dir)?),
+        None => None,
+    };
+    let choice = select_worker_engine_for(&SearchConfig::production(), profile_family.as_deref())?;
     let (engine, engine_report) = (choice.engine, choice.report);
     // SG-000135 OB-04: a persistent Orcel-managed profile is used in place
     // (checked, never removed); otherwise a fresh ephemeral one.

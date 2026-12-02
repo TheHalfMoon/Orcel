@@ -745,6 +745,9 @@ pub(crate) struct BrokerSession<W> {
     /// SG-000135 SH-2: actions whose effect is unknown or whose receipt the
     /// audit chain refused; a session with any cannot switch mode.
     unsettled: u64,
+    /// WPB-01b: the engine report last written to the audit chain, so a
+    /// lifetime on another engine (or after a fallback) is chained once.
+    engine_chained: Value,
     _slot: DeviceSlot,
 }
 
@@ -1005,6 +1008,24 @@ impl<W> BrokerSession<W> {
 
     /// SG-000135 OB-05: the session's start or end, chained (best effort:
     /// a chain that refuses it refuses the next action's intent anyway).
+    /// WPB-01b: write the engine the session's latest lifetime runs on to
+    /// the audit chain (`engine_selected`: the engine, its version, whether
+    /// selection fell back and every engine passed over, never a path),
+    /// once per change. `engine` is the worker's `engine_status`; `null`
+    /// (no lifetime yet) writes nothing.
+    pub(crate) fn note_engine(&mut self, engine: Value) {
+        if engine.is_null() || engine == self.engine_chained {
+            return;
+        }
+        self.chain_session_event(json!({
+            "source": SOURCE_SESSION,
+            "event": "engine_selected",
+            "session_id": self.id,
+            "engine": engine,
+        }));
+        self.engine_chained = engine;
+    }
+
     fn chain_session_event(&self, detail: Value) {
         if let Some(chain) = &self.audit {
             let _ = chain.append(orcel_audit::EventDraft {
@@ -1419,6 +1440,7 @@ impl<W: SessionWorker> Broker<W> {
             latency_total_ms: 0,
             latency_max_ms: 0,
             unsettled: 0,
+            engine_chained: Value::Null,
             _slot: slot,
         };
         // SG-000135 OB-05: the session's start, chained (the task label as a
@@ -3162,6 +3184,55 @@ mod tests {
     /// file is named on the chain and reported pruned; a persistent
     /// profile's evidence goes when the profile is deleted, and is reported
     /// removed.
+    /// WPB-01b: the engine a session runs on is chained once per change,
+    /// nothing is written before a lifetime, and the receipts still verify.
+    #[test]
+    fn wpb01b_the_session_engine_is_chained_once_per_change() -> Result<(), String> {
+        let mut scene = Scene::new("wpb01b-engine");
+        let (mut broker, chain_path, _store) = chained(&scene, INSTANCE, "engine")?;
+        let id = scene
+            .create(&mut broker, "client-a", "1")
+            .map_err(|e| e.message)?;
+        let session = broker.session("client-a", &id).map_err(|e| e.message)?;
+        let chrome = json!({
+            "engine": "chromium",
+            "version": "158.0.8127.89",
+            "fell_back": true,
+            "passed_over": [{"engine": "edge", "version": "158.0.4400.10", "reason": "not_qualified"}],
+        });
+        let edge = json!({
+            "engine": "edge",
+            "version": "157.0.4341.60",
+            "fell_back": false,
+            "passed_over": [],
+        });
+        session.note_engine(Value::Null);
+        session.note_engine(chrome.clone());
+        act_once(
+            session,
+            draft("browser_open", None),
+            record("browser_open", "done"),
+            10,
+        )?;
+        session.note_engine(chrome.clone());
+        session.note_engine(edge.clone());
+        let chained: Vec<Value> = events(&chain_path)?
+            .into_iter()
+            .map(|event| event.detail)
+            .filter(|detail| detail["event"] == "engine_selected")
+            .collect();
+        assert_eq!(chained.len(), 2, "{chained:?}");
+        assert_eq!(chained[0]["session_id"], json!(id));
+        assert_eq!(chained[0]["engine"], chrome);
+        assert_eq!(chained[1]["engine"], edge);
+        assert!(!serde_json::to_string(&chained)
+            .map_err(|e| e.to_string())?
+            .contains(":\\"));
+        let report = crate::browser_receipts::verify_receipts(&chain_path, None, None, None)?;
+        assert!(!report.broken, "{}", report.value);
+        Ok(())
+    }
+
     #[test]
     fn ob05_pruned_and_profile_evidence_is_reported_not_missing() -> Result<(), String> {
         let mut scene = Scene::new("ob05-retention");

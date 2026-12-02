@@ -260,6 +260,10 @@ pub enum PassOverReason {
     /// The live worker is not qualified on this engine's kind and major
     /// (A10, `QUALIFIED_WORKER_ENGINES`).
     NotQualified,
+    /// WPB-01b: the session's persistent profile was made with another
+    /// engine (family and path), and a qualified engine of that family is
+    /// installed, so this one was not used.
+    ProfileEngine,
 }
 
 /// A verified engine that selection did not choose: its kind and version,
@@ -320,18 +324,72 @@ pub struct EngineChoice {
 /// at `b06e2533`); no code is copied, and agent-browser's engine launchers,
 /// which use a debugging port, are not used.
 pub fn select_worker_engine(search: &SearchConfig) -> Result<EngineChoice, HostError> {
-    first_qualified(candidates(search), verify_candidate)
+    select_worker_engine_for(search, None)
 }
 
+/// WPB-01b: as [`select_worker_engine`], for a lifetime in a persistent
+/// Orcel-managed profile marked for `profile_family`
+/// ([`Engine::profile_family`]): a qualified engine of that family wins
+/// over an earlier qualified engine of another one, which is passed over
+/// with [`PassOverReason::ProfileEngine`], so the profile keeps the engine
+/// it was made with. With no qualified engine of that family, the first
+/// qualified engine is chosen as without a profile, and the profile check
+/// refuses it as before (a profile is never re-marked for another engine).
+pub fn select_worker_engine_for(
+    search: &SearchConfig,
+    profile_family: Option<&str>,
+) -> Result<EngineChoice, HostError> {
+    first_qualified_for(candidates(search), verify_candidate, profile_family)
+}
+
+#[cfg(test)]
 fn first_qualified(
     candidates: Vec<PathBuf>,
     verify: impl Fn(&Path) -> Result<Engine, HostError>,
 ) -> Result<EngineChoice, HostError> {
+    first_qualified_for(candidates, verify, None)
+}
+
+fn passed(engine: &Engine, reason: PassOverReason) -> PassedOver {
+    PassedOver {
+        engine: engine.kind.as_str().to_owned(),
+        version: engine.version.clone(),
+        reason,
+    }
+}
+
+fn first_qualified_for(
+    candidates: Vec<PathBuf>,
+    verify: impl Fn(&Path) -> Result<Engine, HostError>,
+    profile_family: Option<&str>,
+) -> Result<EngineChoice, HostError> {
     let mut timed_out = false;
     let mut unqualified = false;
     let mut passed_over = Vec::new();
+    // The first qualified engine of another family than the profile's, with
+    // what was passed over before it: the choice if no engine of the
+    // profile's family qualifies.
+    let mut other_family: Option<EngineChoice> = None;
     for path in candidates {
         match verify(&path) {
+            Ok(engine)
+                if engine.worker_qualified()
+                    && profile_family.is_some_and(|family| engine.profile_family() != family) =>
+            {
+                if other_family.is_none() {
+                    other_family = Some(EngineChoice {
+                        report: EngineReport {
+                            engine: engine.kind.as_str().to_owned(),
+                            version: engine.version.clone(),
+                            passed_over: passed_over.clone(),
+                        },
+                        engine: engine.clone(),
+                    });
+                }
+                if passed_over.len() < MAX_PASSED_OVER {
+                    passed_over.push(passed(&engine, PassOverReason::ProfileEngine));
+                }
+            }
             Ok(engine) if engine.worker_qualified() => {
                 let report = EngineReport {
                     engine: engine.kind.as_str().to_owned(),
@@ -343,11 +401,7 @@ fn first_qualified(
             Ok(engine) => {
                 unqualified = true;
                 if passed_over.len() < MAX_PASSED_OVER {
-                    passed_over.push(PassedOver {
-                        engine: engine.kind.as_str().to_owned(),
-                        version: engine.version.clone(),
-                        reason: PassOverReason::NotQualified,
-                    });
+                    passed_over.push(passed(&engine, PassOverReason::NotQualified));
                 }
             }
             Err(HostError::Unavailable(UnavailableReason::VerificationTimedOut)) => {
@@ -356,6 +410,9 @@ fn first_qualified(
             Err(HostError::Unavailable(_)) => continue,
             Err(other) => return Err(other),
         }
+    }
+    if let Some(choice) = other_family {
+        return Ok(choice);
     }
     Err(HostError::Unavailable(if timed_out {
         UnavailableReason::VerificationTimedOut
@@ -1786,6 +1843,61 @@ mod tests {
             select(&["io", "chrome-158.0.8127.89"]),
             Err(HostError::Platform(_))
         ));
+    }
+
+    /// WPB-01b: a persistent profile keeps the engine it was made with.
+    #[test]
+    fn wpb01b_a_persistent_profile_prefers_the_engine_it_was_made_with() {
+        let names = ["edge-157.0.4341.60", "chrome-158.0.8127.89"];
+        let select_for = |family: Option<&'static str>| {
+            first_qualified_for(paths_of(&names), stand_in_verify, family)
+        };
+        // Made with Chrome: Chrome is chosen, and the earlier qualified Edge
+        // is named as passed over for the profile.
+        let choice = select_for(Some("Chromium:chrome-158.0.8127.89")).expect("Chrome");
+        assert_eq!(choice.engine.path, PathBuf::from(names[1]));
+        assert_eq!(
+            choice.report.passed_over,
+            vec![PassedOver {
+                engine: "edge".into(),
+                version: "157.0.4341.60".into(),
+                reason: PassOverReason::ProfileEngine,
+            }]
+        );
+        // Made with Edge, or no profile: the first qualified engine, as
+        // before, with nothing passed over.
+        for family in [Some("Edge:edge-157.0.4341.60"), None] {
+            let choice = select_for(family).expect("Edge");
+            assert_eq!(choice.engine.path, PathBuf::from(names[0]));
+            assert!(!choice.report.fell_back());
+        }
+        // Made with an engine that is gone or no longer qualified: the first
+        // qualified engine, exactly as without a profile (the profile check
+        // then refuses it; a profile is never re-marked).
+        let choice = select_for(Some("Chromium:elsewhere/chrome")).expect("first qualified");
+        assert_eq!(choice.engine.path, PathBuf::from(names[0]));
+        assert!(!choice.report.fell_back());
+        let gone = first_qualified_for(
+            paths_of(&["edge-157.0.4341.60", "chrome-159.0.1.2"]),
+            stand_in_verify,
+            Some("Chromium:chrome-159.0.1.2"),
+        )
+        .expect("the qualified Edge");
+        assert_eq!(gone.report.engine, "edge");
+        assert!(!gone.report.fell_back());
+        // With no qualified engine at all, the refusal is unchanged.
+        assert_eq!(
+            unavailable_reason(first_qualified_for(
+                paths_of(&["edge-158.0.1.2"]),
+                stand_in_verify,
+                Some("Edge:edge-158.0.1.2"),
+            )),
+            Some(UnavailableReason::UnsupportedEngine)
+        );
+        assert_eq!(
+            serde_json::to_value(PassOverReason::ProfileEngine).expect("serializes"),
+            serde_json::json!("profile_engine")
+        );
     }
 
     #[test]

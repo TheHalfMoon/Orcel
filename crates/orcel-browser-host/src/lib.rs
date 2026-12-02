@@ -112,8 +112,8 @@ pub use crawl::{
 };
 pub use crawl_scope::PatternKind;
 pub use discovery::{
-    discover_engine, select_worker_engine, Engine, EngineChoice, EngineKind, EngineReport,
-    PassOverReason, PassedOver, SearchConfig,
+    discover_engine, select_worker_engine, select_worker_engine_for, Engine, EngineChoice,
+    EngineKind, EngineReport, PassOverReason, PassedOver, SearchConfig,
 };
 pub use error::{DownloadFailure, HostError, UnavailableReason};
 pub use exposure::{
