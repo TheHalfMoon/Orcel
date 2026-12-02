@@ -19,11 +19,12 @@
 //! since SG-000095).
 //!
 //! The runtime session comes from the platform
-//! ([`crate::platform::Platform::begin_runtime_session`]). macOS has no Full
-//! User session until its Full User lease exists (MAC-M2-01), so there the
-//! MCP session starts without one and passes no session id on: the Full
-//! User tools refuse with the error they give without a lease, and nothing
-//! pretends a session exists.
+//! ([`crate::platform::Platform::begin_runtime_session`]). On macOS the Full
+//! User lease exists in the library (MAC-M2-01 slice 1) but is not switched
+//! on: `MacosPlatform` opens no runtime session until the macOS activation
+//! spec, so there the MCP session starts without one and passes no session
+//! id on. The Full User tools refuse with the error they give without a
+//! lease (`AUTHORITY_UNAVAILABLE`), and nothing pretends a session exists.
 
 use crate::config::Config;
 use crate::full_control::RuntimeSessionRecord;

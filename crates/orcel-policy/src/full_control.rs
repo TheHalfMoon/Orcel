@@ -683,6 +683,9 @@ pub fn current_macos_identity() -> Result<NativeWindowsIdentity, PolicyError> {
     let uid = session
         .uid
         .ok_or_else(|| unavailable("macOS effective uid is unavailable"))?;
+    if uid == 0 {
+        return Err(denied("a Full User lease is never issued to root"));
+    }
     let audit_session_id = session
         .session_id
         .filter(|id| session.session_verified && *id != 0)
@@ -745,16 +748,22 @@ fn binding_digest(
 
 /// The lease's user principal: a Windows SID, or the macOS principal
 /// ([`macos_principal`], MAC-M2-01). Only the shape is checked here; the
-/// binding is checked by equality with the caller's own identity.
+/// binding is checked by equality with the caller's own identity. The
+/// macOS shape is accepted on every OS (it is only a string here); root
+/// (`macos-uid-0`) is refused as a principal, as `orcel install` refuses
+/// root.
 fn validate_sid(value: &str) -> Result<(), PolicyError> {
     validate_field("Windows user SID", value)?;
     if value.starts_with("S-1-") {
         return Ok(());
     }
     if let Some(uid) = value.strip_prefix(MACOS_PRINCIPAL_PREFIX) {
+        if uid == "0" {
+            return Err(denied("a Full User lease is never issued to root"));
+        }
         if !uid.is_empty()
             && uid.bytes().all(|byte| byte.is_ascii_digit())
-            && (uid == "0" || !uid.starts_with('0'))
+            && !uid.starts_with('0')
             && uid.parse::<u32>().is_ok()
         {
             return Ok(());
@@ -1121,9 +1130,12 @@ mod tests {
 
     #[test]
     fn macos_principal_shape_is_exact() {
-        for good in ["macos-uid-0", "macos-uid-501", "macos-uid-4294967295"] {
+        for good in ["macos-uid-1", "macos-uid-501", "macos-uid-4294967295"] {
             assert!(validate_sid(good).is_ok(), "{good}");
         }
+        // Root is never a lease principal, as `orcel install` refuses root.
+        let root = validate_sid("macos-uid-0").unwrap_err();
+        assert_eq!(root.code, FailureCode::CapabilityDenied);
         for bad in [
             "macos-uid-",
             "macos-uid-01",
@@ -1137,6 +1149,22 @@ mod tests {
             assert!(validate_sid(bad).is_err(), "{bad}");
         }
         assert_eq!(macos_principal(501), "macos-uid-501");
+        let for_root = issue_full_control(
+            &local_proof(),
+            FullControlLeaseRequest {
+                mode: AuthorityMode::FullUser,
+                windows_user_sid: macos_principal(0),
+                logon_session_id: 100_001,
+                device_id: DEVICE.into(),
+                orcel_session_id: ORCEL_SESSION.into(),
+                policy_revision: POLICY.into(),
+                authority_epoch: 11,
+                issued_at_ms: NOW,
+                duration_ms: 60_000,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(for_root.code, FailureCode::CapabilityDenied);
     }
 
     #[cfg(target_os = "macos")]

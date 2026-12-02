@@ -343,6 +343,104 @@ pub fn open_private_append(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// The largest private state file [`read_private`] reads.
+pub const PRIVATE_READ_LIMIT: u64 = 1024 * 1024;
+
+/// Reads a private state file (an authority key, a lease store) without
+/// following a link at `path`, and only after checking, through the open
+/// handle, that only its owner can use it.
+///
+/// On Unix the open uses `O_NOFOLLOW` (a symbolic link fails) and
+/// `O_NONBLOCK` (a FIFO never holds it); the file must then be a regular
+/// file owned by the effective uid with mode exactly `0600`. On Windows the
+/// open uses `FILE_FLAG_OPEN_REPARSE_POINT`, so a symbolic link or junction
+/// is opened itself and refused; the file must be a regular file whose
+/// owner and DACL admit nobody but the user, `SYSTEM` and Administrators.
+/// Anything else is [`io::ErrorKind::PermissionDenied`]; a missing file is
+/// [`io::ErrorKind::NotFound`], and a file over [`PRIVATE_READ_LIMIT`] is
+/// refused. Only the last path component is held to this; the folders
+/// above it are the private state root's (`paths::ensure_private_dir`).
+pub fn read_private(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = open_private_read(path)?;
+    check_private_read(path, &file)?;
+    let mut bytes = Vec::new();
+    (&file)
+        .take(PRIVATE_READ_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > PRIVATE_READ_LIMIT {
+        return Err(refused(path, "is larger than a state file may be"));
+    }
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+fn open_private_read(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|error| {
+            if error.raw_os_error() == Some(libc::ELOOP) {
+                refused(path, "is a symbolic link")
+            } else {
+                error
+            }
+        })
+}
+
+#[cfg(unix)]
+fn check_private_read(path: &Path, file: &File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(refused(path, "is not a regular file"));
+    }
+    if Some(metadata.uid()) != crate::session::effective_uid() {
+        return Err(refused(path, "is owned by another user"));
+    }
+    let mode = metadata.mode() & 0o7777;
+    if mode != 0o600 {
+        return Err(refused(path, &format!("has mode {mode:o}, not 600")));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_private_read(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn check_private_read(path: &Path, file: &File) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    let metadata = file.metadata()?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(refused(path, "is a symbolic link or reparse point"));
+    }
+    if !metadata.is_file() {
+        return Err(refused(path, "is not a regular file"));
+    }
+    tighten_existing(path, file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_private_read(path: &Path) -> io::Result<File> {
+    Err(refused(path, "cannot be checked on this platform"))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn check_private_read(path: &Path, _file: &File) -> io::Result<()> {
+    Err(refused(path, "cannot be checked on this platform"))
+}
+
 /// Takes `O_NONBLOCK` off an open file.
 #[cfg(unix)]
 fn blocking(file: &File) -> io::Result<()> {
@@ -846,6 +944,83 @@ mod tests {
             }
             assert_eq!(std::fs::read(&path).expect("read"), winners[0].to_vec());
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A private state file reads back; a missing one is `NotFound`.
+    #[test]
+    fn a_private_file_reads_back() {
+        let dir = sandbox("read-private");
+        let path = dir.join("authority.key");
+        write_private_atomic(&path, b"secret").expect("write");
+        assert_eq!(read_private(&path).expect("read"), b"secret");
+        let missing = read_private(&dir.join("absent")).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A link at the name is refused, never followed, even to a private
+    /// file of the same user; so are a FIFO and any mode but exactly 0600.
+    #[cfg(unix)]
+    #[test]
+    fn a_private_read_refuses_links_fifos_and_other_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = sandbox("read-private-unix");
+        let real = dir.join("real.key");
+        write_private_atomic(&real, b"secret").expect("write");
+        let link = dir.join("authority.key");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        let error = read_private(&link).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        let dangling = dir.join("dangling.key");
+        std::os::unix::fs::symlink(dir.join("nothing"), &dangling).expect("dangling");
+        assert_eq!(
+            read_private(&dangling).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        for mode in [0o400, 0o640, 0o604, 0o700, 0o4600] {
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(mode)).expect("chmod");
+            let error = read_private(&real).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{mode:o}");
+        }
+        let fifo = dir.join("fifo.key");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        assert_eq!(
+            read_private(&fifo).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Windows: a file others can read is refused, and so is a symbolic
+    /// link (made when this account may make one).
+    #[cfg(windows)]
+    #[test]
+    fn a_private_read_refuses_shared_files_and_links() {
+        let dir = sandbox("read-private-win");
+        let path = dir.join("authority.key");
+        write_private_atomic(&path, b"secret").expect("write");
+        let link = dir.join("link.key");
+        if std::os::windows::fs::symlink_file(&path, &link).is_ok() {
+            let error = read_private(&link).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        }
+        let status = std::process::Command::new("icacls")
+            .arg(&path)
+            .args(["/grant", "*S-1-1-0:(R)"])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("icacls");
+        assert!(status.success());
+        assert_eq!(
+            read_private(&path).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

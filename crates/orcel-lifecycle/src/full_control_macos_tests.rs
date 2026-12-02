@@ -96,6 +96,18 @@ fn check(
     )
 }
 
+/// The whole desktop-input check as `status` runs it: the key read from
+/// the layout (never through a link), then the store.
+fn full_check(
+    layout: &Layout,
+    identity: &NativeWindowsIdentity,
+    session_id: &str,
+    now: u64,
+) -> Result<FullControlLease, orcel_policy::PolicyError> {
+    let key = full_control_store::read_key(&full_control_store::authority_key_path(&layout.root))?;
+    check(layout, &key, identity, session_id, now)
+}
+
 fn identity() -> NativeWindowsIdentity {
     orcel_policy::full_control::current_lease_identity().expect("the macOS lease identity")
 }
@@ -106,8 +118,8 @@ fn mac_m2_01_key_and_identity_are_native() {
     let key = key(&layout);
     assert!(key.iter().any(|byte| *byte != 0));
     let key_path = full_control_store::authority_key_path(&layout.root);
-    let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode & 0o077, 0, "authority.key mode {mode:o}");
+    let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o600, "authority.key mode {mode:o}");
     assert_eq!(full_control_store::read_key(&key_path).unwrap(), key);
     let identity = identity();
     let uid = orcel_platform::session::effective_uid().unwrap();
@@ -122,6 +134,73 @@ fn mac_m2_01_key_and_identity_are_native() {
         "MAC-M2-01-EVIDENCE key source=getentropy bytes=32 nonzero=true mode={mode:o} identity=macos-uid audit_session_bound=true session_owner=live"
     );
     let _ = std::fs::remove_dir_all(&layout.root);
+}
+
+/// Any process of the same user can put a symbolic link at the key's or
+/// the store's name. Status, revoke and grant refuse it instead of reading
+/// through it, and a store others can read is refused too.
+#[test]
+fn mac_m2_01_state_files_are_never_read_through_a_link() {
+    let real = layout("link-target");
+    let record = session(&real);
+    let key = key(&real);
+    let identity = identity();
+    let now = orcel_approval::now_ms();
+    grant(&real, &key, &identity, &record, now);
+    let real_store_bytes = std::fs::read(store(&real)).unwrap();
+
+    // The key's name is a link to a real, private key.
+    let linked = layout("link-key");
+    let dir = full_control_store::authority_dir(&linked.root);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(
+        full_control_store::authority_key_path(&real.root),
+        full_control_store::authority_key_path(&linked.root),
+    )
+    .unwrap();
+    assert!(status(&linked).is_err());
+    assert!(revoke_full_user(&linked).is_err());
+    let asked = std::rc::Rc::new(std::cell::Cell::new(false));
+    let broker = ScriptedBroker {
+        decision: orcel_approval::ApprovalDecision::Approved,
+        asked: asked.clone(),
+    };
+    assert!(grant_approved(
+        &linked,
+        "default",
+        30,
+        record.clone(),
+        identity.clone(),
+        move || { Ok::<_, orcel_approval::ApprovalError>(broker) }
+    )
+    .is_err());
+    assert!(!asked.get(), "the prompt opened before the key was refused");
+
+    // The store's name is a link to a real store, with a private key here.
+    let linked_store = layout("link-store");
+    let own_key = self::key(&linked_store);
+    std::os::unix::fs::symlink(store(&real), store(&linked_store)).unwrap();
+    let refused = full_control_store::load_store(&store(&linked_store), &own_key).unwrap_err();
+    assert_eq!(refused.code, FailureCode::CapabilityDenied);
+    assert!(status(&linked_store).is_err());
+    assert!(revoke_full_user(&linked_store).is_err());
+    assert_eq!(std::fs::read(store(&real)).unwrap(), real_store_bytes);
+
+    // A real store others can read is refused.
+    std::fs::set_permissions(store(&real), std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(status(&real).is_err());
+    assert_eq!(
+        full_check(&real, &identity, &record.session_id, now + 1)
+            .unwrap_err()
+            .code,
+        FailureCode::CapabilityDenied
+    );
+    println!(
+        "MAC-M2-01-EVIDENCE no_follow key_link=refused store_link=refused status=refused revoke=refused grant=refused prompt_shown=false shared_store=refused target_unchanged=true"
+    );
+    for layout in [real, linked, linked_store] {
+        let _ = std::fs::remove_dir_all(&layout.root);
+    }
 }
 
 #[test]
@@ -147,7 +226,21 @@ fn mac_m2_01_grant_is_refused_without_strong_presence() {
         .and_then(|(_, rest)| rest.split_once(')'))
         .map(|(code, _)| code.to_owned())
         .unwrap_or_default();
-    assert!(code.starts_with("APPROVAL_"), "{}", error.message);
+    // The code is the broker's own typed code, named by its wire name: it
+    // parses back as a FailureCode, and it is an approval code.
+    let typed: FailureCode = serde_json::from_value(serde_json::Value::String(code.clone()))
+        .unwrap_or_else(|_| panic!("not a typed failure code: {}", error.message));
+    assert!(
+        matches!(
+            typed,
+            FailureCode::ApprovalUnavailable
+                | FailureCode::ApprovalDenied
+                | FailureCode::ApprovalRequired
+        ),
+        "{}",
+        error.message
+    );
+    assert_ne!(code, UNNAMED_APPROVAL_CODE);
     let after = full_control_store::load_store(&store(&layout), &key).unwrap();
     assert!(after.lease.is_none());
     assert_eq!(after.authority_epoch, before.authority_epoch);
@@ -219,11 +312,24 @@ fn mac_m2_01_an_expired_lease_is_refused() {
     )
     .unwrap_err();
     assert_eq!(refused.code, FailureCode::CapabilityDenied);
-    // A missing store or key fails closed too.
-    let missing = layout.root.join("absent");
-    assert!(full_control_store::read_key(&missing.join("authority.key")).is_err());
+    // A missing store refuses the whole desktop-input check (key read, then
+    // the store), even inside the lease's lifetime, and status says safe.
+    full_check(&layout, &identity, &record.session_id, now + 1).unwrap();
+    std::fs::remove_file(store(&layout)).unwrap();
+    let no_store = full_check(&layout, &identity, &record.session_id, now + 1).unwrap_err();
+    assert_eq!(no_store.code, FailureCode::CapabilityDenied);
+    assert_eq!(status(&layout).unwrap()["active"], false);
+    // A missing key refuses it as well, with the lease back in the store.
+    grant(&layout, &key, &identity, &record, now);
+    full_check(&layout, &identity, &record.session_id, now + 1).unwrap();
+    std::fs::remove_file(full_control_store::authority_key_path(&layout.root)).unwrap();
+    full_check(&layout, &identity, &record.session_id, now + 1).unwrap_err();
+    assert!(present_key(&layout).unwrap().is_none());
+    let safe = status(&layout).unwrap();
+    assert_eq!(safe["mode"], "safe");
+    assert_eq!(safe["active"], false);
     println!(
-        "MAC-M2-01-EVIDENCE expired before_expiry=active at_expiry=refused code=CAPABILITY_DENIED missing_key=refused"
+        "MAC-M2-01-EVIDENCE expired before_expiry=active at_expiry=refused code=CAPABILITY_DENIED missing_store=refused missing_store_code=CAPABILITY_DENIED missing_key=refused status=safe"
     );
     let _ = std::fs::remove_dir_all(&layout.root);
 }

@@ -165,16 +165,40 @@ fn validate_key(key: &[u8; AUTHORITY_KEY_BYTES]) -> Result<(), PolicyError> {
     Ok(())
 }
 
+/// Reads a Full User state file through [`files::read_private`]: never
+/// through a link at its name, and only when its owner alone can use it
+/// (mode exactly 0600 on Unix, an owner-only DACL on Windows). `Ok(None)`
+/// when nothing is there; a link, a FIFO or a file others can use is
+/// refused, never read.
+fn read_state_file(path: &Path, what: &str) -> Result<Option<Vec<u8>>, PolicyError> {
+    match files::read_private(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(denied(format!("{what} is not private: {error}")))
+        }
+        Err(error) => Err(unavailable(format!("read {what}: {error}"))),
+    }
+}
+
 pub fn read_key(path: &Path) -> Result<[u8; AUTHORITY_KEY_BYTES], PolicyError> {
-    let bytes = std::fs::read(path)
-        .map_err(|error| unavailable(format!("read full-control authority key: {error}")))?;
+    read_key_if_present(path)?
+        .ok_or_else(|| unavailable("read full-control authority key: it does not exist"))
+}
+
+/// [`read_key`], with `Ok(None)` when no key exists. A link or a file
+/// others can use at the key's name is refused, not taken for "no key".
+pub fn read_key_if_present(path: &Path) -> Result<Option<[u8; AUTHORITY_KEY_BYTES]>, PolicyError> {
+    let Some(bytes) = read_state_file(path, "full-control authority key")? else {
+        return Ok(None);
+    };
     if bytes.len() != AUTHORITY_KEY_BYTES {
         return Err(denied("full-control authority key has an invalid length"));
     }
     let mut key = [0u8; AUTHORITY_KEY_BYTES];
     key.copy_from_slice(&bytes);
     validate_key(&key)?;
-    Ok(key)
+    Ok(Some(key))
 }
 
 #[cfg(windows)]
@@ -226,8 +250,8 @@ fn random_key() -> Result<[u8; AUTHORITY_KEY_BYTES], PolicyError> {
 }
 
 pub fn ensure_key(path: &Path) -> Result<[u8; AUTHORITY_KEY_BYTES], PolicyError> {
-    if path.exists() {
-        return read_key(path);
+    if let Some(key) = read_key_if_present(path)? {
+        return Ok(key);
     }
     let key = random_key()?;
     let parent = path
@@ -259,14 +283,8 @@ pub fn load_store(
     key: &[u8; AUTHORITY_KEY_BYTES],
 ) -> Result<AuthorityStatus, PolicyError> {
     validate_key(key)?;
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(initial_status()),
-        Err(error) => {
-            return Err(unavailable(format!(
-                "read full-control authority state: {error}"
-            )))
-        }
+    let Some(bytes) = read_state_file(path, "full-control authority state")? else {
+        return Ok(initial_status());
     };
     let stored: StoredEnvelope = serde_json::from_slice(&bytes)
         .map_err(|_| denied("full-control authority state is corrupt"))?;
@@ -394,7 +412,8 @@ fn try_lock_file(path: &Path) -> Result<Option<std::fs::File>, PolicyError> {
     }
 }
 
-/// Unix: an exclusive advisory `flock` on an owner-only lock file.
+/// Unix: an exclusive advisory `flock` on an owner-only lock file, never
+/// opened through a link at its name.
 #[cfg(unix)]
 fn try_lock_file(path: &Path) -> Result<Option<std::fs::File>, PolicyError> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -404,6 +423,7 @@ fn try_lock_file(path: &Path) -> Result<Option<std::fs::File>, PolicyError> {
         .create(true)
         .truncate(false)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
         .map_err(|error| unavailable(format!("lock full-control authority state: {error}")))?;
     match paths::try_lock_exclusive(&file) {
@@ -544,11 +564,9 @@ pub fn revoke(path: &Path, key: &[u8; AUTHORITY_KEY_BYTES]) -> Result<u64, Polic
 
 pub fn revoke_default_if_present() -> Result<Option<u64>, PolicyError> {
     let dir = default_authority_dir()?;
-    let key_path = dir.join(KEY_FILE_NAME);
-    if !key_path.exists() {
+    let Some(key) = read_key_if_present(&dir.join(KEY_FILE_NAME))? else {
         return Ok(None);
-    }
-    let key = read_key(&key_path)?;
+    };
     revoke(&dir.join(STORE_FILE_NAME), &key).map(Some)
 }
 
@@ -760,8 +778,8 @@ mod tests {
         let first = ensure_key(&path).unwrap();
         assert!(first.iter().any(|byte| *byte != 0));
         assert_eq!(ensure_key(&path).unwrap(), first);
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode & 0o077, 0, "key mode {mode:o}");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600, "key mode {mode:o}");
         let other = dir.join("other.key");
         assert_ne!(ensure_key(&other).unwrap(), first);
         let _ = std::fs::remove_dir_all(dir);
@@ -786,16 +804,27 @@ mod tests {
             validate_runtime_session(&drifted).unwrap_err().code,
             FailureCode::CapabilityDenied
         );
-        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        // An exited owner: the child's real start time is read while it
+        // runs, and the id validates; once the child is reaped the same id
+        // is refused as no longer running, not as a reused pid.
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
         let child_pid = child.id();
         let child_gen = orcel_platform::process::start_generation(child_pid)
-            .map(|generation| generation.generation)
-            .unwrap_or(1);
-        child.wait().unwrap();
+            .expect("the running child's start time")
+            .generation;
         let gone = format!("orcel-session-{child_pid}-{child_gen:016x}-{nonce}");
-        assert_eq!(
-            validate_runtime_session(&gone).unwrap_err().code,
-            FailureCode::CapabilityDenied
+        validate_runtime_session(&gone).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let error = validate_runtime_session(&gone).unwrap_err();
+        assert_eq!(error.code, FailureCode::CapabilityDenied);
+        assert!(
+            error.message.contains("no longer running"),
+            "{}",
+            error.message
         );
     }
 
@@ -967,6 +996,96 @@ mod tests {
         bytes[index] ^= 1;
         std::fs::write(&path, bytes).unwrap();
         assert!(load_store(&path, &key).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// MAC-M2-01 review: a link at the key's or the store's name, or a
+    /// store others can read, is refused on every path (status, check,
+    /// revoke, grant), never followed, and the file it names is untouched.
+    #[cfg(unix)]
+    #[test]
+    fn linked_or_shared_state_files_are_refused_on_every_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("links");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = key();
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let real_store = elsewhere.join("state.json");
+        grant_local(
+            &real_store,
+            &key,
+            AuthorityMode::FullUser,
+            60_000,
+            "S-1-5-21-1".into(),
+            42,
+            "session-a".into(),
+            1_000,
+        )
+        .unwrap();
+        let real_key = elsewhere.join("authority.key");
+        files::write_private_atomic(&real_key, &key).unwrap();
+        let before = std::fs::read(&real_store).unwrap();
+
+        let store = dir.join("state.json");
+        std::os::unix::fs::symlink(&real_store, &store).unwrap();
+        let key_path = dir.join("authority.key");
+        std::os::unix::fs::symlink(&real_key, &key_path).unwrap();
+        let denied_code = |result: Result<(), PolicyError>| result.unwrap_err().code;
+        assert_eq!(
+            denied_code(load_store(&store, &key).map(|_| ())),
+            FailureCode::CapabilityDenied
+        );
+        assert_eq!(
+            denied_code(
+                check_desktop_input(&store, &key, "S-1-5-21-1", 42, "session-a", 2_000).map(|_| ())
+            ),
+            FailureCode::CapabilityDenied
+        );
+        assert_eq!(
+            denied_code(revoke(&store, &key).map(|_| ())),
+            FailureCode::CapabilityDenied
+        );
+        assert_eq!(
+            denied_code(
+                grant_local(
+                    &store,
+                    &key,
+                    AuthorityMode::FullUser,
+                    60_000,
+                    "S-1-5-21-1".into(),
+                    42,
+                    "session-a".into(),
+                    1_000,
+                )
+                .map(|_| ())
+            ),
+            FailureCode::CapabilityDenied
+        );
+        assert_eq!(std::fs::read(&real_store).unwrap(), before);
+        for result in [
+            read_key(&key_path).map(|_| ()),
+            read_key_if_present(&key_path).map(|_| ()),
+            ensure_key(&key_path).map(|_| ()),
+        ] {
+            assert_eq!(denied_code(result), FailureCode::CapabilityDenied);
+        }
+        // A dangling link is not "no key": it is refused, and no key is made
+        // through it.
+        let dangling = dir.join("dangling.key");
+        std::os::unix::fs::symlink(dir.join("nothing"), &dangling).unwrap();
+        assert_eq!(
+            denied_code(ensure_key(&dangling).map(|_| ())),
+            FailureCode::CapabilityDenied
+        );
+        assert!(!dir.join("nothing").exists());
+        // A real store others can read is refused too.
+        std::fs::set_permissions(&real_store, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            denied_code(load_store(&real_store, &key).map(|_| ())),
+            FailureCode::CapabilityDenied
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

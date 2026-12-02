@@ -23,7 +23,7 @@ use crate::layout::write_json_atomic;
 use crate::layout::{read_json, Layout};
 use crate::LifecycleError;
 #[cfg(any(windows, target_os = "macos"))]
-use orcel_approval::{ApprovalBroker, ApprovalPrompt, LocalApprovalBroker};
+use orcel_approval::{ApprovalBroker, ApprovalDecision, ApprovalPrompt, LocalApprovalBroker};
 use orcel_policy::full_control::FullControlLease;
 #[cfg(any(windows, target_os = "macos"))]
 use orcel_policy::full_control::{AuthorityMode, NativeWindowsIdentity};
@@ -64,15 +64,27 @@ fn policy_error(error: orcel_policy::PolicyError) -> LifecycleError {
     ))
 }
 
+/// The typed code's wire name (`APPROVAL_UNAVAILABLE`, ...), or
+/// [`UNNAMED_APPROVAL_CODE`] if it has none. That marker never looks like
+/// an `APPROVAL_` code, so evidence that requires one fails on it instead of
+/// passing on a guessed code.
+#[cfg(any(windows, target_os = "macos", test))]
+fn approval_code_name(code: &orcel_contracts::FailureCode) -> String {
+    serde_json::to_value(code)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| UNNAMED_APPROVAL_CODE.into())
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+const UNNAMED_APPROVAL_CODE: &str = "unnamed-code";
+
 /// The approval failure, with its typed code (for example
 /// `APPROVAL_UNAVAILABLE` when nobody can answer) in the message.
 #[cfg(any(windows, target_os = "macos"))]
 fn approval_error(error: orcel_approval::ApprovalError) -> LifecycleError {
     let orcel_approval::ApprovalError { code, message } = error;
-    let code = serde_json::to_value(code)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_else(|| "APPROVAL_UNAVAILABLE".into());
+    let code = approval_code_name(&code);
     LifecycleError::state(format!(
         "full-control presence approval failed ({code}): {message}"
     ))
@@ -212,11 +224,9 @@ fn is_installed_owner(layout: &Layout, image: &Path) -> bool {
 
 #[cfg(any(windows, target_os = "macos"))]
 fn invalidate_existing_authority(layout: &Layout) -> Result<Option<u64>, LifecycleError> {
-    let key_path = full_control_store::authority_key_path(&layout.root);
-    if !key_path.exists() {
+    let Some(key) = present_key(layout)? else {
         return Ok(None);
-    }
-    let key = full_control_store::read_key(&key_path).map_err(policy_error)?;
+    };
     let epoch = full_control_store::invalidate(
         &full_control_store::authority_store_path(&layout.root),
         &key,
@@ -369,8 +379,9 @@ pub fn grant_full_user(
 
 /// The grant once the session and identity are known: the key, the epoch
 /// the person approves at, the STRONG prompt through `broker`, then the
-/// store's grant at that epoch. Nothing is granted unless the broker
-/// approves.
+/// store's grant at that epoch. Nothing is granted unless the broker's
+/// decision is [`ApprovalDecision::Approved`]: a denial or an unanswered
+/// prompt is refused as `APPROVAL_DENIED`.
 #[cfg(any(windows, target_os = "macos"))]
 fn grant_approved<B: ApprovalBroker>(
     layout: &Layout,
@@ -412,10 +423,25 @@ fn grant_approved<B: ApprovalBroker>(
         ),
         digest,
     );
-    broker()
+    let decision = broker()
         .map_err(approval_error)?
         .request(&prompt)
         .map_err(approval_error)?;
+    match decision {
+        ApprovalDecision::Approved => {}
+        ApprovalDecision::Denied => {
+            return Err(approval_error(orcel_approval::ApprovalError {
+                code: orcel_contracts::FailureCode::ApprovalDenied,
+                message: "Full User was not approved; nothing was granted".into(),
+            }))
+        }
+        ApprovalDecision::Unanswered => {
+            return Err(approval_error(orcel_approval::ApprovalError {
+                code: orcel_contracts::FailureCode::ApprovalDenied,
+                message: orcel_approval::UNANSWERED_DENIAL.into(),
+            }))
+        }
+    }
     full_control_store::grant_local_at_epoch(
         &store_path,
         &key,
@@ -441,12 +467,19 @@ pub fn grant_full_user(
     ))
 }
 
+/// The key at `layout`'s authority folder, or `None` when there is none.
+/// It is read without following a link and only when private
+/// (`full_control_store::read_key_if_present`), so a link or a file others
+/// can use there is refused rather than read or taken for "no key".
+fn present_key(layout: &Layout) -> Result<Option<[u8; 32]>, LifecycleError> {
+    full_control_store::read_key_if_present(&full_control_store::authority_key_path(&layout.root))
+        .map_err(policy_error)
+}
+
 pub fn revoke_full_user(layout: &Layout) -> Result<Option<u64>, LifecycleError> {
-    let key_path = full_control_store::authority_key_path(&layout.root);
-    if !key_path.exists() {
+    let Some(key) = present_key(layout)? else {
         return Ok(None);
-    }
-    let key = full_control_store::read_key(&key_path).map_err(policy_error)?;
+    };
     full_control_store::revoke(
         &full_control_store::authority_store_path(&layout.root),
         &key,
@@ -456,16 +489,14 @@ pub fn revoke_full_user(layout: &Layout) -> Result<Option<u64>, LifecycleError> 
 }
 
 pub fn status(layout: &Layout) -> Result<Value, LifecycleError> {
-    let key_path = full_control_store::authority_key_path(&layout.root);
-    if !key_path.exists() {
+    let Some(key) = present_key(layout)? else {
         return Ok(json!({
             "mode": "safe",
             "active": false,
             "authority_epoch": full_control_store::INITIAL_AUTHORITY_EPOCH,
             "reason": "no local Full User grant exists"
         }));
-    }
-    let key = full_control_store::read_key(&key_path).map_err(policy_error)?;
+    };
     let stored = full_control_store::load_store(
         &full_control_store::authority_store_path(&layout.root),
         &key,
@@ -511,9 +542,185 @@ pub fn status(layout: &Layout) -> Result<Value, LifecycleError> {
 #[path = "full_control_macos_tests.rs"]
 mod macos_tests;
 
+/// A broker that answers every STRONG prompt with one scripted decision and
+/// records that it was asked; it never shows anything. For tests of
+/// [`grant_approved`] only.
+#[cfg(all(test, any(windows, target_os = "macos")))]
+struct ScriptedBroker {
+    decision: ApprovalDecision,
+    asked: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+impl ApprovalBroker for ScriptedBroker {
+    fn request_token(
+        &self,
+        _prompt: &ApprovalPrompt,
+    ) -> Result<orcel_approval::ApprovedToken, orcel_approval::ApprovalError> {
+        unreachable!("the scripted broker answers `request` itself")
+    }
+
+    fn consume(
+        &self,
+        _token: &orcel_approval::ApprovedToken,
+        _expected: &orcel_approval::ConsumeExpectation,
+        _now_ms: u64,
+    ) -> Result<(), orcel_approval::ApprovalError> {
+        unreachable!("the scripted broker answers `request` itself")
+    }
+
+    fn request(
+        &self,
+        prompt: &ApprovalPrompt,
+    ) -> Result<ApprovalDecision, orcel_approval::ApprovalError> {
+        assert_eq!(prompt.approval_class, orcel_approval::ApprovalClass::Strong);
+        self.asked.set(true);
+        Ok(self.decision)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The code in an approval failure is the typed code's own name; a code
+    /// without one gets a marker that never reads as an `APPROVAL_` code.
+    #[test]
+    fn approval_codes_are_named_never_guessed() {
+        use orcel_contracts::FailureCode;
+        assert_eq!(
+            approval_code_name(&FailureCode::ApprovalUnavailable),
+            "APPROVAL_UNAVAILABLE"
+        );
+        assert_eq!(
+            approval_code_name(&FailureCode::ApprovalDenied),
+            "APPROVAL_DENIED"
+        );
+        assert!(!UNNAMED_APPROVAL_CODE.starts_with("APPROVAL_"));
+        assert!(!UNNAMED_APPROVAL_CODE
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte == b'_'));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn scripted_grant(
+        label: &str,
+        decision: ApprovalDecision,
+    ) -> (
+        Layout,
+        RuntimeSessionRecord,
+        NativeWindowsIdentity,
+        Result<FullControlLease, LifecycleError>,
+        bool,
+    ) {
+        let layout = Layout::new(crate::test_support::temp_dir(label));
+        let session = RuntimeSessionRecord {
+            schema: RUNTIME_SESSION_SCHEMA.into(),
+            session_id: "orcel-session-42-0000000000001234-0123456789abcdef0123456789abcdef".into(),
+            owner_pid: 42,
+            owner_creation_time: 0x1234,
+            owner_image: "orcel".into(),
+            started_at_ms: 1,
+        };
+        let identity = NativeWindowsIdentity {
+            windows_user_sid: "S-1-5-21-1".into(),
+            logon_session_id: 9,
+        };
+        let asked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let broker = ScriptedBroker {
+            decision,
+            asked: asked.clone(),
+        };
+        let result = grant_approved(
+            &layout,
+            "default",
+            30,
+            session.clone(),
+            identity.clone(),
+            move || Ok::<_, orcel_approval::ApprovalError>(broker),
+        );
+        (layout, session, identity, result, asked.get())
+    }
+
+    /// MAC-M2-01 review: an approving broker grants exactly one lease, bound
+    /// to the session and identity, at the next epoch.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn grant_approved_grants_when_the_broker_approves() {
+        let (layout, session, identity, result, asked) =
+            scripted_grant("grant-approved", ApprovalDecision::Approved);
+        assert!(asked);
+        let lease = result.unwrap();
+        assert_eq!(lease.mode, AuthorityMode::FullUser);
+        assert_eq!(lease.orcel_session_id, session.session_id);
+        assert_eq!(lease.windows_user_sid, identity.windows_user_sid);
+        assert_eq!(lease.logon_session_id, identity.logon_session_id);
+        assert_eq!(lease.expires_at_ms - lease.issued_at_ms, 30 * 60_000);
+        let key =
+            full_control_store::read_key(&full_control_store::authority_key_path(&layout.root))
+                .unwrap();
+        let stored = full_control_store::load_store(
+            &full_control_store::authority_store_path(&layout.root),
+            &key,
+        )
+        .unwrap();
+        assert_eq!(
+            stored.authority_epoch,
+            full_control_store::INITIAL_AUTHORITY_EPOCH + 1
+        );
+        assert_eq!(stored.lease.as_ref(), Some(&lease));
+        full_control_store::check_desktop_input(
+            &full_control_store::authority_store_path(&layout.root),
+            &key,
+            &identity.windows_user_sid,
+            identity.logon_session_id,
+            &session.session_id,
+            lease.issued_at_ms + 1,
+        )
+        .unwrap();
+        if cfg!(target_os = "macos") {
+            println!(
+                "MAC-M2-01-EVIDENCE grant_approved broker=scripted_approve asked=strong lease_recorded=true epoch_advanced=true check=active"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&layout.root);
+    }
+
+    /// MAC-M2-01 review: only `Approved` grants. A denial or an unanswered
+    /// prompt returned as a decision (not an error) grants nothing.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn grant_approved_refuses_any_other_decision() {
+        for decision in [ApprovalDecision::Denied, ApprovalDecision::Unanswered] {
+            let (layout, _, _, result, asked) = scripted_grant("grant-not-approved", decision);
+            assert!(asked);
+            let error = result.unwrap_err();
+            assert!(
+                error.message.contains("(APPROVAL_DENIED)"),
+                "{decision:?}: {}",
+                error.message
+            );
+            let key =
+                full_control_store::read_key(&full_control_store::authority_key_path(&layout.root))
+                    .unwrap();
+            let stored = full_control_store::load_store(
+                &full_control_store::authority_store_path(&layout.root),
+                &key,
+            )
+            .unwrap();
+            assert!(stored.lease.is_none(), "{decision:?}");
+            assert_eq!(
+                stored.authority_epoch,
+                full_control_store::INITIAL_AUTHORITY_EPOCH
+            );
+            let _ = std::fs::remove_dir_all(&layout.root);
+        }
+        if cfg!(target_os = "macos") {
+            println!(
+                "MAC-M2-01-EVIDENCE grant_not_approved denied=refused unanswered=refused code=APPROVAL_DENIED lease_recorded=false"
+            );
+        }
+    }
 
     #[test]
     fn runtime_session_shape_binds_pid_and_creation_time() {
