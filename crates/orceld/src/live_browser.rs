@@ -3676,14 +3676,6 @@ mod tests {
         }
     }
 
-    /// SG-000135 OB-03: orceld's tabs follow the worker's report: an
-    /// admitted popup on the lifetime's site gets its own page (own id and
-    /// generation), one on another site is never adopted, a tab that closed
-    /// itself is closed for good, and the active page is the worker's
-    /// active tab.
-    /// SG-000135 OB-07b: once a page of the session was a sign-in page,
-    /// every agent-facing URL loses its query and fragment values (a GET
-    /// sign-in form puts the password in the query).
     /// WPB-01a: `browser_task_status` names the engine the host reported
     /// for the latest lifetime and any engine passed over for it, read from
     /// the host's own `opened` frame; before any lifetime it is `null`.
@@ -3725,6 +3717,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// SG-000135 OB-03: orceld's tabs follow the worker's report: an
+    /// admitted popup on the lifetime's site gets its own page (own id and
+    /// generation), one on another site is never adopted, a tab that closed
+    /// itself is closed for good, and the active page is the worker's
+    /// active tab.
+    /// SG-000135 OB-07b: once a page of the session was a sign-in page,
+    /// every agent-facing URL loses its query and fragment values (a GET
+    /// sign-in form puts the password in the query).
     #[test]
     fn ob07b_agent_urls_are_redacted_and_strict_after_a_sign_in() {
         let dir = scratch("ob07b-agent-url");
