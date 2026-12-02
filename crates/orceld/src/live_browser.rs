@@ -3714,11 +3714,11 @@ mod tests {
                 ]
             }
         });
-        let WorkerHostReply::Opened { engine, .. } =
-            serde_json::from_value::<WorkerHostReply>(frame).expect("an opened frame")
-        else {
-            panic!("not an opened frame");
+        let engine = match serde_json::from_value::<WorkerHostReply>(frame).expect("a host frame") {
+            WorkerHostReply::Opened { engine, .. } => engine,
+            _ => None,
         };
+        assert!(engine.is_some(), "an opened frame with its engine report");
         browser.engine = engine;
         assert_eq!(
             browser.engine_status(),
