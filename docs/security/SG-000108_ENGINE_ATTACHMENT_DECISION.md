@@ -96,6 +96,12 @@ value. A flag present by name only, or with any other value, is refused.
 Three layers, each fail-closed on its own, plus the required flags and
 launch preconditions below.
 
+None of the three is enforced by the OS. They are the engine's own network
+layers and Orcel's worker route, checked from outside by the native tests.
+User-mode OS enforcement was evaluated and is not feasible with the stock
+engines (`SG-000108_OS_NETWORK_CONFINEMENT.md`, which also holds the coverage
+classification).
+
 1. **Host-pinned resolution, port-pinned.** The engine never resolves names.
    - For each admitted destination, the host resolves the name and chooses
      the pin with the existing `select_public_address`. Public addresses
@@ -203,6 +209,12 @@ absent from the shipped binaries. No runtime configuration may enable it.
   no install scripts. The implementation PR must evaluate running the worker
   under a restricted token or AppContainer without network capability, and
   record the outcome.
+  - Outcome (2026-12-02, `SG-000108_OS_NETWORK_CONFINEMENT.md`): a restricted
+    token does not deny sockets. A user-mode AppContainer without network
+    capability does deny them, but the worker cannot start the engine from
+    inside one, and the engine's browser process cannot start inside one.
+    So neither the worker nor the engine is OS-network-confined. The two
+    native `os_network_native_tests` hold these facts.
 - **Same-user processes.** The debugging pipe is not reachable by other users
   or the network. But a same-user, medium-integrity process can duplicate the
   pipe handles out of the worker or engine and take full CDP control. This

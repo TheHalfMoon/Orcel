@@ -22,6 +22,9 @@ mod leftovers;
 mod map_rank;
 mod navigation;
 mod observation;
+// SG-000108 OS network confinement evidence. Windows test builds only.
+#[cfg(all(test, windows))]
+mod os_network_native_tests;
 /// SG-000135 OB-03: page screenshots and tabs.
 pub mod page_capture;
 /// SG-000135 OB-04: persistent Orcel-managed profiles, checked by the host.
