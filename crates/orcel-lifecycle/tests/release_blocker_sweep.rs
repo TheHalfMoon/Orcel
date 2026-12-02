@@ -456,6 +456,12 @@ fn only_the_documented_ignored_tests_exist() {
                         && line.contains(
                             "requires the built browser worker and Edge; run by npm run browser-launcher:native",
                         ))
+                    // SG-000108: the Windows-only OS network confinement
+                    // evidence tests (AppContainer sockets and the engine).
+                    || (relative == "crates/orcel-browser-host/src/os_network_native_tests.rs"
+                        && line.contains(
+                            "native OS network evidence (needs ORCEL_SG108_NODE and an installed engine); run by npm run browser-launcher:native",
+                        ))
                     // SG-000128 slice 3: the Windows-only Tier C act test,
                     // run by the BM-02 Tier C GUI CI job.
                     || (relative == "crates/orceld/src/bm02_tier_c_act_tests.rs"

@@ -739,13 +739,13 @@ fn refuses_public_tcp_and_reaches_no_loopback_listener(container: Container, lab
 }
 
 #[test]
-#[ignore = "native: needs ORCEL_SG108_NODE (run by npm run browser-launcher:native)"]
+#[ignore = "native OS network evidence (needs ORCEL_SG108_NODE and an installed engine); run by npm run browser-launcher:native"]
 fn a_lowbox_container_refuses_public_tcp_and_reaches_no_loopback_listener() {
     refuses_public_tcp_and_reaches_no_loopback_listener(Container::lowbox("Sockets"), "lowbox");
 }
 
 #[test]
-#[ignore = "native: needs ORCEL_SG108_NODE (run by npm run browser-launcher:native)"]
+#[ignore = "native OS network evidence (needs ORCEL_SG108_NODE and an installed engine); run by npm run browser-launcher:native"]
 fn a_registered_profile_container_refuses_public_tcp_and_reaches_no_loopback_listener() {
     refuses_public_tcp_and_reaches_no_loopback_listener(
         Container::registered("Sockets"),
@@ -765,7 +765,7 @@ fn engine_line(engine: &Path, profile: &Path) -> String {
 const CRASH_HANDLER_PIPE_DENIED: &str = "CreateNamedPipe: Access is denied";
 
 #[test]
-#[ignore = "native: needs an installed engine (run by npm run browser-launcher:native)"]
+#[ignore = "native OS network evidence (needs ORCEL_SG108_NODE and an installed engine); run by npm run browser-launcher:native"]
 fn the_engine_stops_in_a_lowbox_container_because_its_crash_handler_pipe_is_denied() {
     let engine = discover_engine(&SearchConfig::production()).expect("an installed engine");
     let dir = TempDir::new("engine-lowbox");
@@ -800,7 +800,7 @@ fn the_engine_stops_in_a_lowbox_container_because_its_crash_handler_pipe_is_deni
 }
 
 #[test]
-#[ignore = "native: needs an installed engine (run by npm run browser-launcher:native)"]
+#[ignore = "native OS network evidence (needs ORCEL_SG108_NODE and an installed engine); run by npm run browser-launcher:native"]
 fn the_engine_does_not_render_in_a_registered_profile_container() {
     let engine = discover_engine(&SearchConfig::production()).expect("an installed engine");
     let dir = TempDir::new("engine-profile");
