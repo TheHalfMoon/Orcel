@@ -7,6 +7,7 @@ This package revises the Opus proposal; the founder adopted it as planning direc
 | Topic | Single public location |
 |---|---|
 | Current execution state, next grains, review pathway | EXECUTION_FRONTIER.md |
+| Release milestones (2026-12-02), acceptance matrix, founder action packet, open defects | RELEASE_PLAN.md |
 | Judgment, scores, evidence, A–O answers | ORCEL_MASTER_PLAN.md |
 | Execution ownership and app API | ARCHITECTURE.md |
 | Exact public donor pins, Firecrawl permission, admission | SOURCE_REUSE_MATRIX.md |
