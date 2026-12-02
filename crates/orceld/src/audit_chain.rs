@@ -723,20 +723,20 @@ mod tests {
 
     /// The code of the function `name` in `source` (comments left out, CRLF
     /// read as LF), up to the first line that closes a top-level item.
-    fn code_of(source: &str, name: &str) -> String {
+    fn code_of(source: &str, name: &str) -> Result<String, String> {
         let source = source.replace("\r\n", "\n");
         let start = source
             .find(&format!("fn {name}("))
-            .unwrap_or_else(|| panic!("no fn {name}"));
+            .ok_or_else(|| format!("no fn {name}"))?;
         let rest = &source[start..];
         let end = rest
             .find("\n}\n")
-            .unwrap_or_else(|| panic!("fn {name} has no end"));
-        rest[..end]
+            .ok_or_else(|| format!("fn {name} has no end"))?;
+        Ok(rest[..end]
             .lines()
             .map(|line| line.split("//").next().unwrap_or_default())
             .collect::<Vec<_>>()
-            .join("\n")
+            .join("\n"))
     }
 
     /// Review: every request that only takes authority away runs through
@@ -745,13 +745,13 @@ mod tests {
     /// `task.stop` records with the short waits too. Taking any of that away
     /// fails here.
     #[test]
-    fn audit_chain_take_aways_are_wired_to_the_short_wait() {
+    fn audit_chain_take_aways_are_wired_to_the_short_wait() -> Result<(), String> {
         let main = include_str!("sg000039_main.rs");
         let app = include_str!("app_api.rs");
-        let run = code_of(main, "run_taking_away");
+        let run = code_of(main, "run_taking_away")?;
         assert!(run.contains(".taking_authority_away()"), "{run}");
         assert!(run.contains("LockWait::Brief"), "{run}");
-        let stop = code_of(app, "audit_stop");
+        let stop = code_of(app, "audit_stop")?;
         assert!(stop.contains(".taking_authority_away()"), "{stop}");
         assert!(stop.contains("LockWait::Brief"), "{stop}");
         assert!(stop.contains(".record_unrecorded_dispatch("), "{stop}");
@@ -765,17 +765,17 @@ mod tests {
             ),
             ("handle_request", ""),
         ] {
-            let code = code_of(main, handler);
+            let code = code_of(main, handler)?;
             let at = code
                 .find(from)
-                .unwrap_or_else(|| panic!("{handler}: no {from}"));
+                .ok_or_else(|| format!("{handler}: no {from}"))?;
             let section = &code[at..];
             let routed = section
                 .find("if takes_authority_away(&request) {")
-                .unwrap_or_else(|| panic!("{handler} does not route its revokes"));
+                .ok_or_else(|| format!("{handler} does not route its revokes"))?;
             let run = section
                 .find("run_taking_away(")
-                .unwrap_or_else(|| panic!("{handler} does not call run_taking_away"));
+                .ok_or_else(|| format!("{handler} does not call run_taking_away"))?;
             let refused = section
                 .find("audit_before_dispatch(")
                 .unwrap_or(section.len());
@@ -784,6 +784,7 @@ mod tests {
                 "{handler}: a revoke could reach audit_before_dispatch first"
             );
         }
+        Ok(())
     }
 
     /// Every call to a dispatch function (any `dispatch*` function or
