@@ -109,51 +109,68 @@ func (systemActivityClock) lastInputTick() (uint32, error) {
 
 func (systemActivityClock) sleep(ms uint32) { sleepMs(int(ms)) }
 
-// personInputHook counts the person's events while it runs. One per process:
-// the hook callbacks are process-wide.
+// personInputHook counts events while it runs. One per process: the hook
+// callbacks are process-wide.
 type personInputHook struct {
 	threadID uint32
 	done     chan struct{}
 	stopped  atomic.Bool
 }
 
-var (
-	personEvents   atomic.Uint64
-	// personKinds splits personEvents into four counts, for the hold
-	// message only: keyboard or mouse, and not injected or injected
-	// without Orcel's marker. Nothing else about an event is kept.
-	personKinds [4]atomic.Uint64
-	hookRunning    atomic.Bool
-	hookCallbacks  sync.Once
-	keyboardHookCB uintptr
-	mouseHookCB    uintptr
-	hookMu         sync.Mutex
-)
+// The hook's counters. Counts only: nothing about an event's content.
+// Index 0 is the keyboard hook, 1 the mouse hook.
+var hardwareEvents [2]atomic.Uint64
 
-// countPersonEvent counts one of the person's events. base is 0 for the
-// keyboard hook and 2 for the mouse hook.
-func countPersonEvent(base int, injected bool) {
-	personEvents.Add(1)
-	if injected {
-		base++
+var foreignEvents [2]atomic.Uint64
+
+var ownEvents atomic.Uint64
+
+var hookRunning atomic.Bool
+
+var hookCallbacks sync.Once
+
+var keyboardHookCB uintptr
+
+var mouseHookCB uintptr
+
+var hookMu sync.Mutex
+
+// countEvent counts one event of the keyboard (device 0) or mouse (device 1)
+// hook as Orcel's own, the person's hardware input, or injected input from
+// another program or the system.
+func countEvent(device int, injected bool, extraInfo uintptr) {
+	switch {
+	case isOwnEvent(injected, extraInfo, orcelInputMarker):
+		ownEvents.Add(1)
+	case injected:
+		foreignEvents[device].Add(1)
+	default:
+		hardwareEvents[device].Add(1)
 	}
-	personKinds[base].Add(1)
 }
 
-// describePersonEvents is the four counts, for a hold message.
+// describePersonEvents says, for a hold message, which kinds of the
+// person's events the hook saw: yes or no only, never a count or content.
 func describePersonEvents() string {
-	return fmt.Sprintf("input hook counts: keyboard %d not injected, %d injected by another program; mouse %d not injected, %d injected by another program",
-		personKinds[0].Load(), personKinds[1].Load(), personKinds[2].Load(), personKinds[3].Load())
+	yes := func(seen bool) string {
+		if seen {
+			return "yes"
+		}
+		return "no"
+	}
+	keyboard := hardwareEvents[0].Load()+foreignEvents[0].Load() > 0
+	mouse := hardwareEvents[1].Load()+foreignEvents[1].Load() > 0
+	hardware := hardwareEvents[0].Load()+hardwareEvents[1].Load() > 0
+	foreign := foreignEvents[0].Load()+foreignEvents[1].Load() > 0
+	return fmt.Sprintf("input hook saw keyboard: %s, pointer: %s; not injected: %s, injected by another program: %s",
+		yes(keyboard), yes(mouse), yes(hardware), yes(foreign))
 }
 
 func makeHookCallbacks() {
 	keyboardHookCB = windows.NewCallback(func(code, wParam, lParam uintptr) uintptr {
 		if int32(code) == hcAction && lParam != 0 {
 			event := *(**kbdLLHookStruct)(unsafe.Pointer(&lParam))
-			injected := event.flags&llkhfInjected != 0
-			if isPersonEvent(injected, event.dwExtraInfo, orcelInputMarker) {
-				countPersonEvent(0, injected)
-			}
+			countEvent(0, event.flags&llkhfInjected != 0, event.dwExtraInfo)
 		}
 		next, _, _ := procCallNextHookEx.Call(0, code, wParam, lParam)
 		return next
@@ -161,10 +178,7 @@ func makeHookCallbacks() {
 	mouseHookCB = windows.NewCallback(func(code, wParam, lParam uintptr) uintptr {
 		if int32(code) == hcAction && lParam != 0 {
 			event := *(**msLLHookStruct)(unsafe.Pointer(&lParam))
-			injected := event.flags&llmhfInjected != 0
-			if isPersonEvent(injected, event.dwExtraInfo, orcelInputMarker) {
-				countPersonEvent(2, injected)
-			}
+			countEvent(1, event.flags&llmhfInjected != 0, event.dwExtraInfo)
 		}
 		next, _, _ := procCallNextHookEx.Call(0, code, wParam, lParam)
 		return next
@@ -208,10 +222,11 @@ func startPersonInputHook() (*personInputHook, error) {
 			return
 		}
 		defer procUnhookWindowsHookEx.Call(mouse)
-		personEvents.Store(0)
-		for i := range personKinds {
-			personKinds[i].Store(0)
+		for device := range hardwareEvents {
+			hardwareEvents[device].Store(0)
+			foreignEvents[device].Store(0)
 		}
+		ownEvents.Store(0)
 		hookRunning.Store(true)
 		defer hookRunning.Store(false)
 		ready <- nil
@@ -229,13 +244,17 @@ func startPersonInputHook() (*personInputHook, error) {
 	return hook, nil
 }
 
-// realInputSeen is the number of the person's events since the hook started,
-// and false once it has stopped.
-func (h *personInputHook) realInputSeen() (uint64, bool) {
+// counts is what the hook has counted since it started, and false once it
+// has stopped.
+func (h *personInputHook) counts() (hookCounts, bool) {
 	if h == nil || h.stopped.Load() || !hookRunning.Load() {
-		return 0, false
+		return hookCounts{}, false
 	}
-	return personEvents.Load(), true
+	return hookCounts{
+		hardware: hardwareEvents[0].Load() + hardwareEvents[1].Load(),
+		foreign:  foreignEvents[0].Load() + foreignEvents[1].Load(),
+		own:      ownEvents.Load(),
+	}, true
 }
 
 // stop removes the hooks and ends the pumping thread.

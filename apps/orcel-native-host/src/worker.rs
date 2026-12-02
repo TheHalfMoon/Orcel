@@ -1312,6 +1312,10 @@ impl UnitDriver for LiveUnits<'_> {
 
 /// The human-input binding around a planned sequence of delivery units.
 ///
+/// How many times the quiet wait may sleep out a remainder before the input
+/// is held (a sleep that returns early, or a tick that moved by jitter only).
+const QUIET_ROUNDS: u32 = 4;
+
 /// The three-second manual-intervention rule: the person must have been quiet
 /// for [`input::QUIET_MS`] before the first unit. The kernel read its baseline
 /// right after the Approve click, so a person still typing or moving then has
@@ -1355,20 +1359,41 @@ pub(crate) async fn deliver_sequence(
             "the person used the keyboard or pointer after the input was approved, so it was not sent",
         );
     }
-    let remaining = input::quiet_remaining_ms(clock_now, last);
-    if remaining > 0 {
+    // The quiet period is measured on fresh readings after every wait and
+    // must be over in full: the jitter tolerance of the tick never shortens
+    // it, because the remainder is computed from the newest tick.
+    let (mut now_clock, mut quiet_tick) = (clock_now, last);
+    let mut rounds = 0;
+    loop {
+        if (now_clock.wrapping_sub(quiet_tick) as i32) < 0 {
+            return refuse(
+                code::USER_ACTIVE,
+                "the human-input clock reads a last input later than now, so the person is treated as active and the input was not sent",
+            );
+        }
+        let remaining = input::quiet_remaining_ms(now_clock, quiet_tick);
+        if remaining == 0 {
+            break;
+        }
+        if rounds == QUIET_ROUNDS {
+            return refuse(
+                code::USER_ACTIVE,
+                "the person did not stay idle for three seconds, so the input was held and not sent",
+            );
+        }
+        rounds += 1;
         clock
             .sleep(std::time::Duration::from_millis(u64::from(remaining)))
             .await;
-        match clock.last_input() {
-            Ok(now) if input::tick_is_fresh(last, now) => {}
-            Ok(_) => {
+        match (clock.clock_ms(), clock.last_input()) {
+            (Ok(_), Ok(now)) if !input::tick_is_fresh(last, now) => {
                 return refuse(
                     code::USER_ACTIVE,
                     "human input continued after the approval, so the input was held and not sent; try again once the person has been idle for three seconds",
                 )
             }
-            Err(message) => return unreadable(message),
+            (Ok(after), Ok(now)) => (now_clock, quiet_tick) = (after, now),
+            (Err(message), _) | (_, Err(message)) => return unreadable(message),
         }
     }
     // The tick the person is held to.
@@ -1823,6 +1848,9 @@ mod sequence_tests {
         refuse_gate_at: Option<usize>,
         /// How long each gate takes (a keyboard unit's tree read).
         gate_ms: u32,
+        /// Moves the last input by this much (clock jitter, inside the
+        /// tick tolerance) at the end of the first sleep.
+        jitter_after_sleep: Option<u32>,
     }
 
     impl World {
@@ -1863,6 +1891,9 @@ mod sequence_tests {
             let mut world = self.0.borrow_mut();
             world.sleeps.push(ms);
             world.advance(ms);
+            if let Some(jitter) = world.jitter_after_sleep.take() {
+                world.last += jitter;
+            }
         }
     }
 
@@ -2132,6 +2163,32 @@ mod sequence_tests {
         assert_eq!(world.sleeps, vec![1_000]);
         assert!(world.delivered.is_empty());
         assert_eq!(input::quiet_remaining_ms(world.now, world.last), 2_500);
+    }
+
+    /// A last input later than the clock cannot be measured: held at once,
+    /// without sleeping.
+    #[test]
+    fn a_future_tick_holds_at_once() {
+        let mut world = quiet_world();
+        world.last = 10_500;
+        let (response, world) = run(world, input::OwnEvents::LeaveTheClock, 1);
+        assert_eq!(code_of(&response), code::USER_ACTIVE, "{response:?}");
+        assert!(world.sleeps.is_empty(), "{:?}", world.sleeps);
+        assert!(world.delivered.is_empty());
+    }
+
+    /// A tick that moved by less than the jitter tolerance during the wait
+    /// does not shorten the quiet period: the remainder is measured from the
+    /// newer tick, and waited out too.
+    #[test]
+    fn a_jitter_sized_move_during_the_wait_never_shortens_it() {
+        let mut world = quiet_world();
+        world.last = 9_000;
+        world.jitter_after_sleep = Some(20);
+        let (response, world) = run(world, input::OwnEvents::MoveTheClock, 1);
+        assert!(response.ok, "{response:?}");
+        assert_eq!(world.sleeps, vec![2_000, 20]);
+        assert_eq!(world.delivered, vec![0]);
     }
 
     /// Orcel's own events are not the person's: on macOS they never move the

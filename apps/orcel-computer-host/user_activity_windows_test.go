@@ -52,7 +52,7 @@ func TestPersonInputHookInstallsAndStops(t *testing.T) {
 	if err != nil {
 		t.Fatalf("install the low-level hooks: %v", err)
 	}
-	if _, running := hook.realInputSeen(); !running {
+	if _, running := hook.counts(); !running {
 		hook.stop()
 		t.Fatal("the hook does not report running")
 	}
@@ -60,7 +60,7 @@ func TestPersonInputHookInstallsAndStops(t *testing.T) {
 		t.Fatal("a second hook started while one runs")
 	}
 	hook.stop()
-	if _, running := hook.realInputSeen(); running {
+	if _, running := hook.counts(); running {
 		t.Fatal("a stopped hook still reports running")
 	}
 	again, err := startPersonInputHook()
@@ -71,8 +71,8 @@ func TestPersonInputHookInstallsAndStops(t *testing.T) {
 }
 
 // Gated: injects one zero-distance relative mouse move, which moves nothing
-// on screen, and requires the hook to see it as Orcel's own while the
-// last-input tick moves. Run only on an idle session with
+// on screen, and requires the hook to count it as Orcel's own (the liveness
+// canary rises) and not as the person's. Run only on an idle session with
 // ORCEL_TAKEOVER_INJECT_LIVE=1; it never runs by default.
 func TestOrcelsMarkedInjectionIsNotThePersonsLive(t *testing.T) {
 	if os.Getenv("ORCEL_TAKEOVER_INJECT_LIVE") != "1" {
@@ -86,7 +86,7 @@ func TestOrcelsMarkedInjectionIsNotThePersonsLive(t *testing.T) {
 		t.Fatalf("install the low-level hooks: %v", err)
 	}
 	defer hook.stop()
-	before, _ := hook.realInputSeen()
+	before, _ := hook.counts()
 	tickBefore, err := currentLastInputTick()
 	if err != nil {
 		t.Fatal(err)
@@ -95,12 +95,15 @@ func TestOrcelsMarkedInjectionIsNotThePersonsLive(t *testing.T) {
 		t.Fatalf("inject: %v", err)
 	}
 	time.Sleep(100 * time.Millisecond)
-	after, running := hook.realInputSeen()
+	after, running := hook.counts()
 	if !running {
 		t.Fatal("the hook stopped")
 	}
-	if after != before {
-		t.Fatalf("the hook counted %d person events around Orcel's own injection (was the session idle?)", after-before)
+	if after.own <= before.own {
+		t.Fatal("the hook did not count Orcel's own marked event: the liveness canary did not rise")
+	}
+	if after.hardware != before.hardware || after.foreign != before.foreign {
+		t.Fatal("the hook counted the person's events around Orcel's own injection (was the session idle?)")
 	}
 	tickAfter, err := currentLastInputTick()
 	if err != nil {

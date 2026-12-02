@@ -142,7 +142,7 @@ func keyEvent(vk, scan uint16, flags uint32) tagINPUT {
 // guardedSend injects one batch of events at a guarded boundary: nothing is sent
 // once the person has been seen.
 func guardedSend(g *inputGuard, inputs []tagINPUT) error {
-	return g.deliver(func() error { return sendInputs(inputs) })
+	return g.deliver(len(inputs), func() error { return sendInputs(inputs) })
 }
 
 // releasePressed lets go of buttons or keys this action pressed, when it stopped
@@ -204,12 +204,12 @@ func beginHeldAction(req hostRequest) (*heldAction, error) {
 		return nil, userActive("the person's keyboard and pointer activity cannot be observed (%v), so the input is held and was not sent", err)
 	}
 	clock := systemActivityClock{}
-	baseline, userLast, err := awaitUserQuiet(clock, hook, *req.ExpectedLastInputTick, workerOwnInputRecord())
+	baseline, userLast, seen, err := awaitUserQuiet(clock, hook, *req.ExpectedLastInputTick, workerOwnInputRecord())
 	if err != nil {
 		hook.stop()
 		return nil, err
 	}
-	guard, err := newInputGuard(clock, hook, baseline)
+	guard, err := newInputGuard(clock, hook, baseline, seen)
 	if err != nil {
 		hook.stop()
 		return nil, err

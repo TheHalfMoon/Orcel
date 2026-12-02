@@ -14,24 +14,28 @@ import (
 )
 
 // fakeWorld is one simulated timeline: the tick clock, the session's last
-// input, the instants the person touches the machine, and what Orcel sent.
+// input, the instants the person touches the machine, what the hook counted
+// and what Orcel sent.
 type fakeWorld struct {
 	now        uint32
 	last       uint32
 	touches    []uint32
-	person     uint64
+	hook       hookCounts
 	hookDown   bool
+	hookDeaf   bool
 	unreadable bool
 	sleeps     []uint32
 	sent       int
 }
 
+// advance moves the clock; every touch in the interval is a hardware event
+// the hook counts and the last-input time shows.
 func (w *fakeWorld) advance(ms uint32) {
 	until := w.now + ms
 	for _, touch := range w.touches {
 		if touch > w.now && touch <= until {
 			w.last = touch
-			w.person++
+			w.hook.hardware++
 		}
 	}
 	w.now = until
@@ -56,19 +60,33 @@ func (w *fakeWorld) sleep(ms uint32) {
 	w.advance(ms)
 }
 
-func (w *fakeWorld) realInputSeen() (uint64, bool) {
-	return w.person, !w.hookDown
+func (w *fakeWorld) counts() (hookCounts, bool) {
+	return w.hook, !w.hookDown
 }
 
-// inject is one of Orcel's own SendInput calls: 2 ms long, its event
-// landing on the last-input clock in the middle, and seen by the hook as
-// Orcel's own (so it never counts as the person's).
+// inject is one of Orcel's own SendInput calls of one event: 2 ms long, its
+// event landing on the last-input clock in the middle, and seen by the hook
+// as Orcel's own (unless the hook went deaf, as when Windows removes it).
 func (w *fakeWorld) inject() error {
 	w.advance(1)
 	w.last = w.now
+	if !w.hookDeaf {
+		w.hook.own++
+	}
 	w.advance(1)
 	w.sent++
 	return nil
+}
+
+// guardFor starts a guard the way a worker does after the hold.
+func guardFor(t *testing.T, w *fakeWorld, baseline uint32) *inputGuard {
+	t.Helper()
+	seen, _ := w.counts()
+	guard, err := newInputGuard(w, w, baseline, seen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return guard
 }
 
 func TestUserQuietPeriodIsTheBrowserTakeoverQuiet(t *testing.T) {
@@ -129,7 +147,7 @@ func TestHoldReleasesExactlyAt3000MsAfterThePersonsLastInput(t *testing.T) {
 		{idle: 100, wantSleep: []uint32{2_900}},
 	} {
 		world := &fakeWorld{now: 20_000, last: 20_000 - tc.idle}
-		baseline, userLast, err := awaitUserQuiet(world, world, world.last, nil)
+		baseline, userLast, _, err := awaitUserQuiet(world, world, world.last, nil)
 		if err != nil {
 			t.Fatalf("idle %d: %v", tc.idle, err)
 		}
@@ -145,11 +163,21 @@ func TestHoldReleasesExactlyAt3000MsAfterThePersonsLastInput(t *testing.T) {
 	}
 }
 
+func TestAFutureTickHoldsAtOnceWithoutWaiting(t *testing.T) {
+	world := &fakeWorld{now: 10_000, last: 10_500}
+	if _, _, _, err := awaitUserQuiet(world, world, 10_500, nil); !isUserActive(err) {
+		t.Fatalf("a future tick was not a hold: %v", err)
+	}
+	if len(world.sleeps) != 0 {
+		t.Fatalf("a future tick waited %v instead of holding at once", world.sleeps)
+	}
+}
+
 func TestNewPersonInputDuringTheHoldIsUserActiveAndResetsThePeriod(t *testing.T) {
 	// The person last typed at 9_000; at 10_000 the hold waits 2_000 ms and
 	// they type again at 10_500.
 	world := &fakeWorld{now: 10_000, last: 9_000, touches: []uint32{10_500}}
-	_, _, err := awaitUserQuiet(world, world, 9_000, nil)
+	_, _, _, err := awaitUserQuiet(world, world, 9_000, nil)
 	if !isUserActive(err) {
 		t.Fatalf("input during the hold was not a hold: %v", err)
 	}
@@ -158,37 +186,44 @@ func TestNewPersonInputDuringTheHoldIsUserActiveAndResetsThePeriod(t *testing.T)
 	}
 	// The next attempt is held 3000 ms from the new input, not the old one.
 	world.now = 12_000
-	_, _, err = awaitUserQuiet(world, world, world.last, nil)
+	_, _, _, err = awaitUserQuiet(world, world, world.last, nil)
 	if err != nil {
 		t.Fatalf("second attempt: %v", err)
 	}
 	if got := world.sleeps[len(world.sleeps)-1]; got != 1_500 {
 		t.Fatalf("second hold slept %d ms, want 1500 (3000 after 10_500)", got)
 	}
-	// Only the hook sees it (the tick did not move): still a hold.
-	world = &fakeWorld{now: 10_000, last: 9_000}
-	hookOnly := &hookOnlyTouch{world: world, at: 10_200}
-	if _, _, err := awaitUserQuiet(world, hookOnly, 9_000, nil); !isUserActive(err) {
-		t.Fatalf("a hook-only event during the hold was not a hold: %v", err)
+	// Only the hook sees it (the tick did not move): still a hold, for
+	// hardware input and for input another program injects.
+	for _, foreign := range []bool{false, true} {
+		world = &fakeWorld{now: 10_000, last: 9_000}
+		hookOnly := &hookOnlyTouch{world: world, at: 10_200, foreign: foreign}
+		if _, _, _, err := awaitUserQuiet(world, hookOnly, 9_000, nil); !isUserActive(err) {
+			t.Fatalf("a hook-only event (foreign %v) during the hold was not a hold: %v", foreign, err)
+		}
 	}
 }
 
 // hookOnlyTouch reports a person's event the tick does not show.
 type hookOnlyTouch struct {
-	world *fakeWorld
-	at    uint32
+	world   *fakeWorld
+	at      uint32
+	foreign bool
 }
 
-func (h *hookOnlyTouch) realInputSeen() (uint64, bool) {
-	if h.world.now >= h.at {
-		return 1, true
+func (h *hookOnlyTouch) counts() (hookCounts, bool) {
+	if h.world.now < h.at {
+		return hookCounts{}, true
 	}
-	return 0, true
+	if h.foreign {
+		return hookCounts{foreign: 1}, true
+	}
+	return hookCounts{hardware: 1}, true
 }
 
 func TestInputAfterTheApprovalTickIsUserActiveNotAnError(t *testing.T) {
 	world := &fakeWorld{now: 50_000, last: 49_000}
-	_, _, err := awaitUserQuiet(world, world, 40_000, nil)
+	_, _, _, err := awaitUserQuiet(world, world, 40_000, nil)
 	if !isUserActive(err) {
 		t.Fatalf("a moved tick was not a hold: %v", err)
 	}
@@ -203,7 +238,7 @@ func TestOrcelsOwnInputDoesNotCountAsThePersons(t *testing.T) {
 	// Orcel's own: no hold.
 	record := &ownInputRecord{OwnTick: 9_800, UserTick: 1_000}
 	world := &fakeWorld{now: 10_000, last: 9_800}
-	_, userLast, err := awaitUserQuiet(world, world, 9_800, record)
+	_, userLast, _, err := awaitUserQuiet(world, world, 9_800, record)
 	if err != nil {
 		t.Fatalf("own input was held: %v", err)
 	}
@@ -212,19 +247,19 @@ func TestOrcelsOwnInputDoesNotCountAsThePersons(t *testing.T) {
 	}
 	// Any other tick is the person's: held from it.
 	world = &fakeWorld{now: 10_000, last: 9_900}
-	_, userLast, err = awaitUserQuiet(world, world, 9_900, record)
+	_, userLast, _, err = awaitUserQuiet(world, world, 9_900, record)
 	if err != nil || userLast != 9_900 || len(world.sleeps) != 1 || world.sleeps[0] != 2_900 {
 		t.Fatalf("person after Orcel: err=%v userLast=%d sleeps=%v", err, userLast, world.sleeps)
 	}
 	// Without a record the live tick is treated as the person's.
 	world = &fakeWorld{now: 10_000, last: 9_800}
-	_, _, err = awaitUserQuiet(world, world, 9_800, nil)
+	_, _, _, err = awaitUserQuiet(world, world, 9_800, nil)
 	if err != nil || len(world.sleeps) != 1 || world.sleeps[0] != 2_800 {
 		t.Fatalf("no record: err=%v sleeps=%v", err, world.sleeps)
 	}
 	// The hook: only an injected event with Orcel's marker is Orcel's.
 	const marker = uintptr(0x5eed)
-	if isPersonEvent(true, marker, marker) {
+	if !isOwnEvent(true, marker, marker) || isPersonEvent(true, marker, marker) {
 		t.Fatal("Orcel's own marked event counted as the person's")
 	}
 	if !isPersonEvent(false, marker, marker) {
@@ -246,26 +281,23 @@ func TestOrcelsOwnInputDoesNotCountAsThePersons(t *testing.T) {
 
 func TestUnknownActivityHoldsInsteadOfInjecting(t *testing.T) {
 	world := &fakeWorld{now: 10_000, last: 1_000, unreadable: true}
-	if _, _, err := awaitUserQuiet(world, world, 1_000, nil); !isUserActive(err) {
+	if _, _, _, err := awaitUserQuiet(world, world, 1_000, nil); !isUserActive(err) {
 		t.Fatalf("unreadable tick: %v", err)
 	}
 	world = &fakeWorld{now: 10_000, last: 1_000, hookDown: true}
-	if _, _, err := awaitUserQuiet(world, world, 1_000, nil); !isUserActive(err) {
+	if _, _, _, err := awaitUserQuiet(world, world, 1_000, nil); !isUserActive(err) {
 		t.Fatalf("no hook: %v", err)
 	}
-	if _, err := newInputGuard(world, world, 1_000); !isUserActive(err) {
+	if _, err := newInputGuard(world, world, 1_000, hookCounts{}); !isUserActive(err) {
 		t.Fatalf("guard without a hook: %v", err)
 	}
 }
 
 func TestGuardLetsOrcelsOwnEventsThroughAndStopsAtThePerson(t *testing.T) {
 	world := &fakeWorld{now: 10_000, last: 1_000}
-	guard, err := newInputGuard(world, world, 1_000)
-	if err != nil {
-		t.Fatal(err)
-	}
+	guard := guardFor(t, world, 1_000)
 	for i := 0; i < 5; i++ {
-		if err := guard.deliver(world.inject); err != nil {
+		if err := guard.deliver(1, world.inject); err != nil {
 			t.Fatalf("own call %d: %v", i, err)
 		}
 		world.advance(5)
@@ -280,12 +312,12 @@ func TestGuardLetsOrcelsOwnEventsThroughAndStopsAtThePerson(t *testing.T) {
 
 	// The person types between two of Orcel's calls: the next is not sent.
 	world = &fakeWorld{now: 10_000, last: 1_000, touches: []uint32{10_006}}
-	guard, _ = newInputGuard(world, world, 1_000)
-	if err := guard.deliver(world.inject); err != nil {
+	guard = guardFor(t, world, 1_000)
+	if err := guard.deliver(1, world.inject); err != nil {
 		t.Fatal(err)
 	}
 	world.advance(10)
-	if err := guard.deliver(world.inject); !isUserActive(err) {
+	if err := guard.deliver(1, world.inject); !isUserActive(err) {
 		t.Fatalf("second call after the person: %v", err)
 	}
 	if world.sent != 1 || guard.calls != 1 {
@@ -293,25 +325,88 @@ func TestGuardLetsOrcelsOwnEventsThroughAndStopsAtThePerson(t *testing.T) {
 	}
 	// And nothing after it, ever.
 	world.touches = nil
-	if err := guard.deliver(world.inject); !isUserActive(err) || world.sent != 1 {
+	if err := guard.deliver(1, world.inject); !isUserActive(err) || world.sent != 1 {
 		t.Fatalf("a held guard sent again: %v", err)
 	}
 	if guard.finish(1_000) != nil {
 		t.Fatal("a held action left a record")
 	}
 
-	// A tick far from Orcel's own call (the hook was removed, say) stops it
-	// too: the tick check is independent of the hook.
+	// Another program's injected event between Orcel's calls is the person.
 	world = &fakeWorld{now: 10_000, last: 1_000}
-	guard, _ = newInputGuard(world, world, 1_000)
-	if err := guard.deliver(world.inject); err != nil {
+	guard = guardFor(t, world, 1_000)
+	if err := guard.deliver(1, world.inject); err != nil {
+		t.Fatal(err)
+	}
+	world.hook.foreign++
+	if err := guard.deliver(1, world.inject); !isUserActive(err) || world.sent != 1 {
+		t.Fatalf("a foreign injected event was accepted: %v", err)
+	}
+
+	// A tick far from Orcel's own call stops it too.
+	world = &fakeWorld{now: 10_000, last: 1_000}
+	guard = guardFor(t, world, 1_000)
+	if err := guard.deliver(1, world.inject); err != nil {
 		t.Fatal(err)
 	}
 	world.advance(500)
 	world.last = world.now - 10
-	if err := guard.deliver(world.inject); !isUserActive(err) {
+	if err := guard.deliver(1, world.inject); !isUserActive(err) {
 		t.Fatalf("a foreign tick was accepted: %v", err)
 	}
+}
+
+// The hook is a liveness canary: once it stops seeing Orcel's own events
+// (Windows removed it, say), nothing more is sent, even though the person
+// may be typing inside the overlapping windows of continuous delivery that
+// the tick check alone cannot tell apart.
+func TestADeafHookHoldsWithinABoundedWait(t *testing.T) {
+	world := &fakeWorld{now: 10_000, last: 1_000}
+	guard := guardFor(t, world, 1_000)
+	if err := guard.deliver(1, world.inject); err != nil {
+		t.Fatal(err)
+	}
+	world.hookDeaf = true
+	if err := guard.deliver(1, world.inject); err != nil {
+		t.Fatalf("the call before the hook went deaf was held: %v", err)
+	}
+	before := world.now
+	if err := guard.deliver(1, world.inject); !isUserActive(err) {
+		t.Fatalf("a deaf hook was trusted: %v", err)
+	}
+	if world.sent != 2 {
+		t.Fatalf("sent=%d after the hook went deaf", world.sent)
+	}
+	if waited := world.now - before; waited < hookLivenessWaitMS || waited > hookLivenessWaitMS+hookLivenessStepMS {
+		t.Fatalf("waited %d ms for the canary, want about %d", waited, hookLivenessWaitMS)
+	}
+	// A hook that reports late, within the wait, is fine.
+	world = &fakeWorld{now: 10_000, last: 1_000}
+	guard = guardFor(t, world, 1_000)
+	world.hookDeaf = true
+	if err := guard.deliver(2, world.inject); err != nil {
+		t.Fatal(err)
+	}
+	late := &lateHook{world: world, at: world.now + 20, own: 2}
+	guard.detector = late
+	if err := guard.deliver(1, world.inject); err != nil {
+		t.Fatalf("a hook reporting within the wait was not trusted: %v", err)
+	}
+}
+
+// lateHook reports Orcel's own events only from a given instant on.
+type lateHook struct {
+	world *fakeWorld
+	at    uint32
+	own   uint64
+}
+
+func (h *lateHook) counts() (hookCounts, bool) {
+	counts := h.world.hook
+	if h.world.now >= h.at {
+		counts.own = h.own
+	}
+	return counts, true
 }
 
 func TestMarkerNeverCarriesTheTouchAndPenSignature(t *testing.T) {
@@ -331,7 +426,7 @@ func TestMarkerNeverCarriesTheTouchAndPenSignature(t *testing.T) {
 
 func TestStopAfterAFocusChangeIsNeverUserActive(t *testing.T) {
 	world := &fakeWorld{now: 10_000, last: 1_000}
-	guard, _ := newInputGuard(world, world, 1_000)
+	guard := guardFor(t, world, 1_000)
 	if guard.hasChanged() {
 		t.Fatal("a fresh guard reports a change")
 	}
@@ -340,23 +435,23 @@ func TestStopAfterAFocusChangeIsNeverUserActive(t *testing.T) {
 		t.Fatal("a focus change was not recorded")
 	}
 	world = &fakeWorld{now: 10_000, last: 1_000}
-	guard, _ = newInputGuard(world, world, 1_000)
-	_ = guard.deliver(world.inject)
+	guard = guardFor(t, world, 1_000)
+	_ = guard.deliver(1, world.inject)
 	if !guard.hasChanged() {
 		t.Fatal("an injection was not a change")
 	}
 }
 
-// Moving the focus is Orcel's own doing: events the activation itself
-// causes, inside the call and its settle, are not the person's; anything
-// after that is.
-func TestEventsCausedByOrcelsFocusChangeAreNotThePersons(t *testing.T) {
+// Moving the focus is Orcel's own doing: events the system itself injects
+// for the activation, inside the call and its settle, are absorbed. A
+// hardware event in that window is the person, and holds.
+func TestAFocusChangeAbsorbsOnlyTheSystemsInjectedEvents(t *testing.T) {
 	world := &fakeWorld{now: 10_000, last: 1_000}
-	guard, _ := newInputGuard(world, world, 1_000)
+	guard := guardFor(t, world, 1_000)
 	err := guard.ownChange(func() (bool, error) {
 		world.advance(20)
 		world.last = world.now
-		world.person++
+		world.hook.foreign++
 		return true, nil
 	})
 	if err != nil {
@@ -365,19 +460,46 @@ func TestEventsCausedByOrcelsFocusChangeAreNotThePersons(t *testing.T) {
 	if !guard.hasChanged() {
 		t.Fatal("the focus change was not recorded")
 	}
-	if err := guard.deliver(world.inject); err != nil {
+	if err := guard.deliver(1, world.inject); err != nil {
 		t.Fatalf("the send after the focus change was held: %v", err)
 	}
 	// The person after the settle is the person.
 	world.advance(5)
 	world.touches = []uint32{world.now + 3}
 	world.advance(10)
-	if err := guard.deliver(world.inject); !isUserActive(err) {
+	if err := guard.deliver(1, world.inject); !isUserActive(err) {
 		t.Fatalf("the person after the focus change was not seen: %v", err)
 	}
+
+	// A hardware event while the focus moves is the person: held, and the
+	// focus has already moved, so it is a change (outcome_unknown).
+	world = &fakeWorld{now: 10_000, last: 1_000}
+	guard = guardFor(t, world, 1_000)
+	world.touches = []uint32{10_010}
+	err = guard.ownChange(func() (bool, error) {
+		world.advance(20)
+		return true, nil
+	})
+	if !isUserActive(err) {
+		t.Fatalf("a hardware event during the focus change was absorbed: %v", err)
+	}
+	if !guard.hasChanged() {
+		t.Fatal("a hold after the focus moved must not read as nothing changed")
+	}
+	if err := guard.deliver(1, world.inject); !isUserActive(err) || world.sent != 0 {
+		t.Fatalf("input was sent after the person was seen: %v", err)
+	}
+	// The same during the settle after the call.
+	world = &fakeWorld{now: 10_000, last: 1_000}
+	guard = guardFor(t, world, 1_000)
+	world.touches = []uint32{10_030}
+	if err := guard.ownChange(func() (bool, error) { world.advance(5); return true, nil }); !isUserActive(err) {
+		t.Fatalf("a hardware event during the settle was absorbed: %v", err)
+	}
+
 	// A focus that did not change leaves no window and no change.
 	world = &fakeWorld{now: 10_000, last: 1_000}
-	guard, _ = newInputGuard(world, world, 1_000)
+	guard = guardFor(t, world, 1_000)
 	if err := guard.ownChange(func() (bool, error) { return false, nil }); err != nil {
 		t.Fatal(err)
 	}
@@ -386,7 +508,7 @@ func TestEventsCausedByOrcelsFocusChangeAreNotThePersons(t *testing.T) {
 	}
 	// The person before the focus change stops it before it happens.
 	world = &fakeWorld{now: 10_000, last: 1_000, touches: []uint32{10_001}}
-	guard, _ = newInputGuard(world, world, 1_000)
+	guard = guardFor(t, world, 1_000)
 	world.advance(5)
 	ran := false
 	if err := guard.ownChange(func() (bool, error) { ran = true; return true, nil }); !isUserActive(err) || ran {
