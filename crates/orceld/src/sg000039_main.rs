@@ -431,6 +431,42 @@ fn advance_epoch_and_stop_browsers(
     Ok(epoch)
 }
 
+/// The emergency revoke's steps after the approval epoch moved: Full User
+/// desktop authority, then the remote-session leases. An emergency stop
+/// never skips a revoke: every step runs even when an earlier one failed
+/// (for example a Full User key that is refused as not private), and all
+/// the failures are reported together.
+fn revoke_every_authority<L>(
+    full_user: impl FnOnce() -> Result<Option<u64>, String>,
+    remote_leases: impl FnOnce() -> Result<L, String>,
+) -> Result<(Option<u64>, L), ProviderError> {
+    let full_user = full_user();
+    let remote_leases = remote_leases();
+    match (full_user, remote_leases) {
+        (Ok(full_user), Ok(remote_leases)) => Ok((full_user, remote_leases)),
+        (full_user, remote_leases) => {
+            let mut failures = Vec::new();
+            if let Err(message) = &full_user {
+                failures.push(format!(
+                    "Full User desktop authority could not be revoked: {message}"
+                ));
+            }
+            if let Err(message) = &remote_leases {
+                failures.push(format!(
+                    "remote-session leases could not be revoked: {message}"
+                ));
+            }
+            Err(ProviderError::new(
+                FailureCode::InternalError,
+                format!(
+                    "emergency revoke advanced the approval epoch and attempted every revoke, but {}",
+                    failures.join("; ")
+                ),
+            ))
+        }
+    }
+}
+
 /// CR-01 `request.completed` event data: the request's shape and outcome,
 /// never its arguments or result.
 fn request_event(response: &ResponseEnvelope, shape: Option<(String, String)>) -> Value {
@@ -1350,30 +1386,20 @@ fn dispatch_trust(
                 digest.clone(),
             );
             let epoch = advance_epoch_and_stop_browsers(approval, &prompt)?;
-            let full_control_epoch =
-                orcel_policy::full_control_store::revoke_default_if_present().map_err(|error| {
-                    ProviderError::new(
-                        FailureCode::InternalError,
-                        format!(
-                            "emergency revoke advanced the approval epoch but Full User desktop authority could not be revoked: {}",
-                            error.message
-                        ),
-                    )
-                })?;
-            let leases_revoked = orcel_policy::remote_session::default_lease_store_path()
-                .map_err(|error| state_unavailable("remote-session lease store", &error))
-                .and_then(|lease_path| {
-                    remote_lease::revoke_all(&lease_path, orcel_approval::now_ms())
-                })
-            .map_err(|error| {
-                ProviderError::new(
-                    FailureCode::InternalError,
-                    format!(
-                        "emergency revoke advanced the approval epoch but remote-session leases could not be revoked: {}",
-                        error.message
-                    ),
-                )
-            })?;
+            let (full_control_epoch, leases_revoked) = revoke_every_authority(
+                || {
+                    orcel_policy::full_control_store::revoke_default_if_present()
+                        .map_err(|error| error.message)
+                },
+                || {
+                    orcel_policy::remote_session::default_lease_store_path()
+                        .map_err(|error| state_unavailable("remote-session lease store", &error))
+                        .and_then(|lease_path| {
+                            remote_lease::revoke_all(&lease_path, orcel_approval::now_ms())
+                        })
+                        .map_err(|error| error.message)
+                },
+            )?;
             Ok(Some(json!({
                 "workspace_id": request.workspace_id,
                 "revoke_epoch": epoch,
@@ -3449,6 +3475,59 @@ mod sg000055_envelope_tests {
             .find("revoke_default_if_present")
             .map(|at| arm + at);
         assert!(stop.is_some() && stop < later);
+    }
+
+    /// MAC-M2-01 review: an emergency revoke attempts every revoke. A Full
+    /// User step that fails (a key refused as not private) still lets the
+    /// remote-session leases be revoked, and every failure is reported.
+    #[test]
+    fn emergency_revoke_attempts_every_step_and_reports_every_failure() {
+        let remote_ran = std::cell::Cell::new(false);
+        let error = revoke_every_authority(
+            || Err("full-control authority key is not private".into()),
+            || {
+                remote_ran.set(true);
+                Ok(3usize)
+            },
+        )
+        .unwrap_err();
+        assert!(remote_ran.get(), "the remote leases were skipped");
+        assert_eq!(error.code, FailureCode::InternalError);
+        assert!(error.message.contains("Full User desktop authority could not be revoked: full-control authority key is not private"), "{}", error.message);
+        assert!(!error.message.contains("remote-session leases could not"));
+
+        let error = revoke_every_authority(
+            || Err("key refused".into()),
+            || Err::<usize, _>("lease store unavailable".into()),
+        )
+        .unwrap_err();
+        assert!(error.message.contains("key refused"), "{}", error.message);
+        assert!(
+            error
+                .message
+                .contains("remote-session leases could not be revoked: lease store unavailable"),
+            "{}",
+            error.message
+        );
+
+        let full_ran = std::cell::Cell::new(false);
+        let error = revoke_every_authority(
+            || {
+                full_ran.set(true);
+                Ok(Some(4))
+            },
+            || Err::<usize, _>("lease store unavailable".into()),
+        )
+        .unwrap_err();
+        assert!(full_ran.get());
+        assert!(!error
+            .message
+            .contains("Full User desktop authority could not"));
+
+        assert_eq!(
+            revoke_every_authority(|| Ok(None), || Ok::<_, String>(0usize)).unwrap(),
+            (None, 0)
+        );
     }
 
     /// SG-000135 OB-02: the broker shapes reach the broker only through the

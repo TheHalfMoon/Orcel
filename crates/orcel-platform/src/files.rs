@@ -346,16 +346,27 @@ pub fn open_private_append(path: &Path) -> io::Result<File> {
 /// The largest private state file [`read_private`] reads.
 pub const PRIVATE_READ_LIMIT: u64 = 1024 * 1024;
 
+/// The reason [`read_private`] gives for a file with a second name (a hard
+/// link). [`write_private_new`] can leave a file with two names for a
+/// moment, so a reader that has just lost a creation race may retry on it.
+pub const SECOND_NAME_REASON: &str = "has more than one name (a hard link)";
+
 /// Reads a private state file (an authority key, a lease store) without
 /// following a link at `path`, and only after checking, through the open
-/// handle, that only its owner can use it.
+/// handle, that only its owner can use it. Every check reads the opened
+/// file itself, never the name again, so the file judged is the file read
+/// even if the name is replaced meanwhile.
 ///
 /// On Unix the open uses `O_NOFOLLOW` (a symbolic link fails) and
-/// `O_NONBLOCK` (a FIFO never holds it); the file must then be a regular
-/// file owned by the effective uid with mode exactly `0600`. On Windows the
-/// open uses `FILE_FLAG_OPEN_REPARSE_POINT`, so a symbolic link or junction
-/// is opened itself and refused; the file must be a regular file whose
-/// owner and DACL admit nobody but the user, `SYSTEM` and Administrators.
+/// `O_NONBLOCK` (a FIFO never holds it); `fstat` on the descriptor must
+/// then show a regular file with one name, owned by the effective uid, with
+/// mode exactly `0600`. On Windows the open uses
+/// `FILE_FLAG_OPEN_REPARSE_POINT`, so a symbolic link or junction is opened
+/// itself and refused; through the handle the file must be a regular file
+/// with one name whose owner and DACL (`GetSecurityInfo` on the handle)
+/// admit nobody but the user, `SYSTEM` and Administrators. The Windows open
+/// keeps the default delete sharing, so a store being replaced by a rename
+/// is never blocked by a reader; the handle check makes that safe.
 /// Anything else is [`io::ErrorKind::PermissionDenied`]; a missing file is
 /// [`io::ErrorKind::NotFound`], and a file over [`PRIVATE_READ_LIMIT`] is
 /// refused. Only the last path component is held to this; the folders
@@ -397,6 +408,9 @@ fn check_private_read(path: &Path, file: &File) -> io::Result<()> {
     if !metadata.is_file() {
         return Err(refused(path, "is not a regular file"));
     }
+    if metadata.nlink() != 1 {
+        return Err(refused(path, SECOND_NAME_REASON));
+    }
     if Some(metadata.uid()) != crate::session::effective_uid() {
         return Err(refused(path, "is owned by another user"));
     }
@@ -428,7 +442,18 @@ fn check_private_read(path: &Path, file: &File) -> io::Result<()> {
     if !metadata.is_file() {
         return Err(refused(path, "is not a regular file"));
     }
-    tighten_existing(path, file)
+    let names = crate::acl::link_count_of_handle(file).map_err(|reason| refused(path, &reason))?;
+    if names != 1 {
+        return Err(refused(path, SECOND_NAME_REASON));
+    }
+    // The owner and DACL of the opened file, through its handle; never
+    // looked up by name again (that would follow a link, and could judge
+    // another file than the one read).
+    let user = crate::acl::current_user_sid().map_err(|reason| refused(path, &reason))?;
+    let (owner, dacl) =
+        crate::acl::security_of_handle(file).map_err(|reason| refused(path, &reason))?;
+    crate::acl::judge(&owner, dacl.as_deref(), &user, crate::acl::Role::PrivateDir)
+        .map_err(|reason| refused(path, &reason))
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -978,6 +1003,14 @@ mod tests {
             read_private(&dangling).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+        let hard = dir.join("hard.key");
+        std::fs::hard_link(&real, &hard).expect("hard link");
+        for name in [&real, &hard] {
+            let error = read_private(name).unwrap_err();
+            assert!(error.to_string().contains(SECOND_NAME_REASON), "{error}");
+        }
+        std::fs::remove_file(&hard).expect("unlink");
+        assert_eq!(read_private(&real).expect("read"), b"secret");
         for mode in [0o400, 0o640, 0o604, 0o700, 0o4600] {
             std::fs::set_permissions(&real, std::fs::Permissions::from_mode(mode)).expect("chmod");
             let error = read_private(&real).unwrap_err();
@@ -997,18 +1030,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Windows: a file others can read is refused, and so is a symbolic
-    /// link (made when this account may make one).
+    /// Windows: a hard link (which needs no privilege) is refused through
+    /// either name, a file others can read is refused, and so is a symbolic
+    /// link. Creating a symbolic link needs a privilege or Developer Mode;
+    /// where the runner has neither, that part says it skipped.
     #[cfg(windows)]
     #[test]
     fn a_private_read_refuses_shared_files_and_links() {
         let dir = sandbox("read-private-win");
         let path = dir.join("authority.key");
         write_private_atomic(&path, b"secret").expect("write");
-        let link = dir.join("link.key");
-        if std::os::windows::fs::symlink_file(&path, &link).is_ok() {
-            let error = read_private(&link).unwrap_err();
+        assert_eq!(read_private(&path).expect("read"), b"secret");
+        let hard = dir.join("hard.key");
+        std::fs::hard_link(&path, &hard).expect("hard link");
+        for name in [&path, &hard] {
+            let error = read_private(name).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+            assert!(error.to_string().contains(SECOND_NAME_REASON), "{error}");
+        }
+        std::fs::remove_file(&hard).expect("unlink");
+        assert_eq!(read_private(&path).expect("read"), b"secret");
+        let link = dir.join("link.key");
+        match std::os::windows::fs::symlink_file(&path, &link) {
+            Ok(()) => {
+                let error = read_private(&link).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+                println!("read_private symlink case: refused");
+            }
+            Err(error) => {
+                println!("read_private symlink case SKIPPED: this account cannot create a symbolic link ({error}); the hard link case ran");
+            }
         }
         let status = std::process::Command::new("icacls")
             .arg(&path)

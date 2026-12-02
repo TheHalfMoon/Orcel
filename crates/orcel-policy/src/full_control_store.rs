@@ -174,10 +174,36 @@ fn read_state_file(path: &Path, what: &str) -> Result<Option<Vec<u8>>, PolicyErr
     match files::read_private(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            Err(denied(format!("{what} is not private: {error}")))
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Err(denied(format!(
+            "{what} is not private, so it was not used: {error}. {NOT_PRIVATE_RECOVERY}"
+        ))),
         Err(error) => Err(unavailable(format!("read {what}: {error}"))),
+    }
+}
+
+/// What a person does when the authority key or store is refused as not
+/// private (#883 review). Desktop control stays off (Safe) until then.
+pub const NOT_PRIVATE_RECOVERY: &str = "Desktop control stays Safe. To recover, run `orcel full-control grant`, which resets the authority folder to owner-only and asks for your approval again, or reinstall Orcel; on macOS, `chmod 600` the file. A link, a file with a second name, or a file owned by another account is not repaired by either: remove it, or repair its owner, by hand";
+
+/// How long [`ensure_key`] waits for a key another process is creating to
+/// finish: [`files::write_private_new`] can leave it with two names for a
+/// moment, which [`files::read_private`] refuses.
+const KEY_RACE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// [`read_key`] for a creator that lost the race to another: while the
+/// winner's key still has its temporary second name, wait for it.
+fn read_raced_key(path: &Path) -> Result<[u8; AUTHORITY_KEY_BYTES], PolicyError> {
+    let deadline = std::time::Instant::now() + KEY_RACE_WAIT;
+    loop {
+        match read_key(path) {
+            Err(error)
+                if error.message.contains(files::SECOND_NAME_REASON)
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            other => return other,
+        }
     }
 }
 
@@ -250,8 +276,14 @@ fn random_key() -> Result<[u8; AUTHORITY_KEY_BYTES], PolicyError> {
 }
 
 pub fn ensure_key(path: &Path) -> Result<[u8; AUTHORITY_KEY_BYTES], PolicyError> {
-    if let Some(key) = read_key_if_present(path)? {
-        return Ok(key);
+    match read_key_if_present(path) {
+        Ok(Some(key)) => return Ok(key),
+        Ok(None) => {}
+        // Another process is creating the key right now.
+        Err(error) if error.message.contains(files::SECOND_NAME_REASON) => {
+            return read_raced_key(path)
+        }
+        Err(error) => return Err(error),
     }
     let key = random_key()?;
     let parent = path
@@ -264,7 +296,7 @@ pub fn ensure_key(path: &Path) -> Result<[u8; AUTHORITY_KEY_BYTES], PolicyError>
     // whoever loses the race adopts the winner's key.
     match files::write_private_new(path, &key) {
         Ok(()) => Ok(key),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => read_key(path),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => read_raced_key(path),
         Err(error) => Err(unavailable(format!(
             "install full-control authority key: {error}"
         ))),
@@ -1084,6 +1116,110 @@ mod tests {
         std::fs::set_permissions(&real_store, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(
             denied_code(load_store(&real_store, &key).map(|_| ())),
+            FailureCode::CapabilityDenied
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #883 review, Windows: a key or store with a second name (a hard
+    /// link, which needs no privilege), a symbolic link (where the runner
+    /// may make one), or a DACL that lets others read it is refused on
+    /// status, check, revoke and grant, and the refusal says how to recover.
+    #[cfg(windows)]
+    #[test]
+    fn windows_linked_or_shared_state_files_are_refused() {
+        let dir = temp("win-links");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("state.json");
+        let key_path = dir.join("authority.key");
+        let key = ensure_key(&key_path).unwrap();
+        grant_local(
+            &store,
+            &key,
+            AuthorityMode::FullUser,
+            60_000,
+            "S-1-5-21-1".into(),
+            42,
+            "session-a".into(),
+            1_000,
+        )
+        .unwrap();
+        check_desktop_input(&store, &key, "S-1-5-21-1", 42, "session-a", 2_000).unwrap();
+        let code = |result: Result<(), PolicyError>| result.unwrap_err().code;
+
+        // A second name on the key and on the store.
+        let key_alias = dir.join("alias.key");
+        std::fs::hard_link(&key_path, &key_alias).unwrap();
+        let refused = read_key(&key_path).unwrap_err();
+        assert_eq!(refused.code, FailureCode::CapabilityDenied);
+        assert!(
+            refused.message.contains("orcel full-control grant"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(
+            code(ensure_key(&key_path).map(|_| ())),
+            FailureCode::CapabilityDenied
+        );
+        std::fs::remove_file(&key_alias).unwrap();
+        assert_eq!(read_key(&key_path).unwrap(), key);
+        let store_alias = dir.join("alias.json");
+        std::fs::hard_link(&store, &store_alias).unwrap();
+        let before = std::fs::read(&store).unwrap();
+        for result in [
+            load_store(&store, &key).map(|_| ()),
+            check_desktop_input(&store, &key, "S-1-5-21-1", 42, "session-a", 2_000).map(|_| ()),
+            revoke(&store, &key).map(|_| ()),
+            grant_local(
+                &store,
+                &key,
+                AuthorityMode::FullUser,
+                60_000,
+                "S-1-5-21-1".into(),
+                42,
+                "session-a".into(),
+                1_000,
+            )
+            .map(|_| ()),
+        ] {
+            assert_eq!(code(result), FailureCode::CapabilityDenied);
+        }
+        assert_eq!(std::fs::read(&store).unwrap(), before);
+        std::fs::remove_file(&store_alias).unwrap();
+        load_store(&store, &key).unwrap();
+
+        // A symbolic link at the store's name.
+        let linked = dir.join("linked.json");
+        match std::os::windows::fs::symlink_file(&store, &linked) {
+            Ok(()) => {
+                assert_eq!(code(load_store(&linked, &key).map(|_| ())), FailureCode::CapabilityDenied);
+                println!("windows store symlink case: refused");
+            }
+            Err(error) => println!(
+                "windows store symlink case SKIPPED: this account cannot create a symbolic link ({error}); the hard link cases ran"
+            ),
+        }
+
+        // A store others can read.
+        let shared = std::process::Command::new("icacls")
+            .arg(&store)
+            .args(["/grant", "*S-1-1-0:(R)"])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(shared.success());
+        let refused = load_store(&store, &key).unwrap_err();
+        assert_eq!(refused.code, FailureCode::CapabilityDenied);
+        assert!(
+            refused.message.contains("orcel full-control grant"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(
+            code(
+                check_desktop_input(&store, &key, "S-1-5-21-1", 42, "session-a", 2_000).map(|_| ())
+            ),
             FailureCode::CapabilityDenied
         );
         let _ = std::fs::remove_dir_all(dir);
