@@ -24,11 +24,11 @@
 //! Two gates enforce the classes. Every request names one Git operation, and
 //! [`request_class`] says which class it belongs to; orceld refuses a Git
 //! request whose class is not offered before any policy, lease, approval or
-//! journal step. Every Git process the provider starts passes [`admit_argv`]
-//! first, at the one place each process starts: only the subcommands and
-//! forms listed here run, with nothing before the subcommand but Orcel's own
-//! `-c` overrides, and a form of the merge or destructive class is refused
-//! there whatever asked for it. Git is never given a shell, a command line
+//! journal step. Every Git process the provider starts passes [`admit_for`]
+//! first, at the one place each process starts: only the exact forms listed
+//! here run, of the class of the request they serve, with nothing before the
+//! subcommand but Orcel's own `-c` overrides, and a form of the merge or
+//! destructive class is refused there whatever asked for it. Git is never given a shell, a command line
 //! from a caller, or a subcommand a caller names.
 
 use crate::GitProviderError;
@@ -202,9 +202,28 @@ pub fn request_class(capability: &str, operation: &str) -> Option<GitOperationCl
     Some(class)
 }
 
+/// What only the call site knows about one command: the values Orcel itself
+/// made for it. The gate admits a form that names one of them only when it
+/// names exactly that value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Bound<'a> {
+    /// The empty hooks folder Orcel created for this command, in its private
+    /// state folder (`core.hooksPath`).
+    pub hooks: Option<&'a str>,
+    /// Orcel's own pinned address for the remote host
+    /// (`http.curloptResolve`, `+host:port:address`).
+    pub resolve: Option<&'a str>,
+    /// The branch this operation has just created (its full ref) and the
+    /// commit it was created at: the only branch `HEAD` may be pointed at,
+    /// and the only one the operation may remove again, while it still holds
+    /// that commit.
+    pub created: Option<(&'a str, &'a str)>,
+}
+
 /// The `-c` overrides that may stand before the subcommand: only Orcel's
-/// own, each with its own value. Anything else is refused.
-fn admitted_override(pair: &str) -> bool {
+/// own, each with its own value, and the values only the call site knows
+/// exactly as it made them. Anything else is refused.
+fn admitted_override(pair: &str, bound: &Bound<'_>) -> bool {
     const EXACT: &[&str] = &[
         "safe.bareRepository=explicit",
         "diff.ignoreSubmodules=all",
@@ -247,10 +266,10 @@ fn admitted_override(pair: &str) -> bool {
         return true;
     }
     if let Some(hooks) = pair.strip_prefix("core.hooksPath=") {
-        return !hooks.is_empty();
+        return !hooks.is_empty() && bound.hooks == Some(hooks);
     }
     if let Some(resolve) = pair.strip_prefix("http.curloptResolve=") {
-        return resolve.starts_with('+') && !resolve.contains(char::is_whitespace);
+        return resolve.starts_with('+') && bound.resolve == Some(resolve);
     }
     // A filter driver, switched off: its programs empty, not required.
     if let Some(rest) = pair.strip_prefix("filter.") {
@@ -285,8 +304,22 @@ fn absent_id(word: &str) -> bool {
     matches!(word.len(), 40 | 64) && word.bytes().all(|b| b == b'0')
 }
 
+/// A full ref name under `namespace` that names exactly one ref: no
+/// pattern, revision or range syntax and nothing Git's own ref-name rules
+/// refuse, so it can never match more than the one ref it spells.
 fn under(word: &str, namespace: &str) -> bool {
-    plain(word) && word.len() > namespace.len() && word.starts_with(namespace)
+    plain(word) && word.len() > namespace.len() && word.starts_with(namespace) && one_ref(word)
+}
+
+fn one_ref(word: &str) -> bool {
+    !word.contains(['*', '^', '~', ':', '?', '[', '\\'])
+        && !word.contains("..")
+        && !word.contains("@{")
+        && !word.ends_with('/')
+        && !word.ends_with('.')
+        && word.split('/').all(|part| {
+            !part.is_empty() && part != "@" && !part.starts_with('.') && !part.ends_with(".lock")
+        })
 }
 
 /// A pathspec the provider itself writes after `--`: `:(literal)` and a
@@ -300,21 +333,26 @@ fn literal_pathspecs(words: &[&str]) -> bool {
     !words.is_empty() && words.iter().all(|word| literal_pathspec(word))
 }
 
-/// A repository-relative path the provider checked, after `--`.
+/// A repository-relative path the provider checked, after `--`: relative,
+/// inside the repository, with no pathspec magic.
 fn checked_path(word: &str) -> bool {
-    !word.is_empty() && !word.starts_with(':') && !word.contains('\0')
+    let bytes = word.as_bytes();
+    !word.is_empty()
+        && !word.starts_with([':', '/', '\\'])
+        && !(bytes.len() >= 2 && bytes[1] == b':')
+        && !word.contains('\0')
+        && word.split(['/', '\\']).all(|part| part != "..")
 }
 
 fn https_url(word: &str) -> bool {
     plain(word) && word.starts_with("https://")
 }
 
-/// One ref onto another, never forced (`+`) and never a deletion (empty
-/// source).
+/// One ref onto another, each side one exact ref: never forced (`+`), never
+/// a deletion (empty source), never a pattern.
 fn refspec(word: &str, destination: &str) -> bool {
-    word.split_once(':').is_some_and(|(source, target)| {
-        under(source, "refs/") && under(target, destination) && !target.contains(':')
-    })
+    word.split_once(':')
+        .is_some_and(|(source, target)| under(source, "refs/") && under(target, destination))
 }
 
 const STATE_MARKERS: [&str; 7] = [
@@ -336,12 +374,11 @@ fn log_count(word: &str) -> bool {
         && !word.contains('+')
 }
 
-/// The class of one Git command, from the subcommand on. Every form Orcel
-/// runs is listed whole: each option is matched exactly, in place, so no
-/// abbreviated long option, bundled short flag, `--opt=value` spelling or
-/// `--no-` form that is not written here can pass, and nothing follows `--`
-/// but the paths the provider wrote. A form not listed never runs.
-fn command_class(command: &[&str]) -> Result<GitOperationClass, String> {
+/// The class of one Git command, from the subcommand on. Only exact forms
+/// pass: every form Orcel runs is listed whole, each option matched exactly
+/// and in place, and nothing follows `--` but the paths the provider wrote.
+/// A form not listed never runs.
+fn command_class(command: &[&str], bound: &Bound<'_>) -> Result<GitOperationClass, String> {
     use GitOperationClass::*;
     let class = match command {
         // Read.
@@ -393,7 +430,14 @@ fn command_class(command: &[&str]) -> Result<GitOperationClass, String> {
         ["restore", "--staged", "--", paths @ ..] if literal_pathspecs(paths) => {
             WorkspaceModification
         }
-        ["symbolic-ref", "-m", _message, "HEAD", reference] if under(reference, "refs/heads/") => {
+        // Pointing HEAD at the branch this operation has just created, and
+        // no other.
+        ["symbolic-ref", "-m", _message, "HEAD", reference]
+            if under(reference, "refs/heads/")
+                && bound
+                    .created
+                    .is_some_and(|(created, _)| created == *reference) =>
+        {
             WorkspaceModification
         }
         // Creating a branch that does not exist: the all-zero old value
@@ -406,10 +450,15 @@ fn command_class(command: &[&str]) -> Result<GitOperationClass, String> {
         {
             WorkspaceModification
         }
-        // Undoing that creation: Git deletes the ref, under its lock, only
-        // while it still points at the commit the creation used.
+        // Undoing that creation: only the branch this operation created, and
+        // Git deletes it, under its lock, only while it still points at the
+        // commit the creation used. An all-zero old value would mean "any
+        // value" to Git, so it is never admitted here.
         ["update-ref", "--no-deref", "-d", reference, old]
-            if under(reference, "refs/heads/") && object_id(old) =>
+            if under(reference, "refs/heads/")
+                && object_id(old)
+                && !absent_id(old)
+                && bound.created == Some((*reference, *old)) =>
         {
             WorkspaceModification
         }
@@ -460,12 +509,12 @@ fn command_class(command: &[&str]) -> Result<GitOperationClass, String> {
 }
 
 /// The gate every Git process passes where it starts: `args` is the whole
-/// argument list after the program. Before the subcommand only `-c
-/// <key>=<value>` pairs that are Orcel's own overrides may stand; no `-C`,
-/// `--git-dir`, `--work-tree`, `--exec-path`, `--namespace`, `--config-env`
-/// or other global option. The command must be one of the forms listed in
-/// [`command_class`], and its class must be offered. Returns that class.
-pub fn admit_argv(args: &[&str]) -> Result<GitOperationClass, GitProviderError> {
+/// argument list after the program, and `bound` the values Orcel made for
+/// this one command. Before the subcommand only `-c <key>=<value>` pairs
+/// that are Orcel's own overrides may stand, and no global option. The
+/// command must be one of the exact forms listed in [`command_class`], and
+/// its class must be offered. Returns that class.
+pub fn admit_argv(args: &[&str], bound: &Bound<'_>) -> Result<GitOperationClass, GitProviderError> {
     let refuse = |why: String| {
         GitProviderError::new(
             FailureCode::CapabilityDenied,
@@ -481,11 +530,11 @@ pub fn admit_argv(args: &[&str]) -> Result<GitOperationClass, GitProviderError> 
             )));
         }
         match args.get(at + 1) {
-            Some(pair) if admitted_override(pair) => at += 2,
+            Some(pair) if admitted_override(pair, bound) => at += 2,
             _ => return Err(refuse("a -c override that is not Orcel's own".to_owned())),
         }
     }
-    let class = command_class(&args[at..]).map_err(refuse)?;
+    let class = command_class(&args[at..], bound).map_err(refuse)?;
     class.require_offered()?;
     Ok(class)
 }
@@ -494,8 +543,12 @@ pub fn admit_argv(args: &[&str]) -> Result<GitOperationClass, GitProviderError> 
 /// the request the provider is serving at that call site. A read inside a
 /// commit says `Read`; a commit's own command says `Commit`. Any mismatch is
 /// refused.
-pub fn admit_for(args: &[&str], expected: GitOperationClass) -> Result<(), GitProviderError> {
-    let class = admit_argv(args)?;
+pub fn admit_for(
+    args: &[&str],
+    expected: GitOperationClass,
+    bound: &Bound<'_>,
+) -> Result<(), GitProviderError> {
+    let class = admit_argv(args, bound)?;
     if class != expected {
         return Err(GitProviderError::new(
             FailureCode::CapabilityDenied,

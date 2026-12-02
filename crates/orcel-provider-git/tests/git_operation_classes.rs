@@ -14,7 +14,7 @@
 
 use orcel_contracts::FailureCode;
 use orcel_provider_git::{
-    admit_argv, admit_for, request_class, ClassApproval, GitOperationClass, GitProvider,
+    admit_argv, admit_for, request_class, Bound, ClassApproval, GitOperationClass, GitProvider,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -151,23 +151,44 @@ fn every_request_belongs_to_one_class() {
 }
 
 fn admitted(args: &[&str]) -> Result<GitOperationClass, FailureCode> {
-    admit_argv(args).map_err(|error| error.code)
+    admit_argv(args, &Bound::default()).map_err(|error| error.code)
+}
+
+/// The empty hooks folder and the pinned address a call site made for its
+/// command, and the branch an operation has just created at [`OID`].
+const HOOKS: &str = "/orcel-state/git-hooks/1-2-3";
+const RESOLVE: &str = "+example.invalid:443:192.0.2.1";
+const CREATED: &str = "refs/heads/x";
+const OID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn bound() -> Bound<'static> {
+    Bound {
+        hooks: Some(HOOKS),
+        resolve: Some(RESOLVE),
+        created: Some((CREATED, OID)),
+    }
 }
 
 /// Orcel's own overrides, as a provider command starts with them.
-const NEUTRAL: [&str; 6] = [
+const NEUTRAL: [&str; 8] = [
     "-c",
-    "core.hooksPath=/x",
+    "core.hooksPath=/orcel-state/git-hooks/1-2-3",
     "-c",
     "gc.auto=0",
     "-c",
     "filter.lfs.clean=",
+    "-c",
+    "http.curloptResolve=+example.invalid:443:192.0.2.1",
 ];
 
-fn with(args: &[&str]) -> Result<GitOperationClass, FailureCode> {
+fn with_bound(args: &[&str], bound: &Bound<'_>) -> Result<GitOperationClass, FailureCode> {
     let mut all: Vec<&str> = NEUTRAL.to_vec();
     all.extend_from_slice(args);
-    admitted(&all)
+    admit_argv(&all, bound).map_err(|error| error.code)
+}
+
+fn with(args: &[&str]) -> Result<GitOperationClass, FailureCode> {
+    with_bound(args, &bound())
 }
 
 const URL: &str = "https://example.invalid/r.git";
@@ -367,8 +388,8 @@ fn the_spawn_gate_refuses_the_merge_and_destructive_classes() {
     }
 }
 
-/// Review of #885: every way of spelling an option Git accepts that is not
-/// the exact form Orcel runs is refused, whatever it would do.
+/// Review of #885: only exact forms pass; any other form of a command is
+/// refused, whatever Git would make of it.
 #[test]
 fn the_spawn_gate_refuses_every_other_spelling() {
     let oid = "a".repeat(40);
@@ -376,7 +397,6 @@ fn the_spawn_gate_refuses_every_other_spelling() {
     let zero = "0".repeat(40);
     let (oid, other, zero) = (oid.as_str(), other.as_str(), zero.as_str());
     let refused: &[&[&str]] = &[
-        // Unambiguous prefixes of long options.
         &["commit", "--amen", "-m", "x"],
         &[
             "commit",
@@ -415,13 +435,11 @@ fn the_spawn_gate_refuses_every_other_spelling() {
             "--unified=3",
             "--ignore-submodules=all",
         ],
-        // Bundled short flags.
         &["commit", "-am", "x"],
         &["commit", "--no-gpg-sign", "--no-verify", "-am", "x"],
         &["add", "-Af"],
         &["add", "-Af", "--", ":(literal)a"],
         &["ls-files", "-sz"],
-        // Options that write elsewhere, run a program or open an editor.
         &[
             "diff",
             "--no-ext-diff",
@@ -495,7 +513,6 @@ fn the_spawn_gate_refuses_every_other_spelling() {
             "--unified=3",
             "--ignore-submodules=all",
         ],
-        // `--no-` forms and `--opt=value` spellings that are not listed.
         &[
             "commit",
             "--no-gpg-sign",
@@ -532,14 +549,12 @@ fn the_spawn_gate_refuses_every_other_spelling() {
             "--format=%G?",
             "--no-decorate",
         ],
-        // After `--`: only the provider's own literal pathspecs.
         &["add", "--", "a"],
         &["add", "--", ":(glob)*"],
         &["add", "--", ":(literal)a", "-f"],
         &["add", "--"],
         &["ls-files", "-z", "--", "-x"],
         &["restore", "--staged", "--", "a"],
-        // A ref moved rather than created, or created over an old value.
         &["update-ref", "refs/heads/main", oid],
         &[
             "update-ref",
@@ -589,7 +604,6 @@ fn the_spawn_gate_refuses_every_other_spelling() {
         ],
         &["update-ref", "--no-deref", "-d", "refs/heads/x", "HEAD"],
         &["update-ref", "--stdin"],
-        // Refspecs that force, delete or land elsewhere.
         &[
             "push",
             "--no-follow-tags",
@@ -622,7 +636,6 @@ fn the_spawn_gate_refuses_every_other_spelling() {
             "ssh://h/r.git",
             "refs/heads/a:refs/heads/a",
         ],
-        // Configuration writes and object writes.
         &["config", "core.pager", "x"],
         &["config", "--list", "--add", "a.b", "c"],
         &["config", "--local", "--get", "core.pager"],
@@ -637,7 +650,6 @@ fn the_spawn_gate_refuses_every_other_spelling() {
     for args in refused {
         assert_eq!(with(args), Err(FailureCode::CapabilityDenied), "{args:?}");
     }
-    // Before the subcommand: nothing but Orcel's own overrides.
     for args in [
         &["-C", "/elsewhere", "status"][..],
         &["--git-dir=/elsewhere/.git", "status"][..],
@@ -684,10 +696,11 @@ fn the_spawn_gate_refuses_a_command_of_another_class_than_the_request() {
         "refs/heads/a:refs/heads/a",
     ];
     let stage = ["add", "--", ":(literal)a"];
-    assert!(admit_for(&commit, Commit).is_ok());
-    assert!(admit_for(&read, Read).is_ok());
-    assert!(admit_for(&push, Push).is_ok());
-    assert!(admit_for(&stage, WorkspaceModification).is_ok());
+    let none = Bound::default();
+    assert!(admit_for(&commit, Commit, &none).is_ok());
+    assert!(admit_for(&read, Read, &none).is_ok());
+    assert!(admit_for(&push, Push, &none).is_ok());
+    assert!(admit_for(&stage, WorkspaceModification, &none).is_ok());
     for (args, expected) in [
         (&commit[..], WorkspaceModification),
         (&commit[..], Read),
@@ -697,8 +710,212 @@ fn the_spawn_gate_refuses_a_command_of_another_class_than_the_request() {
         (&stage[..], Read),
         (&stage[..], Commit),
     ] {
-        let error = admit_for(args, expected).expect_err("a class mismatch");
+        let error = admit_for(args, expected, &none).expect_err("a class mismatch");
         assert_eq!(error.code, FailureCode::CapabilityDenied, "{args:?}");
+    }
+}
+
+/// Review of #885: what only the call site knows. The hooks folder, the
+/// pinned address and the branch an operation created pass only as exactly
+/// the values made for that command.
+#[test]
+fn the_spawn_gate_admits_only_the_values_made_for_the_command() {
+    let read = ["branch", "--show-current"];
+    assert_eq!(with(&read), Ok(Read));
+    // Another hooks folder or address, or none made for the command.
+    for pair in [
+        "core.hooksPath=/elsewhere",
+        "core.hooksPath=/orcel-state/git-hooks/1-2-3/x",
+        "core.hooksPath=",
+        "http.curloptResolve=+example.invalid:443:203.0.113.9",
+        "http.curloptResolve=example.invalid:443:192.0.2.1",
+    ] {
+        let mut args = vec!["-c", pair];
+        args.extend_from_slice(&read);
+        assert_eq!(
+            admit_argv(&args, &bound()).map_err(|error| error.code),
+            Err(FailureCode::CapabilityDenied),
+            "{pair}"
+        );
+    }
+    assert_eq!(
+        with_bound(&read, &Bound::default()),
+        Err(FailureCode::CapabilityDenied)
+    );
+
+    // HEAD may be pointed only at the branch just created.
+    let point = |reference: &'static str| ["symbolic-ref", "-m", "m", "HEAD", reference];
+    assert_eq!(with(&point(CREATED)), Ok(WorkspaceModification));
+    assert_eq!(
+        with(&point("refs/heads/main")),
+        Err(FailureCode::CapabilityDenied)
+    );
+    let unbound = Bound {
+        created: None,
+        ..bound()
+    };
+    assert_eq!(
+        with_bound(&point(CREATED), &unbound),
+        Err(FailureCode::CapabilityDenied)
+    );
+}
+
+/// Review of #885: a branch is deleted only to undo its own creation: the
+/// branch just created, while it still holds the commit it was created at.
+/// An all-zero old value (which Git reads as "any value"), another branch
+/// (an existing or the checked-out one) or another commit is refused.
+#[test]
+fn the_spawn_gate_deletes_only_the_branch_just_created() {
+    let (root, repo) = workspace();
+    let head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&repo)
+        .output()
+        .expect("rev-parse");
+    let head = String::from_utf8_lossy(&head.stdout).trim().to_owned();
+    assert!(git(&repo, &["branch", "other"]));
+    let zero = "0".repeat(head.len());
+    let created = Bound {
+        hooks: Some(HOOKS),
+        resolve: Some(RESOLVE),
+        created: Some(("refs/heads/topic", head.as_str())),
+    };
+    let delete = |reference: &str, old: &str, bound: &Bound<'_>| {
+        let args = ["update-ref", "--no-deref", "-d", reference, old];
+        with_bound(&args, bound)
+    };
+    assert_eq!(
+        delete("refs/heads/topic", head.as_str(), &created),
+        Ok(WorkspaceModification)
+    );
+    for (reference, old) in [
+        ("refs/heads/topic", zero.as_str()),
+        ("refs/heads/main", head.as_str()),
+        ("refs/heads/main", zero.as_str()),
+        ("refs/heads/other", head.as_str()),
+        ("refs/heads/other", zero.as_str()),
+        ("refs/heads/topic", OID),
+    ] {
+        assert_eq!(
+            delete(reference, old, &created),
+            Err(FailureCode::CapabilityDenied),
+            "{reference} {old}"
+        );
+    }
+    // Nothing created: no delete at all, nor with a zero "created" commit.
+    let zero_created = Bound {
+        created: Some(("refs/heads/topic", zero.as_str())),
+        ..created
+    };
+    assert_eq!(
+        delete("refs/heads/topic", zero.as_str(), &zero_created),
+        Err(FailureCode::CapabilityDenied)
+    );
+    assert_eq!(
+        delete("refs/heads/main", head.as_str(), &Bound::default()),
+        Err(FailureCode::CapabilityDenied)
+    );
+    // The branches are still there.
+    assert!(git(&repo, &["show-ref", "--verify", "refs/heads/main"]));
+    assert!(git(&repo, &["show-ref", "--verify", "refs/heads/other"]));
+    let _ = fs::remove_dir_all(root);
+}
+
+/// Review of #885: every ref the gate admits is one exact ref, on both sides
+/// of a refspec and wherever a ref is named.
+#[test]
+fn the_spawn_gate_refuses_ref_patterns_and_revision_syntax() {
+    let names = [
+        "refs/heads/*",
+        "refs/heads/a*",
+        "refs/heads/a^",
+        "refs/heads/a~1",
+        "refs/heads/a@{1}",
+        "refs/heads/@",
+        "refs/heads/a..b",
+        "refs/heads/a:b",
+        "refs/heads/a?",
+        "refs/heads/[a]",
+        "refs/heads/.a",
+        "refs/heads/a.lock",
+        "refs/heads/a/",
+        "refs/heads//a",
+    ];
+    for name in names {
+        let to_heads = format!("{name}:refs/heads/a");
+        let onto_heads = format!("refs/heads/a:{name}");
+        let onto_remotes = format!(
+            "refs/heads/a:{}",
+            name.replace("refs/heads/", "refs/remotes/o/")
+        );
+        for spec in [&to_heads, &onto_heads] {
+            let push = [
+                "push",
+                "--no-follow-tags",
+                "--no-recurse-submodules",
+                "--no-verify",
+                URL,
+                spec.as_str(),
+            ];
+            assert_eq!(with(&push), Err(FailureCode::CapabilityDenied), "{spec}");
+        }
+        for spec in [&to_heads, &onto_remotes] {
+            let fetch = [
+                "fetch",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--no-write-fetch-head",
+                URL,
+                spec.as_str(),
+            ];
+            assert_eq!(with(&fetch), Err(FailureCode::CapabilityDenied), "{spec}");
+        }
+        for args in [
+            vec!["ls-remote", URL, name],
+            vec!["show-ref", "--verify", name],
+            vec!["symbolic-ref", "-q", name],
+        ] {
+            assert_eq!(with(&args), Err(FailureCode::CapabilityDenied), "{args:?}");
+        }
+    }
+    // The push destination a caller names is refused before any command.
+    for branch in ["*", "a*", "a^", "a~1", "a@{1}", "@", "a..b", "a:b"] {
+        assert!(
+            orcel_provider_git::push::validate_push_branch(branch).is_err(),
+            "{branch}"
+        );
+    }
+}
+
+/// Review of #885: a path the provider checked names a file inside the
+/// repository: never an absolute path, a drive, a share or a `..` step.
+#[test]
+fn the_spawn_gate_refuses_paths_outside_the_repository() {
+    assert_eq!(
+        with(&["hash-object", "--no-filters", "--", "dir/a.txt"]),
+        Ok(Read)
+    );
+    for path in [
+        "/etc/passwd",
+        "\\\\host\\share\\x",
+        "\\x",
+        "C:\\x",
+        "C:x",
+        "../x",
+        "a/../../x",
+        "a\\..\\x",
+        "..",
+    ] {
+        for subcommand in [
+            ["hash-object", "--no-filters", "--", path],
+            ["check-attr", "filter", "--", path],
+        ] {
+            assert_eq!(
+                with(&subcommand),
+                Err(FailureCode::CapabilityDenied),
+                "{subcommand:?}"
+            );
+        }
     }
 }
 
@@ -749,11 +966,41 @@ fn marker_helper(root: &Path, marker: &Path) -> String {
     helper.display().to_string().replace('\\', "/")
 }
 
+/// Plain Git with the repository's own configuration (no system or global
+/// file, no prompt, no editor from the environment), for a control run.
+/// Its exit status does not matter: only whether the program ran.
+fn control(repo: &Path, args: &[&str], input: Option<&str>) {
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_EDITOR")
+        .env_remove("GIT_EXTERNAL_DIFF")
+        .env_remove("GIT_SSH_COMMAND")
+        .env_remove("GIT_SSH")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("git");
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.unwrap_or_default().as_bytes());
+    }
+    let _ = child.wait();
+}
+
 /// Every configuration the gate refuses, as the repository's own
-/// configuration sets it. Each program-valued key names a real program that
-/// leaves a marker when it runs (a control run of plain Git shows that it
-/// does); the provider refuses the repository for a read, a log and the
-/// state an approval is bound to, and the marker shows that nothing ran.
+/// configuration sets it. The configuration gate reads the repository's own
+/// files and refuses the repository before any Git process starts in it, for
+/// a read, a diff, a log and the state an approval is bound to. Each
+/// program-valued key names a real program that leaves a marker when it
+/// runs. Where a key fires for a command, a control run of plain Git with
+/// the same configuration first shows that its program does run, so the
+/// marker staying absent afterwards is the refusal, not a key that never
+/// fires.
 #[test]
 fn every_refused_configuration_refuses_the_repository() {
     let (root, repo) = workspace();
@@ -761,14 +1008,45 @@ fn every_refused_configuration_refuses_the_repository() {
     let original = fs::read_to_string(&config).expect("config");
     let marker = root.join("ran");
     let helper = marker_helper(&root, &marker);
-
-    // Control: plain Git runs the helper, so a marker would show a run.
-    assert!(git(
-        &repo,
-        &["-c", &format!("alias.probe=!{helper}"), "probe"]
-    ));
-    assert!(marker.exists(), "control: the helper leaves its marker");
-    fs::remove_file(&marker).expect("reset marker");
+    // The diff driver the `diff.x.*` keys configure applies to every file.
+    fs::create_dir_all(repo.join(".git").join("info")).expect("info");
+    fs::write(
+        repo.join(".git").join("info").join("attributes"),
+        "*.txt diff=x\n",
+    )
+    .expect("attributes");
+    // The cases a control run of plain Git fires, and how.
+    let controls: &[(&str, &[&str], Option<&str>)] = &[
+        ("[diff]\n\texternal = {P}\n", &["diff"], None),
+        ("[diff \"x\"]\n\tcommand = {P}\n", &["diff"], None),
+        ("[diff \"x\"]\n\ttextconv = {P}\n", &["diff"], None),
+        ("[alias]\n\tst = !{P}\n", &["st"], None),
+        (
+            "[core]\n\tsshCommand = {P}\n",
+            &["ls-remote", "ssh://example.invalid/r.git"],
+            None,
+        ),
+        (
+            "[core]\n\tgitProxy = {P}\n",
+            &["ls-remote", "git://example.invalid/r.git"],
+            None,
+        ),
+        (
+            "[credential]\n\thelper = {P}\n",
+            &["credential", "fill"],
+            Some("protocol=https\nhost=example.invalid\n\n"),
+        ),
+        (
+            "[gpg]\n\tprogram = {P}\n",
+            &["commit", "-S", "--allow-empty", "-m", "control"],
+            None,
+        ),
+        (
+            "[core]\n\teditor = {P}\n",
+            &["commit", "--allow-empty"],
+            None,
+        ),
+    ];
 
     let provider = GitProvider::new(&root).expect("provider");
     provider.status("repo").expect("a clean repository is read");
@@ -858,11 +1136,28 @@ fn every_refused_configuration_refuses_the_repository() {
         // A network share or device path as any value.
         "[user]\n\tname = \\\\\\\\host\\\\share\n",
     ];
+    for (template, _, _) in controls {
+        assert!(
+            cases.contains(template),
+            "a control for a listed case: {template:?}"
+        );
+    }
     // A change the configured programs would see (diff, status, filters).
     fs::write(repo.join("a.txt"), "changed\n").expect("change");
-    for case in cases {
-        let case = case.replace("{P}", &helper);
+    let mut controlled = 0;
+    for template in cases {
+        let case = template.replace("{P}", &helper);
         fs::write(&config, format!("{original}{case}")).expect("write config");
+        if let Some((_, args, input)) = controls.iter().find(|(known, _, _)| known == template) {
+            control(&repo, args, *input);
+            assert!(
+                marker.exists(),
+                "control: plain Git runs the program for {case:?}"
+            );
+            fs::remove_file(&marker).expect("reset marker");
+            controlled += 1;
+        }
+        // Refused by the configuration gate, before Git starts.
         match provider.status("repo") {
             Ok(_) => panic!("accepted: {case:?}"),
             Err(error) => assert_eq!(error.code, FailureCode::CapabilityDenied, "{case:?}"),
@@ -875,6 +1170,7 @@ fn every_refused_configuration_refuses_the_repository() {
             "a refused configuration's program ran: {case:?}"
         );
     }
+    assert_eq!(controlled, controls.len());
     fs::write(&config, &original).expect("restore config");
     provider.status("repo").expect("restored");
 
@@ -895,6 +1191,10 @@ fn every_refused_configuration_refuses_the_repository() {
     .expect("filter config");
     fs::write(repo.join(".gitattributes"), "*.txt filter=x\n").expect("attributes");
     fs::write(repo.join("a.txt"), "changed again\n").expect("change");
+    // Control: plain Git runs the filter driver for the file.
+    control(&repo, &["hash-object", "a.txt"], None);
+    assert!(marker.exists(), "control: plain Git runs the filter driver");
+    fs::remove_file(&marker).expect("reset marker");
     provider.status("repo").expect("status with a filter");
     provider.diff("repo", false).expect("diff with a filter");
     assert!(!marker.exists(), "a filter driver ran");

@@ -545,7 +545,7 @@ pub fn build_push_argv(
     source_ref: &str,
     dest_ref: &str,
 ) -> Vec<String> {
-    let resolve_value = format!("+{hostname}:{port}:{pinned}");
+    let resolve_value = pinned_resolve(hostname, port, pinned);
     let refspec = format!("{source_ref}:{dest_ref}");
     let cookie_file = push_cookie_file();
     vec![
@@ -603,7 +603,7 @@ pub fn build_ls_remote_argv(
     pinned: &IpAddr,
     dest_ref: &str,
 ) -> Vec<String> {
-    let resolve_value = format!("+{hostname}:{port}:{pinned}");
+    let resolve_value = pinned_resolve(hostname, port, pinned);
     let cookie_file = push_cookie_file();
     vec![
         "-c".to_owned(),
@@ -699,50 +699,6 @@ pub fn assert_no_force_or_delete_semantics(argv: &[String]) -> Result<(), GitPro
         ));
     }
     Ok(())
-}
-
-struct DisabledPushHooksDir(PathBuf);
-
-impl DisabledPushHooksDir {
-    fn create() -> Result<Self, GitProviderError> {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|error| {
-                provider_error(format!("read clock for push hooks isolation: {error}"))
-            })?
-            .as_nanos();
-        for attempt in 0..16u32 {
-            let path = std::env::temp_dir().join(format!(
-                "orcel-git-push-no-hooks-{}-{nonce}-{attempt}",
-                std::process::id()
-            ));
-            match std::fs::create_dir(&path) {
-                Ok(()) => {
-                    let path = std::fs::canonicalize(&path).map_err(|error| {
-                        provider_error(format!(
-                            "canonicalize push disabled hooks directory: {error}"
-                        ))
-                    })?;
-                    return Ok(Self(path));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => {
-                    return Err(provider_error(format!(
-                        "create push disabled hooks directory: {error}"
-                    )))
-                }
-            }
-        }
-        Err(provider_error(
-            "could not allocate a unique push disabled hooks directory",
-        ))
-    }
-}
-
-impl Drop for DisabledPushHooksDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir(&self.0);
-    }
 }
 
 /// Creates `path` exclusively, owner-only from the first instant (mode 0700 on
@@ -913,6 +869,7 @@ impl PushTransport for HardenedPushTransport {
             &argv,
             query.credential,
             std::time::Duration::from_secs(60),
+            &pinned_resolve(query.hostname, query.port, query.pinned),
         )
         .map_err(|error| {
             GitProviderError::new(
@@ -933,19 +890,16 @@ impl PushTransport for HardenedPushTransport {
             operation.dest_ref,
         );
         assert_no_force_or_delete_semantics(&argv)?;
-        let hooks = DisabledPushHooksDir::create()?;
-        let mut full = vec![
-            "-c".to_owned(),
-            format!("core.hooksPath={}", hooks.0.to_string_lossy()),
-        ];
-        full.extend(argv);
-        let refs: Vec<&str> = full.iter().map(String::as_str).collect();
+        // The empty hooks folder is named by `neutralizing_args`, for this
+        // command, like every other.
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         run_push_raw(
             operation.repo,
             &refs,
             operation.credential,
             std::time::Duration::from_secs(120),
             GitOperationClass::Push,
+            &pinned_resolve(operation.hostname, operation.port, operation.pinned),
         )
         .map(|_| ())
         .map_err(|error| {
@@ -995,22 +949,39 @@ fn parse_ls_remote_ref(output: &str, dest_ref: &str) -> Result<String, GitProvid
     Ok(super::fetch::PRIOR_ABSENT.to_owned())
 }
 
+/// Orcel's own pinned address for the remote host, as the argument lists
+/// name it (`+host:port:address`).
+fn pinned_resolve(hostname: &str, port: u16, pinned: &IpAddr) -> String {
+    format!("+{hostname}:{port}:{pinned}")
+}
+
 fn run_push_network_command(
     repo: &Path,
     argv: &[String],
     credential: &ResolvedCredential,
     timeout: std::time::Duration,
+    resolve: &str,
 ) -> Result<String, GitProviderError> {
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    run_push_raw(repo, &refs, credential, timeout, GitOperationClass::Read)
+    run_push_raw(
+        repo,
+        &refs,
+        credential,
+        timeout,
+        GitOperationClass::Read,
+        resolve,
+    )
 }
 
+/// `resolve` is Orcel's own pinned address for the remote host, the only
+/// `http.curloptResolve` the gate admits for this command.
 fn run_push_raw(
     repo: &Path,
     args: &[&str],
     credential: &ResolvedCredential,
     timeout: std::time::Duration,
     class: GitOperationClass,
+    resolve: &str,
 ) -> Result<String, GitProviderError> {
     use std::process::{Command, Stdio};
     use std::thread;
@@ -1023,7 +994,11 @@ fn run_push_raw(
     // The whole argument list as it starts, and only a command of the class
     // of the request it serves (the remote query is a read, the push a
     // push), before any credential is written for it.
-    crate::classes::admit_for(&full, class)?;
+    let bound = crate::Bound {
+        resolve: Some(resolve),
+        ..neutral.bound()
+    };
+    crate::classes::admit_for(&full, class, &bound)?;
     let program = crate::program::git_program()?;
     let askpass = match credential.secret.as_ref() {
         Some(secret) => Some(ProtectedAskpass::create(secret)?),

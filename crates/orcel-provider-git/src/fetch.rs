@@ -858,10 +858,17 @@ impl GitProvider {
             refspec,
         ];
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.run_fetch_raw(repo, &refs).map(|_| ())
+        self.run_fetch_raw(repo, &refs, &resolve_value).map(|_| ())
     }
 
-    fn run_fetch_raw(&self, repo: &Path, args: &[&str]) -> Result<String, GitProviderError> {
+    /// `resolve` is Orcel's own pinned address for the remote host, the
+    /// only `http.curloptResolve` the gate admits for this command.
+    fn run_fetch_raw(
+        &self,
+        repo: &Path,
+        args: &[&str],
+        resolve: &str,
+    ) -> Result<String, GitProviderError> {
         use std::process::{Command, Stdio};
         use std::thread;
         use std::time::{Duration, Instant};
@@ -874,7 +881,11 @@ impl GitProvider {
         full.extend_from_slice(args);
         // The whole argument list as it starts: a fetch serves a request of
         // the push class, and nothing else may start here.
-        crate::classes::admit_for(&full, crate::GitOperationClass::Push)?;
+        let bound = crate::Bound {
+            resolve: Some(resolve),
+            ..neutral.bound()
+        };
+        crate::classes::admit_for(&full, crate::GitOperationClass::Push, &bound)?;
         let program = crate::program::git_program()?;
         let mut command = Command::new(program);
         command

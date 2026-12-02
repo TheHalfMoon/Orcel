@@ -3,8 +3,7 @@ use orcel_contracts::FailureCode;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Component, Path};
 
 const MAX_MUTATION_PATHS: usize = 128;
 const MAX_MUTATION_PATH_BYTES: usize = 4_096;
@@ -55,50 +54,6 @@ pub fn normalized_commit_message(message: &str) -> String {
         lines.pop();
     }
     lines.join("\n")
-}
-
-pub(crate) struct DisabledHooksDir(PathBuf);
-
-impl DisabledHooksDir {
-    pub(crate) fn create() -> Result<Self, GitProviderError> {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| provider_error(format!("read clock for hooks isolation: {error}")))?
-            .as_nanos();
-        for attempt in 0..16u32 {
-            let path = std::env::temp_dir().join(format!(
-                "orcel-git-disabled-hooks-{}-{nonce}-{attempt}",
-                std::process::id()
-            ));
-            match fs::create_dir(&path) {
-                Ok(()) => {
-                    let path = fs::canonicalize(&path).map_err(|error| {
-                        provider_error(format!("canonicalize disabled hooks directory: {error}"))
-                    })?;
-                    return Ok(Self(path));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => {
-                    return Err(provider_error(format!(
-                        "create disabled hooks directory: {error}"
-                    )))
-                }
-            }
-        }
-        Err(provider_error(
-            "could not allocate a unique disabled hooks directory",
-        ))
-    }
-
-    pub(crate) fn display(&self) -> String {
-        self.0.to_string_lossy().into_owned()
-    }
-}
-
-impl Drop for DisabledHooksDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir(&self.0);
-    }
 }
 
 impl GitProvider {
@@ -212,17 +167,23 @@ impl GitProvider {
             "checkout: moving from {} to {branch}",
             current.branch.as_deref().unwrap_or(head)
         );
-        let switched = self.run_secure_git(
+        // Review of #885: the gate admits these two steps only for the
+        // branch just created, at the commit it was created at.
+        let made = Some((full.as_str(), head));
+        let switched = self.run_secure_bound(
             &repo,
             &["symbolic-ref", "-m", moved.as_str(), "HEAD", full.as_str()],
             GitOperationClass::WorkspaceModification,
+            made,
         );
         if let Err(error) = switched {
-            // HEAD still names what it did; the ref just made goes.
-            let _ = self.run_secure_git(
+            // HEAD still names what it did; the ref just made goes, only
+            // while it still holds the commit it was made at.
+            let _ = self.run_secure_bound(
                 &repo,
                 &["update-ref", "--no-deref", "-d", full.as_str(), head],
                 GitOperationClass::WorkspaceModification,
+                made,
             );
             return Err(error);
         }
@@ -600,11 +561,23 @@ impl GitProvider {
         args: &[&str],
         class: GitOperationClass,
     ) -> Result<CommandOutput, GitProviderError> {
+        self.run_secure_bound(repo, args, class, None)
+    }
+
+    /// [`GitProvider::run_secure_git`] for a step that acts on the branch
+    /// this operation has just created ([`crate::Bound::created`]).
+    fn run_secure_bound(
+        &self,
+        repo: &Path,
+        args: &[&str],
+        class: GitOperationClass,
+        created: Option<(&str, &str)>,
+    ) -> Result<CommandOutput, GitProviderError> {
         let args = args
             .iter()
             .map(|value| (*value).to_owned())
             .collect::<Vec<_>>();
-        self.run_secure_owned(repo, &args, class)
+        self.run_secure_full(repo, &args, class, created)
     }
 
     fn run_secure_owned(
@@ -613,10 +586,20 @@ impl GitProvider {
         subcommand: &[String],
         class: GitOperationClass,
     ) -> Result<CommandOutput, GitProviderError> {
-        let hooks = DisabledHooksDir::create()?;
+        self.run_secure_full(repo, subcommand, class, None)
+    }
+
+    /// The command with the signing, credential and prompt overrides; the
+    /// empty hooks folder is named by [`crate::neutralizing_args`] for every
+    /// command.
+    fn run_secure_full(
+        &self,
+        repo: &Path,
+        subcommand: &[String],
+        class: GitOperationClass,
+        created: Option<(&str, &str)>,
+    ) -> Result<CommandOutput, GitProviderError> {
         let mut args = vec![
-            "-c".to_owned(),
-            format!("core.hooksPath={}", hooks.display()),
             "-c".to_owned(),
             "commit.gpgSign=false".to_owned(),
             "-c".to_owned(),
@@ -628,7 +611,7 @@ impl GitProvider {
         ];
         args.extend(subcommand.iter().cloned());
         let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
-        self.run_git_as(repo, &refs, class)
+        self.run_git_with(repo, &refs, class, created)
     }
 
     fn run_owned(&self, repo: &Path, args: &[String]) -> Result<CommandOutput, GitProviderError> {

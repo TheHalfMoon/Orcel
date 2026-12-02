@@ -723,6 +723,64 @@ pub fn is_junction(_path: &std::path::Path) -> bool {
     false
 }
 
+/// Review of #885: the Program Files folders as Windows itself knows them
+/// (`SHGetKnownFolderPath`), never from an environment variable a caller can
+/// set. The native folder first, then the 32-bit one; each once.
+#[cfg(windows)]
+pub fn program_files_folders() -> Vec<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{
+        FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86,
+        SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+    };
+    let mut folders: Vec<PathBuf> = Vec::new();
+    for id in [
+        &FOLDERID_ProgramFilesX64,
+        &FOLDERID_ProgramFiles,
+        &FOLDERID_ProgramFilesX86,
+    ] {
+        // SAFETY: the folder id is a valid constant, and no token means the
+        // current user. On success the result is a NUL-terminated string
+        // this loop frees, once, after copying it.
+        let folder = unsafe {
+            match SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) {
+                Ok(text) => {
+                    let path = PathBuf::from(OsString::from_wide(text.as_wide()));
+                    CoTaskMemFree(Some(text.0.cast()));
+                    Some(path)
+                }
+                Err(_) => None,
+            }
+        };
+        if let Some(folder) = folder {
+            if folder.is_absolute() && !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+    }
+    folders
+}
+
+/// Review of #885: whether `path` is something only an administrator can
+/// change: owned by `SYSTEM`, Administrators or TrustedInstaller (not the
+/// current user), and no other principal, the current user included, holds a
+/// right that writes it, adds an entry to it, deletes, renames or re-points
+/// it. A link or junction at `path` is refused.
+#[cfg(windows)]
+pub fn check_admin_only(path: &Path) -> Result<(), String> {
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if metadata.file_type().is_symlink() || is_junction(path) {
+        return Err(format!("{} is a link or junction", path.display()));
+    }
+    let (owner, dacl) =
+        crate::acl::security_of(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    // No user SID is trusted: only the built-in administrative principals.
+    crate::acl::judge(&owner, dacl.as_deref(), "", crate::acl::Role::File)
+        .map_err(|error| format!("{} {error}", path.display()))
+}
+
 #[cfg(windows)]
 mod imp {
     use super::{io_error, PlatformError};
@@ -867,6 +925,20 @@ mod tests {
             .map(|(name, value)| (name.to_string(), OsString::from(value)))
             .collect();
         move |name| map.get(name).cloned()
+    }
+
+    /// Review of #885: Program Files comes from Windows, and only what an
+    /// administrator alone can change passes.
+    #[cfg(windows)]
+    #[test]
+    fn program_files_is_known_and_only_admin_owned_folders_pass() {
+        let folders = program_files_folders();
+        assert!(!folders.is_empty());
+        assert!(folders.iter().all(|folder| folder.is_absolute()));
+        assert_eq!(check_admin_only(&folders[0]), Ok(()), "{folders:?}");
+        let mine = sandbox("admin-only");
+        assert!(check_admin_only(&mine).is_err(), "a folder the user owns");
+        let _ = std::fs::remove_dir_all(mine);
     }
 
     fn sandbox(label: &str) -> PathBuf {

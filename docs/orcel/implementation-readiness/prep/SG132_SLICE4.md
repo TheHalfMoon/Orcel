@@ -365,19 +365,25 @@ How each rule is enforced:
 - Every Git process the provider starts passes `classes::admit_for` where it starts (the plain runner, fetch and
   push), over the whole argument list as it starts: only Orcel's own `-c` overrides, each with its own value, may
   stand before the subcommand; the command must be one of the exact forms Orcel writes, each option matched whole and
-  in place (no abbreviated long option, bundled short flag, unlisted `--opt=value` or `--no-` form, and nothing after
-  `--` but the provider's own literal pathspecs); and its class must be the class of the request that call site
-  serves. A form of the merge or destructive class is refused whatever asked for it. Git is never given a shell, a
+  in place, so only exact forms pass, and nothing after `--` but the provider's own literal pathspecs or checked
+  repository-relative paths; and its class must be the class of the request that call site serves. Values only the
+  call site makes for one command pass only as made: the empty hooks folder (created per command inside Orcel's
+  private state folder, out of reach of any lease root) and the pinned remote address. Every ref the gate admits is
+  one exact ref, on both sides of a refspec: no pattern, revision or range syntax. A form of the merge or destructive class is refused whatever asked for it. Git is never given a shell, a
   caller's command line or a subcommand a caller names (review of #885).
 - `update-ref` runs only to create a branch that does not exist (Git checks the all-zero old value under the ref's
-  lock), to undo that creation while the branch still points at the commit it was made at, and to record a push's
-  evidence in Orcel's own `refs/remotes/orcel/` namespace as a compare-and-swap from the value read before.
-- Git is one pinned program, resolved once: Git for Windows' launcher under the Program Files folders (no link or
-  junction from Program Files down), or on Linux and macOS the first root-owned, not group- or world-writable
-  `/usr/bin/git`, `/usr/local/bin/git` or `/opt/homebrew/bin/git`. Nothing finds it through `PATH`; the child gets a
-  fixed, minimal `PATH`. With none, every Git operation is refused. Full Control uses the same program.
-- Remote callers reach the Safe-mode Git tools under the SG-000055 remote-session lease: `orcel.read` for reads,
-  `orcel.write` for stage, unstage, branch create, commit, fetch and push. One lease covers every remote Git class;
+  lock), to undo that creation (only the branch this operation created, while it still points at the commit it was
+  made at; never with an all-zero old value), and to record a push's evidence in Orcel's own `refs/remotes/orcel/`
+  namespace as a compare-and-swap from the value read before. `HEAD` is pointed only at the branch just created.
+- Git is one pinned program, resolved once: Git for Windows' launcher under the Program Files folders Windows reports
+  (`SHGetKnownFolderPath`, never the environment), with no link or junction from Program Files down, and the
+  installation, the launcher and the Git it starts owned by `SYSTEM`, Administrators or TrustedInstaller and
+  changeable by no one else, the user included; or on Linux and macOS the first root-owned, not group- or
+  world-writable `/usr/bin/git`, `/usr/local/bin/git` or `/opt/homebrew/bin/git`. Nothing finds it through `PATH`; the
+  child gets a fixed, minimal `PATH`. A per-user install is not used. With none, every Git operation is refused, and
+  `workspace.get` and the app API report Git unavailable. Full Control uses the same program.
+- Remote callers reach the Safe-mode Git tools under the SG-000055 remote-session lease: `orcel.read` for status, diff
+  and log, `orcel.write` for the fetch and push previews, stage, unstage, branch create, commit, fetch and push. One lease covers every remote Git class;
   only the per-call Windows dialog, stamped remote, separates them. Commit and push from a remote caller always ask:
   their dispatch requests an approval token unconditionally, and no standing approval exists for them. `fc.git` is
   local only.
@@ -402,9 +408,11 @@ command or proxy, a transport or URL rewrite, an editor, pager, signing or trail
 outside the repository (`core.excludesFile`, `core.attributesFile`, `mailmap.file`, `commit.template`,
 `blame.ignoreRevsFile`, `init.templateDir`, `diff.orderFile`), shared-repository permissions (`core.sharedRepository`),
 or any submodule setting; a `.gitmodules` file refuses it too. Every command forces `core.protectNTFS` and
-`core.protectHFS`. Filter drivers stay neutralized, not refused. Each refused configuration has a test with real Git in
-which every program-valued key names a real program that leaves a marker if it runs (a control run of plain Git shows
-that it does), and the marker stays absent (`crates/orcel-provider-git/tests/git_operation_classes.rs`).
+`core.protectHFS`. Filter drivers stay neutralized, not refused. Each refused configuration has a test with real Git: the
+configuration gate refuses the repository before any Git process starts in it, every program-valued key names a real
+program that leaves a marker if it runs, a control run of plain Git shows the program does run for each case that
+fires for a command (and for a filter driver), and the marker stays absent
+(`crates/orcel-provider-git/tests/git_operation_classes.rs`).
 
 Not done, on the founder action list (`EXECUTION_FRONTIER.md`): running Git inside an OS sandbox, which the merge and
 destructive classes wait for. It does not block the read, workspace, commit and push classes. Parsing the

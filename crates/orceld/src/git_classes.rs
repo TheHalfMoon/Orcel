@@ -81,21 +81,33 @@ fn approval_name(approval: ClassApproval) -> &'static str {
     }
 }
 
-/// The Git capability as it is, for `workspace.get`: each class with its
-/// scope, whether it is offered and how it is approved.
+/// The Git capability as it is, for `workspace.get`: whether the pinned Git
+/// program was found (review of #885: nothing is offered without it), and
+/// each class with its scope, whether it is offered and how it is approved.
 pub(crate) fn capability() -> Value {
-    Value::Array(
-        GitOperationClass::ALL
+    capability_with(
+        orcel_provider_git::git_program()
+            .map(|_| ())
+            .map_err(|error| error.message),
+    )
+}
+
+fn capability_with(program: Result<(), String>) -> Value {
+    let available = program.is_ok();
+    json!({
+        "available": available,
+        "reason": program.err(),
+        "classes": GitOperationClass::ALL
             .iter()
             .map(|class| {
                 json!({
                     "scope": class.scope(),
-                    "offered": class.offered(),
+                    "offered": available && class.offered(),
                     "approval": approval_name(class.approval()),
                 })
             })
-            .collect(),
-    )
+            .collect::<Vec<_>>(),
+    })
 }
 
 fn bounded(text: &str) -> String {
@@ -297,8 +309,25 @@ mod tests {
     /// Review of #885: `workspace.get` reports the Git capability as it is.
     #[test]
     fn the_capability_report_names_each_class_as_it_is() {
-        let report = capability();
-        let classes = report.as_array().expect("classes");
+        // As found here: CI installs Git where the pinned program is.
+        let found = capability();
+        assert_eq!(
+            found["available"],
+            orcel_provider_git::git_program().is_ok(),
+            "{found}"
+        );
+        // Without the pinned Git program nothing is offered.
+        let missing = capability_with(Err("no Git".to_owned()));
+        assert_eq!(missing["available"], false);
+        assert_eq!(missing["reason"], "no Git");
+        assert!(missing["classes"]
+            .as_array()
+            .expect("classes")
+            .iter()
+            .all(|class| class["offered"] == false));
+        let report = capability_with(Ok(()));
+        assert_eq!(report["reason"], Value::Null);
+        let classes = report["classes"].as_array().expect("classes");
         assert_eq!(classes.len(), 6);
         for (scope, offered, approval) in [
             ("git.read", true, "none"),

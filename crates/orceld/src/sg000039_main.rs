@@ -464,7 +464,12 @@ fn app_api_capabilities(approval_available: bool) -> Vec<Value> {
     };
     vec![
         json!({ "id": "fs", "state": "available", "reason": null }),
-        json!({ "id": "git", "state": "available", "reason": null }),
+        // Review of #885: Git is available only when the pinned Git program
+        // is found.
+        match orcel_provider_git::git_program() {
+            Ok(_) => json!({ "id": "git", "state": "available", "reason": null }),
+            Err(error) => json!({ "id": "git", "state": "unavailable", "reason": error.message }),
+        },
         json!({ "id": "clipboard", "state": "available", "reason": null }),
         json!({ "id": "report.task", "state": "available", "reason": null }),
         windows_only("process.contained", "contained process execution"),

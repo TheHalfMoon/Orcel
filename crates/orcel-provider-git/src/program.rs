@@ -8,9 +8,13 @@
 //!
 //! - Windows: Git for Windows' launcher under the Program Files folders
 //!   (`Program Files\Git\cmd\git.exe`, the administrator-installed
-//!   location Full Control also uses). The file and every folder from the
-//!   Program Files folder down to it must be a plain file or folder, never a
-//!   link or junction. A per-user install is not used.
+//!   location Full Control also uses). The Program Files folders come from
+//!   Windows (`SHGetKnownFolderPath`), never from the environment. The file
+//!   and every folder from the Program Files folder down to it must be a
+//!   plain file or folder, never a link or junction, and the installation,
+//!   the launcher and the Git it starts must be owned by `SYSTEM`,
+//!   Administrators or TrustedInstaller and changeable by no one else, the
+//!   user included. A per-user install is not used.
 //! - Linux and macOS: the first of a fixed list (`/usr/bin/git`,
 //!   `/usr/local/bin/git`, `/opt/homebrew/bin/git`) whose resolved file and
 //!   every folder above it are owned by root and writable by no one else.
@@ -40,23 +44,13 @@ pub fn git_program() -> Result<&'static Path, GitProviderError> {
 }
 
 #[cfg(windows)]
-fn program_files() -> Vec<PathBuf> {
-    let mut bases = Vec::new();
-    for variable in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
-        if let Some(base) = std::env::var_os(variable) {
-            let base = PathBuf::from(base);
-            if base.is_absolute() && !bases.contains(&base) {
-                bases.push(base);
-            }
-        }
-    }
-    bases
-}
-
-#[cfg(windows)]
 fn resolve() -> Result<PathBuf, String> {
-    for base in program_files() {
-        let candidate = base.join("Git").join("cmd").join("git.exe");
+    let mut reasons: Vec<String> = Vec::new();
+    // Review of #885: the Program Files folders as Windows knows them, never
+    // from an environment variable.
+    for base in orcel_platform::paths::program_files_folders() {
+        let install = base.join("Git");
+        let candidate = install.join("cmd").join("git.exe");
         if !candidate.is_file() {
             continue;
         }
@@ -74,14 +68,38 @@ fn resolve() -> Result<PathBuf, String> {
             }
             at = path.parent();
         }
-        if plain {
-            return Ok(candidate);
+        if !plain {
+            reasons.push(format!("{} is reached through a link", candidate.display()));
+            continue;
+        }
+        // The installation, the launcher and the Git it starts: owned by an
+        // administrative principal and changeable by no one else, the user
+        // included.
+        let mingw = install.join("mingw64");
+        let mut checked = vec![install.clone(), install.join("cmd"), candidate.clone()];
+        for extra in [
+            mingw.clone(),
+            mingw.join("bin"),
+            mingw.join("bin").join("git.exe"),
+        ] {
+            if extra.exists() {
+                checked.push(extra);
+            }
+        }
+        match checked
+            .iter()
+            .try_for_each(|path| orcel_platform::paths::check_admin_only(path))
+        {
+            Ok(()) => return Ok(candidate),
+            Err(why) => reasons.push(why),
         }
     }
-    Err(
-        "Git is not installed in a trusted location (Program Files\\Git); Orcel runs no other Git"
-            .to_owned(),
-    )
+    let mut message = "Git is not installed in a trusted location (Git for Windows under Program Files, owned by and changeable only by administrators); Orcel runs no other Git".to_owned();
+    if !reasons.is_empty() {
+        message.push_str(": ");
+        message.push_str(&reasons.join("; "));
+    }
+    Err(message)
 }
 
 #[cfg(not(windows))]

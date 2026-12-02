@@ -1,5 +1,6 @@
 pub mod classes;
 pub mod fetch;
+mod hooks;
 mod index;
 mod mutation;
 mod nested;
@@ -7,7 +8,7 @@ mod program;
 pub mod push;
 mod repo_config;
 
-pub use classes::{admit_argv, admit_for, request_class, ClassApproval, GitOperationClass};
+pub use classes::{admit_argv, admit_for, request_class, Bound, ClassApproval, GitOperationClass};
 pub use fetch::{
     destination_ref, parse_destination, source_ref, ApprovedFetch, FetchPreview,
     GitFetchDestination, SystemResolver,
@@ -279,6 +280,7 @@ impl GitProvider {
             None,
             index::MAX_INDEX_BYTES,
             GitOperationClass::Read,
+            neutral.bound(),
         )?;
         if truncated {
             return Err(GitProviderError::new(
@@ -413,6 +415,7 @@ impl GitProvider {
             &all,
             Some(input),
             GitOperationClass::Read,
+            neutral.bound(),
         )
     }
 
@@ -451,6 +454,19 @@ impl GitProvider {
         args: &[&str],
         class: GitOperationClass,
     ) -> Result<CommandOutput, GitProviderError> {
+        self.run_git_with(cwd, args, class, None)
+    }
+
+    /// [`GitProvider::run_git_as`] for a step of a branch creation:
+    /// `created` is the branch the operation has just created and the
+    /// commit it was created at ([`Bound::created`]).
+    fn run_git_with(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        class: GitOperationClass,
+        created: Option<(&str, &str)>,
+    ) -> Result<CommandOutput, GitProviderError> {
         // Review of #824: the repository's own configuration files are
         // read and checked before any Git command runs in it (hooks defined
         // in configuration, includes, command-valued keys, shares).
@@ -459,7 +475,11 @@ impl GitProvider {
         let neutral = neutralizing_args_with(&self.program, ceiling, cwd)?;
         let mut all: Vec<&str> = neutral.args.iter().map(String::as_str).collect();
         all.extend_from_slice(args);
-        run_plain_full(&self.program, ceiling, cwd, &all, None, class)
+        let bound = Bound {
+            created,
+            ..neutral.bound()
+        };
+        run_plain_full(&self.program, ceiling, cwd, &all, None, class, bound)
     }
 }
 
@@ -545,6 +565,7 @@ fn neutralizing_args_with(
         &["config", "--list", "--show-scope", "--no-includes", "-z"],
         None,
         GitOperationClass::Read,
+        Bound::default(),
     )?;
     if listed.stdout_truncated {
         return Err(GitProviderError::new(
@@ -553,12 +574,13 @@ fn neutralizing_args_with(
         ));
     }
     repo_config::check_listed(&listed.stdout)?;
-    // An empty directory this process just created: no hook is found, and
-    // nothing in the workspace can name or fill it.
-    let hooks = mutation::DisabledHooksDir::create()?;
+    // An empty folder just created for this command in Orcel's private
+    // state: no hook is found, and nothing a lease root or the workspace
+    // can reach can name or fill it.
+    let hooks = hooks::HooksDir::create()?;
     let mut args = vec![
         "-c".to_owned(),
-        format!("core.hooksPath={}", hooks.display()),
+        format!("core.hooksPath={}", hooks.value()),
         "-c".to_owned(),
         "gc.auto=0".to_owned(),
         "-c".to_owned(),
@@ -614,24 +636,34 @@ fn neutralizing_args_with(
             args.push(format!("filter.{driver}.{variable}={value}"));
         }
     }
-    Ok(Neutralized {
-        args,
-        _hooks: hooks,
-    })
+    Ok(Neutralized { args, hooks })
 }
 
-/// [`neutralizing_args`]' overrides; the empty hooks directory they name
+/// [`neutralizing_args`]' overrides; the empty hooks folder they name
 /// lives as long as this value.
 pub(crate) struct Neutralized {
     pub(crate) args: Vec<String>,
-    _hooks: mutation::DisabledHooksDir,
+    hooks: hooks::HooksDir,
+}
+
+impl Neutralized {
+    /// What the spawn gate must know of these overrides: the hooks folder
+    /// made for this command.
+    pub(crate) fn bound(&self) -> Bound<'_> {
+        Bound {
+            hooks: Some(self.hooks.value()),
+            ..Bound::default()
+        }
+    }
 }
 
 /// Runs Git with the hardened environment only; callers add
 /// [`neutralizing_args`] unless they are reading the configuration itself.
 /// With `input`, it is written to Git's stdin and exit code 1 is accepted
 /// too (`check-ignore` exits 1 when nothing is ignored). `class` is the
-/// class of the request the command serves.
+/// class of the request the command serves, and `bound` the values Orcel
+/// made for this command.
+#[allow(clippy::too_many_arguments)]
 fn run_plain_full(
     program: &Path,
     ceiling: Option<&Path>,
@@ -639,9 +671,18 @@ fn run_plain_full(
     args: &[&str],
     input: Option<Vec<u8>>,
     class: GitOperationClass,
+    bound: Bound<'_>,
 ) -> Result<CommandOutput, GitProviderError> {
-    let (stdout, stdout_truncated) =
-        run_plain_bytes(program, ceiling, cwd, args, input, MAX_STDOUT_BYTES, class)?;
+    let (stdout, stdout_truncated) = run_plain_bytes(
+        program,
+        ceiling,
+        cwd,
+        args,
+        input,
+        MAX_STDOUT_BYTES,
+        class,
+        bound,
+    )?;
     Ok(CommandOutput {
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stdout_truncated,
@@ -650,6 +691,7 @@ fn run_plain_full(
 
 /// [`run_plain_full`]: the bytes of stdout, at most `most`, and whether there
 /// were more.
+#[allow(clippy::too_many_arguments)]
 fn run_plain_bytes(
     program: &Path,
     ceiling: Option<&Path>,
@@ -658,12 +700,13 @@ fn run_plain_bytes(
     input: Option<Vec<u8>>,
     most: usize,
     class: GitOperationClass,
+    bound: Bound<'_>,
 ) -> Result<(Vec<u8>, bool), GitProviderError> {
     let mut full: Vec<&str> = HARDENING_ARGS.to_vec();
     full.extend_from_slice(args);
     // The whole argument list as it starts, and only a command of the
     // class of the request it serves.
-    classes::admit_for(&full, class)?;
+    classes::admit_for(&full, class, &bound)?;
     let accept_one = input.is_some();
     let mut command = Command::new(program);
     command
@@ -958,6 +1001,7 @@ mod tests {
             &REPOSITORY_CONFIG_ARGS,
             None,
             GitOperationClass::Read,
+            Bound::default(),
         )
         .unwrap();
         let keys = repository_config_keys(&listed.stdout);
