@@ -236,6 +236,12 @@ func TestOrcelsOwnInputDoesNotCountAsThePersons(t *testing.T) {
 	if !isPersonEvent(true, 0, 0) {
 		t.Fatal("without a marker, injected input must count as the person's")
 	}
+	// Only the low 32 bits travel with a pointer event: bits above them
+	// do not change who sent it.
+	high := uint64(0xABCD) << 32
+	if isPersonEvent(true, uintptr(high|uint64(marker)), marker) {
+		t.Fatal("Orcel's marker with other high bits counted as the person's")
+	}
 }
 
 func TestUnknownActivityHoldsInsteadOfInjecting(t *testing.T) {
@@ -313,6 +319,9 @@ func TestMarkerNeverCarriesTheTouchAndPenSignature(t *testing.T) {
 		marker := markerFromRandom(raw)
 		if marker == 0 {
 			t.Fatalf("raw %#x gave a zero marker", raw)
+		}
+		if uint64(marker) > 0x7FFFFFFF {
+			t.Fatalf("raw %#x gave a marker %#x wider than 31 bits", raw, marker)
 		}
 		if uint32(marker)&touchPenSignatureMask == touchPenSignature {
 			t.Fatalf("raw %#x gave the touch and pen signature %#x", raw, marker)

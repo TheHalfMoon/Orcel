@@ -118,11 +118,14 @@ const (
 	touchPenSignature     uint32 = 0xFF515700
 )
 
-// markerFromRandom makes Orcel's dwExtraInfo marker from random bits: never
-// zero, and with bit 31 of its low 32 bits clear, so it can never carry the
-// touch and pen signature.
+// markerFromRandom makes Orcel's dwExtraInfo marker from random bits: 31
+// bits, never zero, and with bit 31 clear, so it can never carry the touch
+// and pen signature. It fits 32 bits because Windows carries only the low
+// 32 bits of an injected mouse event's dwExtraInfo to the low-level hook
+// (the first real run saw Orcel's own pointer events arrive without the
+// 64-bit marker, while keyboard events kept it).
 func markerFromRandom(raw uint64) uintptr {
-	value := uintptr(raw) &^ uintptr(0x80000000)
+	value := uintptr(uint32(raw) & 0x7FFFFFFF)
 	if value == 0 {
 		value = 1
 	}
@@ -131,9 +134,10 @@ func markerFromRandom(raw uint64) uintptr {
 
 // isPersonEvent classifies one event the low-level hook saw. Only an event
 // injected with Orcel's own marker is Orcel's. Hardware input, and input
-// another program injected, are the person's.
+// another program injected, are the person's. The marker is compared on
+// the low 32 bits, the part every input path carries.
 func isPersonEvent(injected bool, extraInfo, marker uintptr) bool {
-	return !injected || marker == 0 || extraInfo != marker
+	return !injected || marker == 0 || uint32(extraInfo) != uint32(marker)
 }
 
 // userLastInput is the tick of the person's latest input, given the live
