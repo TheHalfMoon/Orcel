@@ -461,10 +461,10 @@ mod tests {
         let layout = install("0.2.0", &platform);
         let (launch, config) = resolve_stdio_launch(&layout, &platform).unwrap();
         let error = session_environment(&layout, &platform, &launch.orceld, &config).unwrap_err();
-        let expected = if cfg!(windows) {
+        let expected = if cfg!(any(windows, target_os = "macos")) {
             "full-control runtime sessions require the active installed orcel executable"
         } else {
-            "Full User runtime sessions are available only on Windows"
+            "Full User runtime sessions are available only on Windows and macOS"
         };
         assert_eq!(error.message, expected);
         assert!(!session_record(&layout).exists());

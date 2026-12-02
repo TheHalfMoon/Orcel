@@ -5,24 +5,36 @@
 //! STRONG platform-presence approval and binds the lease to one live orcel
 //! owner process, Windows user/logon session, local device key, policy
 //! revision, authority epoch, and finite expiry.
+//!
+//! MAC-M2-01: the same lease on macOS. The authority key comes from
+//! `getentropy`; the lease binds the effective uid and the audit session id
+//! (`orcel_policy::full_control::current_macos_identity`) in place of the
+//! Windows user SID and logon LUID; the runtime session's owner is the
+//! process instance named by its pid and BSD start time, with its
+//! executable from `proc_pidpath`; STRONG presence is LocalAuthentication
+//! through the same approval broker (an OS dialog, never an in-app
+//! control). Revoke, expiry and a new runtime session (a restart) void the
+//! lease exactly as on Windows. Until the macOS activation spec switches it
+//! on, nothing on macOS reaches this code: `MacosPlatform` opens no runtime
+//! session and `orcel full-control` is outside `per_os::MACOS_COMMANDS`.
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::layout::write_json_atomic;
 use crate::layout::{read_json, Layout};
 use crate::LifecycleError;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use orcel_approval::{ApprovalBroker, ApprovalPrompt, LocalApprovalBroker};
-#[cfg(windows)]
-use orcel_policy::full_control::AuthorityMode;
 use orcel_policy::full_control::FullControlLease;
+#[cfg(any(windows, target_os = "macos"))]
+use orcel_policy::full_control::{AuthorityMode, NativeWindowsIdentity};
 use orcel_policy::full_control_store;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 use orcel_policy::POLICY_REVISION;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 use sha2::{Digest, Sha256};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -52,15 +64,21 @@ fn policy_error(error: orcel_policy::PolicyError) -> LifecycleError {
     ))
 }
 
-#[cfg(windows)]
+/// The approval failure, with its typed code (for example
+/// `APPROVAL_UNAVAILABLE` when nobody can answer) in the message.
+#[cfg(any(windows, target_os = "macos"))]
 fn approval_error(error: orcel_approval::ApprovalError) -> LifecycleError {
+    let orcel_approval::ApprovalError { code, message } = error;
+    let code = serde_json::to_value(code)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "APPROVAL_UNAVAILABLE".into());
     LifecycleError::state(format!(
-        "full-control presence approval failed: {}",
-        error.message
+        "full-control presence approval failed ({code}): {message}"
     ))
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn lower_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -70,7 +88,7 @@ fn lower_hex(bytes: &[u8]) -> String {
     out
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn session_id(pid: u32, creation_time: u64, image: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"orcel/sg000095/runtime-session/v1");
@@ -82,7 +100,7 @@ fn session_id(pid: u32, creation_time: u64, image: &str) -> String {
     format!("orcel-session-{pid}-{creation_time:016x}-{}", &digest[..32])
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn record_shape_valid(record: &RuntimeSessionRecord) -> bool {
     if record.schema != RUNTIME_SESSION_SCHEMA
         || record.owner_pid == 0
@@ -103,7 +121,96 @@ fn record_shape_valid(record: &RuntimeSessionRecord) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// A runtime session's owner as the OS reports it: Windows, the pid, the
+/// process creation time (FILETIME) and the image; macOS, the pid, the BSD
+/// start time (microseconds since the epoch) and the `proc_pidpath` image.
+#[cfg(any(windows, target_os = "macos"))]
+struct OwnerIdentity {
+    pid: u32,
+    creation_time: u64,
+    image: String,
+}
+
 #[cfg(windows)]
+fn current_owner() -> Option<OwnerIdentity> {
+    crate::runtime::identify(std::process::id()).map(|identity| OwnerIdentity {
+        pid: identity.pid,
+        creation_time: identity.creation_time,
+        image: identity.image,
+    })
+}
+
+#[cfg(windows)]
+fn owner_is_live(record: &RuntimeSessionRecord) -> bool {
+    use crate::runtime::{self, ProcessIdentity};
+    let identity = ProcessIdentity {
+        pid: record.owner_pid,
+        creation_time: record.owner_creation_time,
+        image: record.owner_image.clone(),
+    };
+    runtime::open_verified(&identity).is_some()
+}
+
+/// The executable `pid` runs (`proc_pidpath`), or `None` when there is no
+/// such process or the path is not UTF-8.
+#[cfg(target_os = "macos")]
+fn process_image(pid: u32) -> Option<String> {
+    let raw_pid = libc::c_int::try_from(pid).ok()?;
+    let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: `buffer` is writable for the length passed, and the call
+    // writes at most that many bytes.
+    let length = unsafe {
+        libc::proc_pidpath(
+            raw_pid,
+            buffer.as_mut_ptr().cast::<libc::c_void>(),
+            buffer.len() as u32,
+        )
+    };
+    let length = usize::try_from(length).ok().filter(|length| *length > 0)?;
+    buffer.truncate(length);
+    String::from_utf8(buffer).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn current_owner() -> Option<OwnerIdentity> {
+    let instance = orcel_platform::process::current_instance().ok()?;
+    let image = process_image(instance.pid)?;
+    Some(OwnerIdentity {
+        pid: instance.pid,
+        creation_time: instance.generation,
+        image,
+    })
+}
+
+/// The recorded owner still runs: the same start time before and after its
+/// executable is read, and the same executable.
+#[cfg(target_os = "macos")]
+fn owner_is_live(record: &RuntimeSessionRecord) -> bool {
+    let same_instance = || {
+        orcel_platform::process::start_generation(record.owner_pid)
+            .is_ok_and(|now| now.generation == record.owner_creation_time)
+    };
+    same_instance()
+        && process_image(record.owner_pid).as_deref() == Some(record.owner_image.as_str())
+        && same_instance()
+}
+
+/// Whether `image` is the active install's `orcel`. On macOS the kernel
+/// reports the executable with symbolic links resolved (`/var` is
+/// `/private/var`), so the install root is also compared resolved.
+#[cfg(any(windows, target_os = "macos"))]
+fn is_installed_owner(layout: &Layout, image: &Path) -> bool {
+    if crate::lifecycle::is_installed_cli(layout, image) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(root) = std::fs::canonicalize(&layout.root) {
+        return crate::lifecycle::is_installed_cli(&Layout::new(root), image);
+    }
+    false
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 fn invalidate_existing_authority(layout: &Layout) -> Result<Option<u64>, LifecycleError> {
     let key_path = full_control_store::authority_key_path(&layout.root);
     if !key_path.exists() {
@@ -118,41 +225,50 @@ fn invalidate_existing_authority(layout: &Layout) -> Result<Option<u64>, Lifecyc
     Ok(Some(epoch))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn begin_runtime_session(layout: &Layout) -> Result<RuntimeSessionRecord, LifecycleError> {
-    use crate::runtime;
-    let identity = runtime::identify(std::process::id())
+    let owner = current_owner()
         .ok_or_else(|| LifecycleError::state("the orcel runtime owner identity is unavailable"))?;
-    if !crate::lifecycle::is_installed_cli(layout, Path::new(&identity.image)) {
+    if !is_installed_owner(layout, Path::new(&owner.image)) {
         return Err(LifecycleError::state(
             "full-control runtime sessions require the active installed orcel executable",
         ));
     }
+    open_runtime_session(layout, owner)
+}
+
+/// Opens a runtime session for `owner`: any lease in force is invalidated
+/// first (a new session, such as a restart, always starts in Safe mode),
+/// then the record is written.
+#[cfg(any(windows, target_os = "macos"))]
+fn open_runtime_session(
+    layout: &Layout,
+    owner: OwnerIdentity,
+) -> Result<RuntimeSessionRecord, LifecycleError> {
     let _ = invalidate_existing_authority(layout)?;
     std::fs::create_dir_all(layout.run_dir())
         .map_err(|error| LifecycleError::io("create orcel runtime directory", error))?;
     let record = RuntimeSessionRecord {
         schema: RUNTIME_SESSION_SCHEMA.into(),
-        session_id: session_id(identity.pid, identity.creation_time, &identity.image),
-        owner_pid: identity.pid,
-        owner_creation_time: identity.creation_time,
-        owner_image: identity.image,
+        session_id: session_id(owner.pid, owner.creation_time, &owner.image),
+        owner_pid: owner.pid,
+        owner_creation_time: owner.creation_time,
+        owner_image: owner.image,
         started_at_ms: crate::lifecycle::now_ms(),
     };
     write_json_atomic(&session_record_path(layout), &record)?;
     Ok(record)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn begin_runtime_session(_layout: &Layout) -> Result<RuntimeSessionRecord, LifecycleError> {
     Err(LifecycleError::prerequisite(
-        "Full User runtime sessions are available only on Windows",
+        "Full User runtime sessions are available only on Windows and macOS",
     ))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn active_runtime_session(layout: &Layout) -> Result<RuntimeSessionRecord, LifecycleError> {
-    use crate::runtime::{self, ProcessIdentity};
     let record: RuntimeSessionRecord = read_json(&session_record_path(layout))?
         .ok_or_else(|| LifecycleError::state("no active Orcel runtime session is recorded"))?;
     if !record_shape_valid(&record) {
@@ -160,30 +276,31 @@ pub fn active_runtime_session(layout: &Layout) -> Result<RuntimeSessionRecord, L
             "the Orcel runtime session record is malformed",
         ));
     }
-    if !crate::lifecycle::is_installed_cli(layout, Path::new(&record.owner_image)) {
+    if !is_installed_owner(layout, Path::new(&record.owner_image)) {
         return Err(LifecycleError::state(
             "the Orcel runtime session owner is outside the active install",
         ));
     }
-    let identity = ProcessIdentity {
-        pid: record.owner_pid,
-        creation_time: record.owner_creation_time,
-        image: record.owner_image.clone(),
-    };
-    if runtime::open_verified(&identity).is_none() {
+    check_runtime_session(&record)?;
+    Ok(record)
+}
+
+/// The recorded owner is still the live process instance it names.
+#[cfg(any(windows, target_os = "macos"))]
+fn check_runtime_session(record: &RuntimeSessionRecord) -> Result<(), LifecycleError> {
+    if !owner_is_live(record) {
         return Err(LifecycleError::state(
             "the recorded Orcel runtime session owner is no longer live",
         ));
     }
     orcel_policy::full_control_store::validate_runtime_session(&record.session_id)
-        .map_err(policy_error)?;
-    Ok(record)
+        .map_err(policy_error)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn active_runtime_session(_layout: &Layout) -> Result<RuntimeSessionRecord, LifecycleError> {
     Err(LifecycleError::prerequisite(
-        "Full User runtime sessions are available only on Windows",
+        "Full User runtime sessions are available only on Windows and macOS",
     ))
 }
 
@@ -195,7 +312,7 @@ pub fn end_runtime_session(layout: &Layout, session_id: &str) {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn grant_digest(
     workspace_id: &str,
     session: &RuntimeSessionRecord,
@@ -221,7 +338,7 @@ fn grant_digest(
     lower_hex(&hasher.finalize())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn grant_full_user(
     layout: &Layout,
     workspace_id: &str,
@@ -233,13 +350,36 @@ pub fn grant_full_user(
         )));
     }
     let session = active_runtime_session(layout)?;
-    let identity = orcel_policy::full_control::current_windows_identity().map_err(policy_error)?;
+    let identity = orcel_policy::full_control::current_lease_identity().map_err(policy_error)?;
     let authority_dir = full_control_store::authority_dir(&layout.root);
     std::fs::create_dir_all(&authority_dir)
         .map_err(|error| LifecycleError::io("create full-control authority directory", error))?;
     // Protect the parent before key creation so authority.key and its
     // temporary install file inherit the owner-only ACL from birth.
     crate::host_platform().protect_tree(&authority_dir)?;
+    grant_approved(
+        layout,
+        workspace_id,
+        minutes,
+        session,
+        identity,
+        LocalApprovalBroker::new,
+    )
+}
+
+/// The grant once the session and identity are known: the key, the epoch
+/// the person approves at, the STRONG prompt through `broker`, then the
+/// store's grant at that epoch. Nothing is granted unless the broker
+/// approves.
+#[cfg(any(windows, target_os = "macos"))]
+fn grant_approved<B: ApprovalBroker>(
+    layout: &Layout,
+    workspace_id: &str,
+    minutes: u64,
+    session: RuntimeSessionRecord,
+    identity: NativeWindowsIdentity,
+    broker: impl FnOnce() -> Result<B, orcel_approval::ApprovalError>,
+) -> Result<FullControlLease, LifecycleError> {
     let key_path = full_control_store::authority_key_path(&layout.root);
     let key = full_control_store::ensure_key(&key_path).map_err(policy_error)?;
     let device_id = full_control_store::derive_device_id(&key);
@@ -272,7 +412,7 @@ pub fn grant_full_user(
         ),
         digest,
     );
-    LocalApprovalBroker::new()
+    broker()
         .map_err(approval_error)?
         .request(&prompt)
         .map_err(approval_error)?;
@@ -290,14 +430,14 @@ pub fn grant_full_user(
     .map_err(policy_error)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn grant_full_user(
     _layout: &Layout,
     _workspace_id: &str,
     _minutes: u64,
 ) -> Result<FullControlLease, LifecycleError> {
     Err(LifecycleError::prerequisite(
-        "Full User desktop control is available only on Windows",
+        "Full User desktop control is available only on Windows and macOS",
     ))
 }
 
@@ -341,7 +481,7 @@ pub fn status(layout: &Layout) -> Result<Value, LifecycleError> {
     };
 
     let active = match active_runtime_session(layout) {
-        Ok(session) => match orcel_policy::full_control::current_windows_identity() {
+        Ok(session) => match orcel_policy::full_control::current_lease_identity() {
             Ok(identity) => full_control_store::check_desktop_input(
                 &full_control_store::authority_store_path(&layout.root),
                 &key,
@@ -366,6 +506,10 @@ pub fn status(layout: &Layout) -> Result<Value, LifecycleError> {
         "policy_revision": lease.policy_revision
     }))
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "full_control_macos_tests.rs"]
+mod macos_tests;
 
 #[cfg(test)]
 mod tests {

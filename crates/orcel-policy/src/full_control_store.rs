@@ -200,10 +200,28 @@ fn random_key() -> Result<[u8; AUTHORITY_KEY_BYTES], PolicyError> {
     Ok(key)
 }
 
-#[cfg(not(windows))]
+/// MAC-M2-01: the macOS authority key comes from `getentropy(2)`, the
+/// kernel CSPRNG (at most 256 bytes per call; the key is 32).
+#[cfg(target_os = "macos")]
+fn random_key() -> Result<[u8; AUTHORITY_KEY_BYTES], PolicyError> {
+    let mut key = [0u8; AUTHORITY_KEY_BYTES];
+    // SAFETY: `key` is a live, writable buffer of exactly the length passed,
+    // which is within getentropy's 256-byte limit.
+    let status = unsafe { libc::getentropy(key.as_mut_ptr().cast(), key.len()) };
+    if status != 0 {
+        return Err(unavailable(format!(
+            "macOS getentropy could not create the full-control authority key: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    validate_key(&key)?;
+    Ok(key)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn random_key() -> Result<[u8; AUTHORITY_KEY_BYTES], PolicyError> {
     Err(unavailable(
-        "full-control authority key creation is available only on Windows",
+        "full-control authority key creation is available only on Windows and macOS",
     ))
 }
 
@@ -567,14 +585,9 @@ pub fn check_desktop_input(
     Ok(lease)
 }
 
-#[cfg(windows)]
-pub fn validate_runtime_session(session_id: &str) -> Result<(), PolicyError> {
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, WAIT_TIMEOUT};
-    use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_SYNCHRONIZE,
-    };
-
+/// The owner pid and creation time a runtime session id names
+/// (`orcel-session-<pid>-<creation:016x>-<32 hex nonce>`).
+fn parse_runtime_session(session_id: &str) -> Result<(u32, u64), PolicyError> {
     let rest = session_id
         .strip_prefix("orcel-session-")
         .ok_or_else(|| denied("Orcel runtime session binding is malformed"))?;
@@ -589,7 +602,7 @@ pub fn validate_runtime_session(session_id: &str) -> Result<(), PolicyError> {
         .and_then(|value| u64::from_str_radix(value, 16).ok())
         .filter(|value| *value != 0)
         .ok_or_else(|| denied("Orcel runtime session creation time is malformed"))?;
-    let nonce = parts
+    parts
         .next()
         .filter(|value| {
             value.len() == 32
@@ -598,6 +611,39 @@ pub fn validate_runtime_session(session_id: &str) -> Result<(), PolicyError> {
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         })
         .ok_or_else(|| denied("Orcel runtime session nonce is malformed"))?;
+    Ok((pid, creation))
+}
+
+/// MAC-M2-01: the runtime session's owner must still be the same process
+/// instance: its pid with the start time (`proc_pidinfo` `pbi_start`, in
+/// microseconds since the epoch) the session id recorded, so a reused pid
+/// or an exited owner voids the session, as on Windows.
+#[cfg(target_os = "macos")]
+pub fn validate_runtime_session(session_id: &str) -> Result<(), PolicyError> {
+    let (pid, creation) = parse_runtime_session(session_id)?;
+    match orcel_platform::process::start_generation(pid) {
+        Ok(observed) if observed.generation == creation => Ok(()),
+        Ok(_) => Err(denied(
+            "Orcel runtime session owner PID was reused; the lease is stale",
+        )),
+        Err(PlatformError::ProcessGone(_)) => {
+            Err(denied("Orcel runtime session owner is no longer running"))
+        }
+        Err(_) => Err(unavailable(
+            "Orcel runtime session owner identity could not be verified",
+        )),
+    }
+}
+
+#[cfg(windows)]
+pub fn validate_runtime_session(session_id: &str) -> Result<(), PolicyError> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE,
+    };
+
+    let (pid, creation) = parse_runtime_session(session_id)?;
 
     let handle = unsafe {
         OpenProcess(
@@ -637,17 +683,21 @@ pub fn validate_runtime_session(session_id: &str) -> Result<(), PolicyError> {
             "Orcel runtime session owner PID was reused; the lease is stale",
         ));
     }
-    let _ = nonce;
     Ok(())
 }
 
-#[cfg(not(windows))]
-pub fn validate_runtime_session(_session_id: &str) -> Result<(), PolicyError> {
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn validate_runtime_session(session_id: &str) -> Result<(), PolicyError> {
+    parse_runtime_session(session_id)?;
     Err(unavailable(
-        "Orcel runtime session validation is available only on Windows",
+        "Orcel runtime session validation is available only on Windows and macOS",
     ))
 }
 
+/// The DesktopInput check orceld's desktop path uses. It binds the Windows
+/// identity only: on macOS desktop input through orceld stays refused until
+/// it is wired under the macOS lease (MAC-M3-02), even when a macOS lease
+/// (MAC-M2-01) is in force.
 pub fn check_current_desktop_input() -> Result<FullControlLease, PolicyError> {
     let identity = crate::full_control::current_windows_identity()?;
     let session_id = std::env::var("ORCEL_ORCEL_SESSION_ID")
@@ -677,9 +727,81 @@ mod tests {
         [0xA5; 32]
     }
 
+    #[test]
+    fn runtime_session_ids_parse_exactly() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            parse_runtime_session(&format!("orcel-session-42-0000000000001234-{nonce}")).unwrap(),
+            (42, 0x1234)
+        );
+        for bad in [
+            format!("orcel-session-0-0000000000001234-{nonce}"),
+            format!("orcel-session-42-0000000000000000-{nonce}"),
+            format!("orcel-session-42-0000000000001234-{}", &nonce[1..]),
+            format!("orcel-session-42-0000000000001234-{}", nonce.to_uppercase()),
+            format!("session-42-0000000000001234-{nonce}"),
+            "orcel-session-test".to_owned(),
+        ] {
+            let error = parse_runtime_session(&bad).unwrap_err();
+            assert_eq!(error.code, FailureCode::CapabilityDenied, "{bad}");
+        }
+    }
+
+    /// MAC-M2-01: on macOS the key comes from getentropy, is 32 non-zero
+    /// bytes in an owner-only file, and is created once.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_key_comes_from_getentropy_and_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("mac-key");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(KEY_FILE_NAME);
+        let first = ensure_key(&path).unwrap();
+        assert!(first.iter().any(|byte| *byte != 0));
+        assert_eq!(ensure_key(&path).unwrap(), first);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o077, 0, "key mode {mode:o}");
+        let other = dir.join("other.key");
+        assert_ne!(ensure_key(&other).unwrap(), first);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// MAC-M2-01: a runtime session names a live process instance; the
+    /// current process validates, a recycled start time and an exited owner
+    /// do not.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_runtime_session_binds_the_live_owner_instance() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let me = orcel_platform::process::current_instance().unwrap();
+        let live = format!("orcel-session-{}-{:016x}-{nonce}", me.pid, me.generation);
+        validate_runtime_session(&live).unwrap();
+        let drifted = format!(
+            "orcel-session-{}-{:016x}-{nonce}",
+            me.pid,
+            me.generation + 1
+        );
+        assert_eq!(
+            validate_runtime_session(&drifted).unwrap_err().code,
+            FailureCode::CapabilityDenied
+        );
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let child_pid = child.id();
+        let child_gen = orcel_platform::process::start_generation(child_pid)
+            .map(|generation| generation.generation)
+            .unwrap_or(1);
+        child.wait().unwrap();
+        let gone = format!("orcel-session-{child_pid}-{child_gen:016x}-{nonce}");
+        assert_eq!(
+            validate_runtime_session(&gone).unwrap_err().code,
+            FailureCode::CapabilityDenied
+        );
+    }
+
     /// #358 item 4: processes racing to create the authority key all end up
     /// with the one key on disk; none overwrites another's.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn concurrent_key_creation_yields_one_key() {
         let dir = temp("key-race");
