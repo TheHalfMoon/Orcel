@@ -542,7 +542,13 @@ impl Place {
         })?;
         renamed();
         is_at(&staged.file, &self.path).map_err(|error| SwapError {
-            error,
+            error: io::Error::new(
+                error.kind(),
+                format!(
+                    "the rename was made, but whether the new file is at the place could not be \
+                     checked: {error}"
+                ),
+            ),
             landed: true,
             changed: false,
         })

@@ -82,22 +82,32 @@
 //! running as the same user can hold one without ever letting it go. Every
 //! such step is given up when it still waits at the deadline its operation
 //! took the chain's lock with, about [`LOCK_WAIT`] after the operation began
-//! to wait for the lock (a step that begins later still has [`STEP_GRACE`]):
-//! for an append, opening the lock file and opening the chain file to read
-//! it, write to it or cut a torn tail; for [`move_aside`] and
-//! [`prepare_reset`], also holding the chain's folder, opening the chain to
-//! replace it, linking its kept name, creating the new file, the rename that
-//! puts it in place and the deletes that take names away again after a
-//! failure. What was given up did not happen: nothing is appended or
-//! replaced, the old file stays at its path as it was, and the operation
-//! fails with [`ChainError::Busy`]. When the rename is given up, the names
-//! made ready are taken away by the same deadline, so one whose delete still
-//! waits then stays beside the chain and is named in the error (a
-//! [`ChainError::Io`] whose text holds the busy one). [`ResetReady::open`],
-//! [`ResetReady::abandon`] and dropping a [`ResetReady`] each take a new
-//! deadline, [`LOCK_WAIT`] from then. The link is made through the old file's
-//! handle, and while that is open no other program can hold a lock that
-//! linking waits for; it is bounded all the same.
+//! to wait for the lock; a step that begins after that deadline still gets
+//! about 1 s ([`STEP_GRACE`]). For an append these steps are opening the
+//! lock file, opening the chain file to read it or to write to it, and
+//! opening it and cutting a torn tail; a write and its flush are never given
+//! up, so [`ChainError::Busy`] means that nothing was appended. For
+//! [`move_aside`] and [`prepare_reset`] they are also holding the chain's
+//! folder, opening the chain to replace it, linking its kept name, creating
+//! the new file, the rename that puts it in place and the deletes that take
+//! names away again after a failure. What was given up did not happen: the
+//! old file stays at its path as it was, and the operation fails with
+//! [`ChainError::Busy`]. When the rename is given up, the names made ready
+//! are taken away by the same deadline (each delete with its grace), so one
+//! whose delete still waits then stays beside the chain and is named in the
+//! error (a [`ChainError::Io`] whose text holds the busy one). A reset's
+//! [`ResetReady::open`] and [`ResetReady::abandon`], which come after the
+//! Orcel Authority box closes, each get a fresh bound, [`LOCK_WAIT`] from
+//! then, and so does dropping a [`ResetReady`]. The link is made through the
+//! old file's handle, and while that is open no other program can hold a
+//! lock that linking waits for; it is bounded all the same.
+//!
+//! A writer whose step waits like this keeps this process's turn until it
+//! gives up, by its own deadline (or about 1 s after a step that began
+//! later). The writers queued behind it began to wait after it took that
+//! deadline, so each still has its own whole wait, and gives up with
+//! [`ChainError::Busy`] only when that is over, about [`LOCK_WAIT`] after it
+//! began.
 //!
 //! Every [`ANCHOR_INTERVAL_EVENTS`] events the writer asks its
 //! [`Anchorer`] to hold `(log, file id, seq, digest)` and records the answer
@@ -1029,7 +1039,8 @@ impl Drop for Held {
     }
 }
 
-/// [`lock`], giving up with [`ChainError::Busy`] at `deadline`.
+/// The chain's lock at `lock_path` ([`Held`]), giving up with
+/// [`ChainError::Busy`] at `deadline`.
 fn lock_until(lock_path: &Path, deadline: Instant) -> Result<Held, ChainError> {
     let path_turn = process_turn(lock_path);
     let turn = path_turn.turn.take(deadline)?;
@@ -1482,15 +1493,21 @@ fn finish(
             Ok((name, file_id))
         }
         Err((error, true, _)) => {
+            // Given up, the check could not be made: the file may well be
+            // there.
+            let found = match error {
+                ChainError::Busy => {
+                    "whether it is still there could not be checked in time".to_owned()
+                }
+                error => format!("is not there now ({error})"),
+            };
             let kept = match ready.landed() {
                 Some(name) => {
                     format!("; the old chain's only name is now {name}, beside it: keep that file")
                 }
                 None => String::new(),
             };
-            Err(ChainError::Io(format!(
-                "{IN_PLACE} is not there now ({error}){kept}; {NEXT}"
-            )))
+            Err(ChainError::Io(format!("{IN_PLACE} {found}{kept}; {NEXT}")))
         }
         Err((error, false, changed)) => Err(ready.undone(error, changed)),
     }
@@ -2147,10 +2164,13 @@ impl ChainWriter {
         kept.write_all(bytes)
             .and_then(|()| kept.sync_all())
             .map_err(|error| io_error(action, error))?;
+        // The open and the cut are given up when they wait; the flush that
+        // follows is not.
         give_up_at(deadline, || {
             let file = OpenOptions::new().write(true).open(&self.path)?;
-            file.set_len(cursor.len).and_then(|()| file.sync_all())
+            file.set_len(cursor.len).map(|()| file)
         })
+        .and_then(|file| file.sync_all())
         .map_err(|error| io_error("cut the torn tail", error))?;
         self.open_file_if_empty(cursor, deadline)?;
         let detail = json!({
@@ -2189,10 +2209,12 @@ impl ChainWriter {
         deadline: Instant,
     ) -> Result<Appended, ChainError> {
         let (event, line) = event_line(draft, cursor.next_seq, &cursor.head)?;
-        let written = give_up_at(deadline, || {
-            let mut file = crate::open_options().open(&self.path)?;
-            file.write_all(&line).and_then(|()| file.sync_data())
-        });
+        // Only the open is given up: once a byte may be written, the write
+        // and its flush run to their end, so a given-up append (Busy) wrote
+        // nothing.
+        let mut file = give_up_at(deadline, || crate::open_options().open(&self.path))
+            .map_err(|error| io_error("open the chain", error))?;
+        let written = file.write_all(&line).and_then(|()| file.sync_data());
         if let Err(error) = written {
             // Part of the line may be on disk: read the file again next time.
             cursor.verified = false;

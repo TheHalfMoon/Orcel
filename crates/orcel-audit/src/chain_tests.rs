@@ -4875,4 +4875,67 @@ mod oplocked {
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    /// A writer whose open waits on a lock that is never let go keeps this
+    /// process's turn until it gives up, by its own deadline. A writer that
+    /// queued behind it meanwhile keeps its own whole wait: it appends when
+    /// the lock is let go before that wait is over, and otherwise gives up
+    /// with `Busy` about [`WAIT`] after it began, not before.
+    #[test]
+    fn chain_oplock_stalling_a_writer_leaves_a_queued_writer_its_wait() -> TestResult {
+        const QUEUED_AFTER: Duration = Duration::from_secs(2);
+        for let_go in [true, false] {
+            let dir = sandbox("oplock-queued")?;
+            let path = dir.join("audit-chain.jsonl");
+            let first = write(&path, 3)?;
+            let held = Oplocked::hold(&path).map_err(|e| e.to_string())?;
+            let queued = {
+                let path = path.clone();
+                std::thread::spawn(
+                    move || -> Result<(Duration, Result<(), ChainError>), String> {
+                        std::thread::sleep(QUEUED_AFTER);
+                        let writer =
+                            ChainWriter::open(&path, ORCELD_LOG).map_err(|e| e.to_string())?;
+                        let started = Instant::now();
+                        let appended = writer.append(draft(10)).map(drop);
+                        Ok((started.elapsed(), appended))
+                    },
+                )
+            };
+            let started = Instant::now();
+            let stalled = first.append(draft(3)).map(drop);
+            let took = started.elapsed();
+            assert_eq!(stalled, Err(ChainError::Busy), "let go: {let_go}");
+            assert!(took >= WAIT - Duration::from_millis(50), "{took:?}");
+            assert!(took < WAIT + LATE, "{took:?}");
+            assert!(held.broken());
+            // It queued after the stalled writer began, and still waits.
+            assert!(!queued.is_finished(), "let go: {let_go}");
+            let held = if let_go {
+                drop(held);
+                None
+            } else {
+                Some(held)
+            };
+            let (waited, appended) = queued.join().map_err(|_| "the queued writer panicked")??;
+            drop(held);
+            if let_go {
+                assert_eq!(appended, Ok(()), "{waited:?}");
+                assert!(waited < WAIT, "{waited:?}");
+            } else {
+                assert_eq!(appended, Err(ChainError::Busy));
+                assert!(waited >= WAIT - Duration::from_millis(50), "{waited:?}");
+                assert!(waited < WAIT + LATE, "{waited:?}");
+            }
+            let report = verify_file(&path).map_err(|e| e.to_string())?;
+            assert_eq!(report.verdict, Verdict::Intact);
+            let requests = events(&path)?
+                .iter()
+                .filter(|event| event.kind == AuditEventKind::Request)
+                .count();
+            assert_eq!(requests, if let_go { 4 } else { 3 });
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
 }

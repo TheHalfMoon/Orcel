@@ -83,8 +83,8 @@ mod win {
     use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
     use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
     use std::time::Instant;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_TERMINATE};
+    use windows::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE};
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
     use windows::Win32::System::IO::CancelSynchronousIo;
 
     #[derive(Default)]
@@ -150,13 +150,26 @@ mod win {
         }
     }
 
-    /// A handle of the calling thread that its I/O can be cancelled with.
+    /// A real handle of the calling thread, with the access of its
+    /// pseudo-handle (all of it, THREAD_TERMINATE included, which cancelling
+    /// its I/O needs), usable from the helper thread.
     fn this_thread() -> io::Result<OwnedHandle> {
-        // SAFETY: plain calls; the handle returned is owned here and closed
-        // when the `OwnedHandle` is dropped.
+        let mut thread = HANDLE::default();
+        // SAFETY: the pseudo-handles need no closing; the handle written to
+        // `thread` is owned here and closed when the `OwnedHandle` is
+        // dropped.
         unsafe {
-            let thread =
-                OpenThread(THREAD_TERMINATE, false, GetCurrentThreadId()).map_err(windows_error)?;
+            let process = GetCurrentProcess();
+            DuplicateHandle(
+                process,
+                GetCurrentThread(),
+                process,
+                &mut thread,
+                0,
+                false,
+                DUPLICATE_SAME_ACCESS,
+            )
+            .map_err(windows_error)?;
             Ok(OwnedHandle::from_raw_handle(thread.0))
         }
     }

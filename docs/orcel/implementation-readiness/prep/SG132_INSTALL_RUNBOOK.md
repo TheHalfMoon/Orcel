@@ -404,10 +404,13 @@ First try to keep the trail:
    replaced, but its length can still be changed, and a program that mapped it for writing before can still
    change it; the reset then finds the change and refuses. A program running as you can also hold an
    opportunistic lock on the chain or its lock file and never let it go. Opening, renaming or deleting that
-   file then waits for it, but never for longer than about 10 seconds: a writer, the reset while it is made
-   ready, and the move aside give up with busy, having changed nothing, and so does the rename that ends the
-   reset. When the rename is given up, the names made ready are removed again; one whose delete still waits
-   stays, and the message names it with what to do, as above. Find and stop that program, then run the step
+   file then waits for it, but not for long: each operation gives up about 10 seconds after it began to wait
+   for the chain's lock, and a step that starts after that still gets about 1 second. A writer, the reset
+   while it is made ready, and the move aside then give up with busy, having changed nothing (a writer that
+   gives up appended nothing). The reset's last step and giving it up come after the Orcel Authority box
+   closes, and each gets a fresh 10 seconds from then; the rename that ends the reset gives up the same way.
+   When the rename is given up, the names made ready are removed again; one whose delete still waits stays,
+   and the message names it with what to do, as above. Find and stop that program, then run the step
    again. The chain's lock stays held while the Orcel Authority box is
    open (up to about 7 minutes), so an Orcel client still running waits about 10 seconds and then refuses
    with busy. That wait is bounded within one process too, so under heavy contention a writer queued behind
