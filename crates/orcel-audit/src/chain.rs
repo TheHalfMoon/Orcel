@@ -50,7 +50,9 @@
 //! writers too.
 //!
 //! Appending takes an OS lock on `<chain>.lock` (several orcelds append to
-//! one file), waiting for it at most [`LOCK_WAIT`] (opening the lock or the
+//! one file), waiting for it at most [`LOCK_WAIT`] (writers in one process
+//! line up for it first and are served in the order they came, see
+//! `FairTurn`; opening the lock or the
 //! chain file is not bounded: a program running as the same user can make
 //! it wait without limit with an opportunistic lock it never lets go; so can
 //! [`prepare_reset`] and [`move_aside`], also at the link, the rename and
@@ -788,6 +790,9 @@ pub struct ChainWriter {
     path: PathBuf,
     lock_path: PathBuf,
     log: String,
+    /// Threads sharing this writer wait here first, in the order they came,
+    /// before they take the cursor.
+    entry: FairTurn,
     cursor: Mutex<Cursor>,
     anchorer: RwLock<Arc<dyn Anchorer>>,
     /// Where the answer of an ask that took too long comes.
@@ -809,31 +814,170 @@ fn lock_path_of(path: &Path) -> PathBuf {
     PathBuf::from(lock_name)
 }
 
-/// Writers of one chain in this process take their turn here first, so
-/// the OS lock is contended by one thread per process and no thread
-/// starves polling it. One mutex per chain path, made once and kept for
-/// the process's life.
-fn process_turn(lock_path: &Path) -> &'static Mutex<()> {
-    type Turns = Mutex<std::collections::HashMap<PathBuf, &'static Mutex<()>>>;
+/// A first-come-first-served turn with a bounded wait: the waiters are
+/// served in the order they asked, so a writer that lets go and asks again
+/// at once goes behind everyone already waiting, and one that waits gives
+/// up only when its own deadline passes. The inner mutex is held only to
+/// take a place, leave it or check it, never while anything else is waited
+/// for, so it is never part of a lock order.
+pub(crate) struct FairTurn {
+    queue: Mutex<Queue>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct Queue {
+    /// The next waiter's number.
+    next: u64,
+    /// Who waits, in the order they asked; the first is served next.
+    waiting: std::collections::VecDeque<u64>,
+    /// Whether someone has the turn.
+    taken: bool,
+}
+
+/// One's turn, given back when dropped (also when unwinding from a panic,
+/// so a panic while it is had never leaves it taken).
+pub(crate) struct Turn<'a>(&'a FairTurn);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.queue().taken = false;
+        self.0.changed.notify_all();
+    }
+}
+
+impl FairTurn {
+    pub(crate) fn new() -> Self {
+        Self {
+            queue: Mutex::new(Queue::default()),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    /// The queue. Nothing panics while it is held, but a poisoned one is
+    /// still whole (every change to it is one step), so it is used anyway.
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Waits in line for the turn until `deadline`, then gives up with
+    /// [`ChainError::Busy`] and leaves the line.
+    pub(crate) fn take(&self, deadline: Instant) -> Result<Turn<'_>, ChainError> {
+        let mut queue = self.queue();
+        let me = queue.next;
+        queue.next = queue.next.wrapping_add(1);
+        queue.waiting.push_back(me);
+        loop {
+            if !queue.taken && queue.waiting.front() == Some(&me) {
+                queue.waiting.pop_front();
+                queue.taken = true;
+                return Ok(Turn(self));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                queue.waiting.retain(|waiter| *waiter != me);
+                // Whoever is first now may be free to go.
+                drop(queue);
+                self.changed.notify_all();
+                return Err(ChainError::Busy);
+            }
+            queue = self
+                .changed
+                .wait_timeout(queue, deadline - now)
+                .map(|(queue, _)| queue)
+                .unwrap_or_else(|poisoned| poisoned.into_inner().0);
+        }
+    }
+
+    /// How many wait in line (not counting who has the turn).
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.queue().waiting.len()
+    }
+}
+
+/// How long after this process let go of the OS lock taking it again counts
+/// as passing it straight on: about as long as another process's writer
+/// sleeps between tries.
+const HANDOFF: Duration = Duration::from_millis(3);
+/// How long this process passes the OS lock straight on from writer to
+/// writer before it leaves it free for a moment, so writers in other
+/// processes (which poll it) get it too. This process cannot tell whether
+/// anyone else is waiting, so the pause is paid whether or not anyone is:
+/// a writer appending back to back, even a single thread in a tight loop,
+/// loses about 4 to 6 ms in every 50 ms (roughly 10%).
+const PASS_ON_BUDGET: Duration = Duration::from_millis(50);
+
+/// One chain's turn in this process, and how this process has been passing
+/// its OS lock on.
+struct PathTurn {
+    turn: FairTurn,
+    /// Had only by whoever has `turn`.
+    passing: Mutex<Passing>,
+}
+
+#[derive(Default)]
+struct Passing {
+    /// When this process last let go of the OS lock.
+    released: Option<Instant>,
+    /// Since when it has been passing it straight on, if it has.
+    since: Option<Instant>,
+}
+
+impl PathTurn {
+    fn passing(&self) -> MutexGuard<'_, Passing> {
+        self.passing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Writers of one chain in this process take their turn here first, in the
+/// order they came, so the OS lock is contended by one thread per process
+/// and no thread starves waiting for it. One turn per chain path, made once
+/// and kept for the process's life.
+fn process_turn(lock_path: &Path) -> &'static PathTurn {
+    type Turns = Mutex<std::collections::HashMap<PathBuf, &'static PathTurn>>;
     static TURNS: std::sync::OnceLock<Turns> = std::sync::OnceLock::new();
     let turns = TURNS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     let mut turns = turns
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    turns
-        .entry(lock_path.to_path_buf())
-        .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
+    turns.entry(lock_path.to_path_buf()).or_insert_with(|| {
+        Box::leak(Box::new(PathTurn {
+            turn: FairTurn::new(),
+            passing: Mutex::new(Passing::default()),
+        }))
+    })
+}
+
+/// How many wait for the turn at `lock_path` in this process.
+#[cfg(test)]
+pub(crate) fn waiting_for_turn(lock_path: &Path) -> usize {
+    process_turn(lock_path).turn.waiting()
 }
 
 /// The chain's lock: this process's turn, then the file's OS lock, waiting
 /// up to [`LOCK_WAIT`] for both together (so a writer queued behind others in
-/// this process can get [`ChainError::Busy`] too); released when dropped, including
+/// this process can get [`ChainError::Busy`] too, but only once its own wait
+/// is over: the turn is served in order); released when dropped, including
 /// when the process dies. On Windows the lock file is open to nobody who
 /// would delete or rename it meanwhile, so no other lock file can take its
 /// name while it is held.
 struct Held {
     file: File,
-    _turn: MutexGuard<'static, ()>,
+    path_turn: &'static PathTurn,
+    _turn: Turn<'static>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // The OS lock goes with `file`, just after this and before the turn
+        // is given back.
+        self.path_turn.passing().released = Some(Instant::now());
+    }
 }
 
 fn lock(lock_path: &Path) -> Result<Held, ChainError> {
@@ -842,19 +986,48 @@ fn lock(lock_path: &Path) -> Result<Held, ChainError> {
 
 /// [`lock`], giving up with [`ChainError::Busy`] at `deadline`.
 fn lock_until(lock_path: &Path, deadline: Instant) -> Result<Held, ChainError> {
-    let turns = process_turn(lock_path);
-    let turn = loop {
-        match turns.try_lock() {
-            Ok(turn) => break turn,
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            Err(std::sync::TryLockError::WouldBlock) => return Err(ChainError::Busy),
-        }
+    let path_turn = process_turn(lock_path);
+    let turn = path_turn.turn.take(deadline)?;
+    // The OS lock is not served in order: a writer here that takes it the
+    // moment the last one let go wins against writers in other processes,
+    // which poll it. So after passing it straight on for a while, this
+    // process leaves it free for longer than they sleep between tries,
+    // also when nobody else is waiting (see PASS_ON_BUDGET).
+    let passed_on = {
+        let passing = path_turn.passing();
+        passing.released.is_some_and(|at| at.elapsed() < HANDOFF)
+            && passing
+                .since
+                .is_some_and(|since| since.elapsed() >= PASS_ON_BUDGET)
     };
+    if passed_on {
+        let pause = Duration::from_millis(POLL_MAX_MS + 1 + jitter_ms(2));
+        std::thread::sleep(pause.min(deadline.saturating_duration_since(Instant::now())));
+    }
     let file = os_lock(lock_path, deadline)?;
-    Ok(Held { file, _turn: turn })
+    {
+        let mut passing = path_turn.passing();
+        let straight_on = !passed_on && passing.released.is_some_and(|at| at.elapsed() < HANDOFF);
+        if !straight_on {
+            passing.since = Some(Instant::now());
+        }
+    }
+    Ok(Held {
+        file,
+        path_turn,
+        _turn: turn,
+    })
+}
+
+/// The longest sleep between tries of the OS lock, in ms.
+const POLL_MAX_MS: u64 = 3;
+
+/// A number of ms from 0 to `most`, different from call to call, so that
+/// writers in several processes do not try in step.
+fn jitter_ms(most: u64) -> u64 {
+    use std::hash::BuildHasher;
+    let random = std::collections::hash_map::RandomState::new().hash_one(Instant::now());
+    random % (most + 1)
 }
 
 fn os_lock(lock_path: &Path, deadline: Instant) -> Result<File, ChainError> {
@@ -872,7 +1045,10 @@ fn os_lock(lock_path: &Path, deadline: Instant) -> Result<File, ChainError> {
         match fs4::FileExt::try_lock(&file) {
             Ok(()) => return Ok(file),
             Err(fs4::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(2));
+                // 1 to POLL_MAX_MS ms: as often as before on average, but
+                // not in step with another process's writer.
+                let pause = Duration::from_millis(1 + jitter_ms(POLL_MAX_MS - 1));
+                std::thread::sleep(pause.min(deadline.saturating_duration_since(Instant::now())));
             }
             Err(fs4::TryLockError::WouldBlock) => return Err(ChainError::Busy),
             Err(fs4::TryLockError::Error(error)) => return Err(io_error("lock the chain", error)),
@@ -1332,6 +1508,7 @@ impl ChainWriter {
             lock_path: lock_path_of(&path),
             path,
             log: log.to_owned(),
+            entry: FairTurn::new(),
             cursor: Mutex::new(Cursor::empty()),
             anchorer: RwLock::new(Arc::new(LocalMarker)),
             late: Mutex::new(None),
@@ -1359,9 +1536,14 @@ impl ChainWriter {
 
     /// The cursor and the chain's lock, waiting for both together at most
     /// [`LOCK_WAIT`], so that every thread sharing this writer gives up with
-    /// [`ChainError::Busy`] after about that long.
+    /// [`ChainError::Busy`] after about that long, and none before its own
+    /// wait is over: they line up at the writer's entry first, so only the
+    /// first in line tries the cursor (which only the short [`Self::cursor`]
+    /// takes otherwise). The order is entry, cursor, this process's turn, OS
+    /// lock; the entry is let go once the cursor is had.
     fn cursor_and_lock(&self) -> Result<(MutexGuard<'_, Cursor>, Held), ChainError> {
         let deadline = Instant::now() + LOCK_WAIT;
+        let entry = self.entry.take(deadline)?;
         let cursor = loop {
             match self.cursor.try_lock() {
                 Ok(cursor) => break cursor,
@@ -1377,6 +1559,7 @@ impl ChainWriter {
                 Err(std::sync::TryLockError::WouldBlock) => return Err(ChainError::Busy),
             }
         };
+        drop(entry);
         let lock = lock_until(&self.lock_path, deadline)?;
         Ok((cursor, lock))
     }

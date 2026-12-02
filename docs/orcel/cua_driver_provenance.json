@@ -12,7 +12,7 @@
     "notice_path": "docs/orcel/notices/cua-MIT.txt",
     "authorization": "docs/orcel/grants/2026-10-18-founder-attestation.md"
   },
-  "verification": "scripts/check-vendored-cua.mjs rebuilds each crate's git tree from the committed files, substituting the upstream blob for every path listed in patched_files (each of which must still be its recorded patched_blob_sha, #355), and requires the result to equal tree_sha. Run: node scripts/check-vendored-cua.mjs XP-08: each fixtures entry is rebuilt the same way, without its orcel_files and with removed_files put back as their upstream blobs.",
+  "verification": "scripts/check-vendored-cua.mjs rebuilds each crate's git tree from the committed files, substituting the upstream blob for every path listed in patched_files (each of which must still be its recorded patched_blob_sha, #355), and requires the result to equal tree_sha. Run: node scripts/check-vendored-cua.mjs XP-08: each fixtures entry is rebuilt the same way, without its orcel_files, with removed_files put back as their upstream blobs and with patched_files substituted by their upstream blob (each of which must still be its recorded patched_blob_sha).",
   "patch_queue": "apps/orcel-native-host/third_party/cua-driver/PATCHES.md",
   "crates": [
     {
@@ -434,6 +434,15 @@
         "LICENSE.md",
         "ORCEL.md",
         "orcel-stage.sh"
+      ],
+      "patched_files": [
+        {
+          "path": "apps/cross-platform/electron/package-lock.json",
+          "upstream_blob_sha": "24db1b58e94b9151813641fc5871369efaf3263a",
+          "patched_blob_sha": "e02579ee5eb8055f072dab7ef6d0fe9fe513b155",
+          "upstream_mode": "100644",
+          "reason": "cross-spawn 7.0.6 to 7.1.2 (GHSA-ghv9-86vm-4v8m); version, resolved and integrity of the one cross-spawn entry only"
+        }
       ],
       "removed_files": [
         {
