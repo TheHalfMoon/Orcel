@@ -226,7 +226,7 @@ jobs:
           # The three-second rule: install and remove the low-level input
           # hooks once on the runner (observe only; nothing is injected).
           ORCEL_TAKEOVER_HOOK_TEST: ${{ runner.os == 'Windows' && '1' || '' }}
-          # One zero-distance relative mouse move on the idle runner: the
+          # One mouse move to the pointer's own position on the idle runner: the
           # hook must count it as Orcel's own (its liveness canary), never
           # as the person's.
           ORCEL_TAKEOVER_INJECT_LIVE: ${{ runner.os == 'Windows' && '1' || '' }}

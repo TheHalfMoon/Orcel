@@ -70,13 +70,14 @@ func TestPersonInputHookInstallsAndStops(t *testing.T) {
 	again.stop()
 }
 
-// Gated: injects one zero-distance relative mouse move, which moves nothing
-// on screen, and requires the hook to count it as Orcel's own (the liveness
-// canary rises) and not as the person's. Run only on an idle session with
+// Gated: injects one absolute mouse move to where the pointer already is
+// (Windows drops a zero-distance relative move before the hook), and
+// requires the hook to count it as Orcel's own (the liveness canary rises)
+// and not as the person's. Run only on an idle session with
 // ORCEL_TAKEOVER_INJECT_LIVE=1; it never runs by default.
 func TestOrcelsMarkedInjectionIsNotThePersonsLive(t *testing.T) {
 	if os.Getenv("ORCEL_TAKEOVER_INJECT_LIVE") != "1" {
-		t.Skip("set ORCEL_TAKEOVER_INJECT_LIVE=1 on an idle session to inject one zero-distance mouse move")
+		t.Skip("set ORCEL_TAKEOVER_INJECT_LIVE=1 on an idle session to inject one mouse move to the pointer's own position")
 	}
 	if err := requireInteractiveStation(); err != nil {
 		t.Fatalf("no interactive window station: %v", err)
@@ -91,7 +92,13 @@ func TestOrcelsMarkedInjectionIsNotThePersonsLive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := sendInputs([]tagINPUT{mouseEvent(mouseeventfMove, 0, 0, 0)}); err != nil {
+	var point struct{ X, Y int32 }
+	if ok, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&point))); ok == 0 {
+		t.Fatal("GetCursorPos failed")
+	}
+	nx, ny := virtualScreenNormalizedPoint(int(point.X), int(point.Y))
+	move := mouseEvent(mouseeventfMove|mouseeventfAbsolute|mouseeventfVirtualDesk, nx, ny, 0)
+	if err := sendInputs([]tagINPUT{move}); err != nil {
 		t.Fatalf("inject: %v", err)
 	}
 	time.Sleep(100 * time.Millisecond)
