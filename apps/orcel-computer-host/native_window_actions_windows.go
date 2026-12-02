@@ -69,11 +69,17 @@ func nativeWindowAction(req hostRequest) hostResponse {
 		return failure(req.ID, "target_stale", err.Error())
 	}
 	hwnd := windows.HWND(uintptr(req.HWND))
+	g := held.guard
+	// One more look for the person right before the action, as raw input
+	// does before each send.
+	if err := g.check(); err != nil {
+		return heldFailure(req, g, err, userActiveCode)
+	}
 
 	switch req.WindowAction {
 	case "focus":
-		if err := focusBoundWindow(hwnd); err != nil {
-			return failure(req.ID, "cancelled", err.Error())
+		if err := focusHeld(g, hwnd); err != nil {
+			return heldFailure(req, g, err, "cancelled")
 		}
 	case "minimize":
 		showWindowLifecycle(hwnd, swMinimize)
@@ -104,10 +110,10 @@ func nativeWindowAction(req hostRequest) hostResponse {
 		return failure(req.ID, "capability_denied", "window action is not mapped")
 	}
 
-	if err := held.guard.check(); err != nil && req.WindowAction == "focus" {
-		// Focus acquisition may itself race with human input. Report it
-		// instead of silently continuing into a broader follow-on action.
-		return failure(req.ID, userActiveCode, err.Error())
+	if err := g.check(); err != nil && req.WindowAction == "focus" {
+		// Focus acquisition may itself race with human input. The focus
+		// already moved, so this is outcome_unknown, never user_active.
+		return heldFailure(req, g, err, "cancelled")
 	}
 	resp := success(req.ID)
 	resp.Action = &actionFact{State: "completed", Action: "window_" + req.WindowAction}

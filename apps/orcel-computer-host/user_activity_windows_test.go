@@ -32,13 +32,21 @@ func TestKeyboardEventCarriesTheMarkerInKeybdInputLayout(t *testing.T) {
 	if orcelInputMarker == 0 {
 		t.Fatal("no marker: every injected event would count as the person's")
 	}
+	if uint32(orcelInputMarker)&touchPenSignatureMask == touchPenSignature {
+		t.Fatalf("the marker %#x carries the touch and pen signature", orcelInputMarker)
+	}
 }
 
 // The hook installs without elevation, reports itself running, and stops.
 // It only observes: it sends nothing and passes every event on unchanged.
+// Gated so it never installs hooks on a developer PC by default; CI sets
+// ORCEL_TAKEOVER_HOOK_TEST=1 on Windows.
 func TestPersonInputHookInstallsAndStops(t *testing.T) {
+	if os.Getenv("ORCEL_TAKEOVER_HOOK_TEST") != "1" {
+		t.Skip("set ORCEL_TAKEOVER_HOOK_TEST=1 to install and remove the low-level input hooks")
+	}
 	if err := requireInteractiveStation(); err != nil {
-		t.Skipf("no interactive window station: %v", err)
+		t.Fatalf("no interactive window station: %v", err)
 	}
 	hook, err := startPersonInputHook()
 	if err != nil {

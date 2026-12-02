@@ -105,6 +105,13 @@ func TestQuietRemainingIsHeldAt2999AndReleasedAt3000(t *testing.T) {
 	if got := quietRemainingMS(100, ^uint32(0)-899); got != userQuietMS-1_000 {
 		t.Fatalf("across the wrap: remaining=%d", got)
 	}
+	// A last input later than now cannot be measured: the whole period.
+	if got := quietRemainingMS(10_000, 10_001); got != userQuietMS {
+		t.Fatalf("a future tick: remaining=%d want %d", got, userQuietMS)
+	}
+	if got := quietRemainingMS(5, ^uint32(0)-5+20); got != userQuietMS {
+		t.Fatalf("a future tick across the wrap: remaining=%d", got)
+	}
 	// Every new input restarts the period from itself.
 	if got := quietRemainingMS(13_999, 12_000); got != 1_001 {
 		t.Fatalf("after a newer input: remaining=%d", got)
@@ -297,6 +304,36 @@ func TestGuardLetsOrcelsOwnEventsThroughAndStopsAtThePerson(t *testing.T) {
 	world.last = world.now - 10
 	if err := guard.deliver(world.inject); !isUserActive(err) {
 		t.Fatalf("a foreign tick was accepted: %v", err)
+	}
+}
+
+func TestMarkerNeverCarriesTheTouchAndPenSignature(t *testing.T) {
+	for _, raw := range []uint64{0, 1, 0xFF515700, 0xFF5157FF, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0x80000000, 0x12345678FF515742} {
+		marker := markerFromRandom(raw)
+		if marker == 0 {
+			t.Fatalf("raw %#x gave a zero marker", raw)
+		}
+		if uint32(marker)&touchPenSignatureMask == touchPenSignature {
+			t.Fatalf("raw %#x gave the touch and pen signature %#x", raw, marker)
+		}
+	}
+}
+
+func TestStopAfterAFocusChangeIsNeverUserActive(t *testing.T) {
+	world := &fakeWorld{now: 10_000, last: 1_000}
+	guard, _ := newInputGuard(world, world, 1_000)
+	if guard.hasChanged() {
+		t.Fatal("a fresh guard reports a change")
+	}
+	guard.markChanged()
+	if !guard.hasChanged() {
+		t.Fatal("a focus change was not recorded")
+	}
+	world = &fakeWorld{now: 10_000, last: 1_000}
+	guard, _ = newInputGuard(world, world, 1_000)
+	_ = guard.deliver(world.inject)
+	if !guard.hasChanged() {
+		t.Fatal("an injection was not a change")
 	}
 }
 

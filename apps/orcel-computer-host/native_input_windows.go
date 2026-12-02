@@ -224,17 +224,22 @@ func (h *heldAction) end() *ownInputRecord {
 	return record
 }
 
-// heldFailure turns a delivery error into the response: a hold before
-// anything was sent is user_active, and one after Orcel's own events
-// reached the window is outcome_unknown, since the action is part done.
-func heldFailure(req hostRequest, g *inputGuard, err error, sentCode string) hostResponse {
+// heldFailure turns an error into the response. user_active always means
+// nothing changed: a hold once Orcel has moved the focus or sent an event
+// is outcome_unknown, since the action is part done, and so is a focus
+// failure after the focus already moved.
+func heldFailure(req hostRequest, g *inputGuard, err error, code string) hostResponse {
+	changed := g != nil && g.hasChanged()
 	if isUserActive(err) {
-		if g == nil || g.calls == 0 {
+		if !changed {
 			return failure(req.ID, userActiveCode, err.Error())
 		}
-		return failure(req.ID, "outcome_unknown", "the person took over part way through the input, so the rest was not sent; observe the window again and do not repeat it ("+err.Error()+")")
+		return failure(req.ID, "outcome_unknown", "the person took over part way through the action, after Orcel had already moved the focus or sent input, so the rest was not sent; observe the window again and do not repeat it ("+err.Error()+")")
 	}
-	return failure(req.ID, sentCode, err.Error())
+	if changed && code == "cancelled" {
+		return failure(req.ID, "outcome_unknown", "the focus moved but the action did not complete; observe the window again and do not repeat it ("+err.Error()+")")
+	}
+	return failure(req.ID, code, err.Error())
 }
 
 func nativeCursorPosition(req hostRequest) hostResponse {
@@ -270,23 +275,39 @@ func windowRelativePoint(rect windowRect, x, y int) (int, int, error) {
 	return int(rect.Left) + x, int(rect.Top) + y, nil
 }
 
-func focusBoundWindow(hwnd windows.HWND) error {
+// focusBoundWindow brings the exact window to the foreground. changed
+// reports whether it asked Windows to move the focus at all: once it has,
+// the person's screen is no longer as it was.
+func focusBoundWindow(hwnd windows.HWND) (changed bool, err error) {
 	current, _, _ := procGetForegroundWindow.Call()
 	if windows.HWND(current) == hwnd {
-		return nil
+		return false, nil
 	}
 	ok, _, _ := procSetForegroundWindow.Call(uintptr(hwnd))
 	if ok == 0 {
-		return errors.New("target window could not be brought to the foreground")
+		return false, errors.New("target window could not be brought to the foreground")
 	}
 	for attempt := 0; attempt < 10; attempt++ {
 		sleepMs(20)
 		current, _, _ = procGetForegroundWindow.Call()
 		if windows.HWND(current) == hwnd {
-			return nil
+			return true, nil
 		}
 	}
-	return errors.New("foreground focus did not bind to the exact target window")
+	return true, errors.New("foreground focus did not bind to the exact target window")
+}
+
+// focusHeld moves the focus only at a guarded boundary, and records on the
+// guard that the focus moved, so a later stop is reported as a change.
+func focusHeld(g *inputGuard, hwnd windows.HWND) error {
+	if err := g.check(); err != nil {
+		return err
+	}
+	changed, err := focusBoundWindow(hwnd)
+	if changed {
+		g.markChanged()
+	}
+	return err
 }
 
 func realMouseMove(g *inputGuard, x, y int) error {
@@ -606,8 +627,8 @@ func deliverRawInput(req hostRequest, rect windowRect, g *inputGuard) hostRespon
 		if err != nil {
 			return failure(req.ID, "invalid_request", err.Error())
 		}
-		if err := focusBoundWindow(hwnd); err != nil {
-			return failure(req.ID, "cancelled", err.Error())
+		if err := focusHeld(g, hwnd); err != nil {
+			return heldFailure(req, g, err, "cancelled")
 		}
 		if err := realMouseMove(g, x, y); err != nil {
 			return heldFailure(req, g, err, "outcome_unknown")
@@ -624,8 +645,8 @@ func deliverRawInput(req hostRequest, rect windowRect, g *inputGuard) hostRespon
 		if err != nil {
 			return failure(req.ID, "invalid_request", err.Error())
 		}
-		if err := focusBoundWindow(hwnd); err != nil {
-			return failure(req.ID, "cancelled", err.Error())
+		if err := focusHeld(g, hwnd); err != nil {
+			return heldFailure(req, g, err, "cancelled")
 		}
 		if err := realMouseDragButton(g, x, y, toX, toY, "left"); err != nil {
 			return heldFailure(req, g, err, "outcome_unknown")
@@ -635,8 +656,8 @@ func deliverRawInput(req hostRequest, rect windowRect, g *inputGuard) hostRespon
 		if err != nil {
 			return failure(req.ID, "invalid_request", err.Error())
 		}
-		if err := focusBoundWindow(hwnd); err != nil {
-			return failure(req.ID, "cancelled", err.Error())
+		if err := focusHeld(g, hwnd); err != nil {
+			return heldFailure(req, g, err, "cancelled")
 		}
 		if err := realMouseMove(g, x, y); err != nil {
 			return heldFailure(req, g, err, "outcome_unknown")
@@ -645,16 +666,13 @@ func deliverRawInput(req hostRequest, rect windowRect, g *inputGuard) hostRespon
 			return heldFailure(req, g, err, "outcome_unknown")
 		}
 	case "input_type_text":
-		if err := focusBoundWindow(hwnd); err != nil {
-			return failure(req.ID, "cancelled", err.Error())
+		if err := focusHeld(g, hwnd); err != nil {
+			return heldFailure(req, g, err, "cancelled")
 		}
 		if err := realTypeText(g, req.Text); err != nil {
 			return heldFailure(req, g, err, "outcome_unknown")
 		}
 	case "input_key", "input_hotkey":
-		if err := focusBoundWindow(hwnd); err != nil {
-			return failure(req.ID, "cancelled", err.Error())
-		}
 		modifiers, vk, err := realKeyForName(req.Key)
 		if err != nil {
 			return failure(req.ID, "invalid_request", err.Error())
@@ -664,6 +682,9 @@ func deliverRawInput(req hostRequest, rect windowRect, g *inputGuard) hostRespon
 		}
 		if req.Op == "input_hotkey" && len(modifiers) == 0 {
 			return failure(req.ID, "invalid_request", "input_hotkey requires at least one modifier")
+		}
+		if err := focusHeld(g, hwnd); err != nil {
+			return heldFailure(req, g, err, "cancelled")
 		}
 		if err := realKeyChord(g, modifiers, vk); err != nil {
 			return heldFailure(req, g, err, "outcome_unknown")

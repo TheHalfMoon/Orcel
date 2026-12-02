@@ -110,6 +110,25 @@ func isUserActive(err error) bool {
 	return errors.As(err, &held)
 }
 
+// touchPenSignatureMask and touchPenSignature are the dwExtraInfo pattern
+// Windows gives mouse messages synthesized from touch and pen input
+// (MI_WP_SIGNATURE). Orcel's marker never matches it.
+const (
+	touchPenSignatureMask uint32 = 0xFFFFFF00
+	touchPenSignature     uint32 = 0xFF515700
+)
+
+// markerFromRandom makes Orcel's dwExtraInfo marker from random bits: never
+// zero, and with bit 31 of its low 32 bits clear, so it can never carry the
+// touch and pen signature.
+func markerFromRandom(raw uint64) uintptr {
+	value := uintptr(raw) &^ uintptr(0x80000000)
+	if value == 0 {
+		value = 1
+	}
+	return value
+}
+
 // isPersonEvent classifies one event the low-level hook saw. Only an event
 // injected with Orcel's own marker is Orcel's. Hardware input, and input
 // another program injected, are the person's.
@@ -128,9 +147,13 @@ func userLastInput(live uint32, record *ownInputRecord) uint32 {
 }
 
 // quietRemainingMS is how much longer the person must stay idle. now and
-// userLast are on the same wrapping millisecond clock; the last-input tick is
-// read before now, so the unsigned difference is the idle time.
+// userLast are on the same wrapping millisecond clock. A last input later
+// than now cannot be measured and holds the whole period, as in the native
+// host (a tick more than 24.8 days old reads the same way, and is held).
 func quietRemainingMS(now, userLast uint32) uint32 {
+	if int32(now-userLast) < 0 {
+		return userQuietMS
+	}
 	idle := now - userLast
 	if idle >= userQuietMS {
 		return 0
@@ -201,11 +224,21 @@ type inputGuard struct {
 	baseline uint32
 	// lastStart and lastEnd bound Orcel's previous delivery call.
 	lastStart, lastEnd uint32
-	// calls counts the delivery calls made; held is set once the person
-	// was seen, and nothing more is sent after it.
-	calls int
-	held  bool
+	// calls counts the delivery calls made; changed is set once Orcel
+	// moved the focus; held is set once the person was seen, and nothing
+	// more is sent after it.
+	calls   int
+	changed bool
+	held    bool
 }
+
+// markChanged records that Orcel changed the person's screen (it moved the
+// focus) without an injection call.
+func (g *inputGuard) markChanged() { g.changed = true }
+
+// hasChanged reports whether this action changed anything yet: a stop after
+// that is outcome_unknown, never user_active.
+func (g *inputGuard) hasChanged() bool { return g.calls > 0 || g.changed }
 
 func newInputGuard(clock activityClock, detector realInputDetector, baseline uint32) (*inputGuard, error) {
 	seen, running := detector.realInputSeen()

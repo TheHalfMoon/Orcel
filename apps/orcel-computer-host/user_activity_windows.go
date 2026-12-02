@@ -57,11 +57,7 @@ var orcelInputMarker = func() uintptr {
 		// (isPersonEvent), which only holds more.
 		return 0
 	}
-	value := uintptr(binary.LittleEndian.Uint64(raw[:]))
-	if value == 0 {
-		value = 1
-	}
-	return value
+	return markerFromRandom(binary.LittleEndian.Uint64(raw[:]))
 }()
 
 // The hook reads only an event's flags (injected or not) and dwExtraInfo

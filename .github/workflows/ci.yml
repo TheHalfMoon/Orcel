@@ -223,6 +223,9 @@ jobs:
         env:
           ORCEL_W201_NATIVE_TESTS: ${{ runner.os == 'Windows' && '1' || '' }}
           ORCEL_W201_SEMANTIC_ACTIONS: ${{ runner.os == 'Windows' && '1' || '' }}
+          # The three-second rule: install and remove the low-level input
+          # hooks once on the runner (observe only; nothing is injected).
+          ORCEL_TAKEOVER_HOOK_TEST: ${{ runner.os == 'Windows' && '1' || '' }}
         run: |
           set -euo pipefail
           cd apps/orcel-computer-host
@@ -239,6 +242,7 @@ jobs:
           grep -q -- "--- PASS: TestStaleSnapshotTargetIsRefusedBeforeDispatch" "$RUNNER_TEMP/go-host.log"
           if [ "$RUNNER_OS" = "Windows" ]; then
             grep -q -- "--- PASS: TestW201RefTreeAgainstDisposableWindow" "$RUNNER_TEMP/go-host.log"
+            grep -q -- "--- PASS: TestPersonInputHookInstallsAndStops" "$RUNNER_TEMP/go-host.log"
           fi
       # XP-08 (follow-up from the #348 judge): the Rust adapter's /2
       # negotiation test against the freshly built Go host, not a script. The
