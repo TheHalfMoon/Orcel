@@ -20,7 +20,8 @@ derive from it, not from the private plan. Where a requirement has no public sou
   Engineering may finish rows early; it may not add rows.
 - **Evidence or "not verified".** A status needs a merged PR, a CI run or job, or a named test. Anything
   else says "not verified".
-- **Statuses:** qualified (merged, exact-head CI, independent review, no open work in scope);
+- **Statuses:** qualified (merged, exact-head CI, independent review, no open work in scope; a known
+  limitation outside the acceptance may be recorded, and then the row is classed nonblocking);
   implemented-not-qualified (merged, but a founder run, a real client or a qualification step is
   missing); incomplete (part of the capability is not built); not-started.
 - **Classifications:** release-blocking defect (a known defect that must be fixed, or accepted in writing
@@ -76,7 +77,7 @@ progress for other jobs).
 | W-8 | Human takeover | A person can stop, take over and get authority back at any time (`COMPLETION_LEDGER.md:56`) | incomplete | Stop desktop control, `revoke all` #702, #710; grant and revoke race #701; `task.stop` #640; lease jobs end on revoke, Stop, lock and sign-out #823, #826; browser takeover OB-06 #817 | Pause and resume are not built (`COMPLETION_LEDGER.md:56`); Stop through the installed service ending an in-flight worker is UNVERIFIED (founder run); whether the Hello prompt comes to the front on `revoke all` is unchecked; the 3 s rule on the desktop (W-9) | mandatory incomplete |
 | W-9 | Manual input pauses conflicting agent input for at least 3 s (founder rule) | "Human input on an agent-owned page pauses that resource, waits 3000 ms after the last human event" (`.specgrain/specs/SG-000135.json:158`; `prep/SG-000135_ORCEL_BROWSER.md:24`) | incomplete | **Browser, enforced:** `QUIET_MS = 3_000` (`crates/orcel-browser-session/src/machine.rs:54`); orceld reads the OS's last input while the session's window is in front (`crates/orceld/src/human_input.rs:12-20`) and holds every page of the session, each input restarting the 3000 ms (`crates/orceld/src/takeover_gate.rs:44-52`). Tests: `a_human_on_the_page_refuses_reads_and_writes_as_human_takeover` (`takeover_gate.rs:792`), `after_the_quiet_the_page_must_be_observed_before_a_write` (`:809`), `ob06_every_input_restarts_the_quiet_period` (`:1576`), held at 2999 ms and released at 3000 ms (`prep/OB06_HUMAN_TAKEOVER.md:124`); B1 `tests/transitions.rs` | **Desktop, not met.** Windows desktop input is cancelled if any human input happened after the approval (`apps/orcel-computer-host/native_input_windows.go:158-167`), and the macOS and Linux native host waits only 250 ms of quiet (`apps/orcel-native-host/src/input.rs:82`). Neither holds the agent for 3 s after a person's input. Browser: no real input in any test (the founder's G run is pending, `prep/OB06_HUMAN_TAKEOVER.md:140`); Shadow sessions have no input source by design | mandatory incomplete |
 | W-10 | Audit and execution evidence | A hash-chained audit record before every dispatch, service anchors, evidence receipts per browser action (`COMPLETION_LEDGER.md:79`; `RELEASE_READINESS.md:90`) | implemented-not-qualified | WP1-03 #813; receipts #818; held-anchor fixes #853, #857; one-swap reset #874; follow-ups #878; `orceld audit-verify` | Anchors need the installed service (founder); OB-05 has had no live browser run (`COMPLETION_LEDGER.md:54`); the fair-writer starvation (D-4, PR #880 open) and the unbounded oplock wait (D-2) | release-blocking defect |
-| W-11 | Crash recovery | Interrupted work is journaled, reconciled and never re-dispatched (`COMPLETION_LEDGER.md:57`) | qualified | SG-000120 #456 to #464; #639; #720; #630 (orceld killed during an Agent run) | No CI run shows the app a real interrupted report (`COMPLETION_LEDGER.md:57`) | nonblocking |
+| W-11 | Crash recovery | Interrupted work is journaled, reconciled and never re-dispatched (`COMPLETION_LEDGER.md:57`) | qualified | SG-000120 #456 to #464; #639; #720; #630 (orceld killed during an Agent run) | None in scope (`COMPLETION_LEDGER.md:57`). Known limitation, outside the acceptance: no CI run shows the app a real interrupted report | nonblocking |
 | W-12 | Install and uninstall | Verified install, update, rollback and uninstall of Orcel and of the authority service (`COMPLETION_LEDGER.md:66`, `:77`) | implemented-not-qualified | Release qualification on Windows CI (`RELEASE_READINESS.md:101`, main CI 40672122647; again in run 46764355996); #654, #659, #661, #665; authority install E2E (W-2) | A founder-present install, upgrade and uninstall journey on a disposable machine (`COMPLETION_LEDGER.md:66`); the filesystem race residuals must be decided again before any release build (`RELEASE_READINESS.md:139`); signing is a founder decision (`RELEASE_READINESS.md:137`) | mandatory incomplete |
 | W-13 | A published, verifiable release | A `v*` tag, a draft built by `release.yml`, approved in the `release` environment, then published (`COMPLETION_LEDGER.md:69`; `RELEASE_READINESS.md:144`) | not-started | The workflow exists and is separated (#673, `COMPLETION_LEDGER.md:69`); no Orcel tag or draft exists (section 1) | The version decision (F-1); everything above; the founder's approval in the `release` environment and the publish (F-9) | mandatory incomplete |
 
@@ -95,10 +96,10 @@ Control Room ships in Windows Foundation is not decided in any public file.
 
 | Scope item | Source | Already done | Left |
 |---|---|---|---|
-| Four engines under one Session Broker and one authorization system | `prep/SG-000135_ORCEL_BROWSER.md:16-17` (BrowserOS chassis; browser-harness, browser-use, agent-browser, Stagehand and Obscura as engines or adapters) | Chromium-family engines through the worker (Edge, Chrome, Chromium; A10 qualifications #771, #819, #863); W2-03 Stagehand outline and extract, inert (#797) | Which four engines is not named in any public file: **not determined**, founder to confirm. Obscura is not vendored yet (WPB-02, `prep/UNIFIED_INTEGRATION_SPEC.md:913`); agent-browser parity WPB-03 (`:914`); OB-10 BrowserOS packaging and import not started (`RELEASE_READINESS.md:117`) |
+| Four engines under one Session Broker and one authorization system | The founder's directive of 2026-11-17 (`.specgrain/specs/SG-000135.json:76`; `prep/SG-000135_ORCEL_BROWSER.md:16-17`). The engine map in PR #882 (open) reads it as the BrowserOS chassis plus four engines: Browser Harness with browser-use, agent-browser, Stagehand and Obscura. That grouping is the engineering reading; the founder is to confirm it (F-12) | Chromium-family engines through the worker (Edge, Chrome, Chromium; A10 qualifications #771, #819, #863); W2-03 Stagehand outline and extract, inert (#797) | The founder's confirmation of the grouping. Obscura is not vendored yet (WPB-02, `prep/UNIFIED_INTEGRATION_SPEC.md:913`); agent-browser parity WPB-03 (`:914`); OB-10 BrowserOS packaging and import not started (`RELEASE_READINESS.md:117`) |
 | Adaptive routing | WPB-01 engine abstraction, engine reported per task, fallback never silent; WPB-04 "Obscura preferred where qualified per capability, Chromium otherwise" (`prep/UNIFIED_INTEGRATION_SPEC.md:78-79`, `:912`, `:915`) | Nothing merged | All of WPB-01 and WPB-04 |
 | Parallel sessions | OB-01 concurrent sessions with per-task budgets (`prep/SG-000135_ORCEL_BROWSER.md:29`, `:59`) | Broker with a session map, budgets and emergency stop #803 (scripted consent) | `browser_structured` has no budgets or receipts (`COMPLETION_LEDGER.md:54`); founder runs |
-| Shadow mode | OB-04, SH-2 (`.specgrain/specs/SG-000135.json:297`) | #807, #842 under scripted consent | OB-04's Shadow run with human input (founder); a Shadow session cannot sign in (`COMPLETION_LEDGER.md:54`) |
+| Shadow mode | OB-04 (`.specgrain/specs/SG-000135.json:297`) and SH-2 (`:226`) | #807, #842 under scripted consent | OB-04's Shadow run with human input (founder); a Shadow session cannot sign in (`COMPLETION_LEDGER.md:54`) |
 | Advanced computer use | `prep/UNIFIED_INTEGRATION_SPEC.md:904-906` (executors and indicator) and W2-01/W2-02 transplants (`COMPLETION_LEDGER.md:81`) | W2-01 HCU semantic refs and W2-02 Agent S planner, inert (#795, #798) | orceld refuses `view: "ref_tree"` until a grain amendment; W2-02 is in no shipped entry point (`COMPLETION_LEDGER.md:81`). Which further items "advanced" covers is **not determined** in a public file |
 
 ### macOS [v0.3.0]: M2 to M5
@@ -281,6 +282,8 @@ and a second copy here would not be. Take them from `prep/SG132_INSTALL_RUNBOOK.
   duplication into a real orceld, Stop ending an in-flight worker, job UI limits on a service-made job, a
   desktop outcome in the service's audit, audit anchors) and the `fc_*` tools through a real MCP client
   with a lease granted to its reference (`prep/SG132_SLICE9.md` section 6), each as that file describes.
+  Skip the Git steps until scoped Git is restored: Git has been off since #851 and every Git tool refuses
+  (`COMPLETION_LEDGER.md:41`).
 - **Security:** a granted lease is live authority; use a disposable workspace folder, and revoke at the
   end.
 - **Expected verification:** each row's expected result in its prep file; `orceld audit-verify` intact
@@ -384,12 +387,15 @@ and a second copy here would not be. Take them from `prep/SG132_INSTALL_RUNBOOK.
 
 ### F-11. A real Mac run
 
+Blocks: the whole macOS release [v0.3.0, proposed tag `v0.4.0`]; nothing in Windows Foundation.
+
 - **Why the owner:** Touch ID, TCC grants and Gatekeeper need a person on the Mac
   (`COMPLETION_LEDGER.md:67`; `prep/MACOS_M0_READINESS.md:252`).
 - **Prerequisites:** the MacBook Pro on macOS 15 or later; F-10 answered (for the Gatekeeper item);
   Xcode command line tools, Rust and Node as the repository pins them.
 - **Steps:** build from the reviewed commit on the Mac, which is not quarantined
-  (`MACOS_M0_READINESS.md:178`), with the commands in `distribution/macos/package-dev.sh:13-19`:
+  (`MACOS_M0_READINESS.md:178`). The deployment target is set as CI sets it (`.github/workflows/ci.yml:53`;
+  `MACOS_M0_READINESS.md:124`); the build and package commands are from `distribution/macos/package-dev.sh:13-19`:
   ```bash
   export MACOSX_DEPLOYMENT_TARGET=15.0
   cargo build --release --locked -p orceld -p orcel-lifecycle
@@ -411,6 +417,9 @@ and a second copy here would not be. Take them from `prep/SG132_INSTALL_RUNBOOK.
 
 ### F-12. Other decisions the docs name
 
+Blocks: none of these blocks Windows Foundation, except the last two rows (the Control Room, if it ships
+in Windows Foundation, and W-3's standing approvals). The rest block the release named in each row.
+
 | Decision | Source | Blocks |
 |---|---|---|
 | Restart direction for SG-000096 T04 | `COMPLETION_LEDGER.md:55` | v1.0 (shell) |
@@ -420,18 +429,18 @@ and a second copy here would not be. Take them from `prep/SG132_INSTALL_RUNBOOK.
 | macOS direct-capture consent | `RELEASE_READINESS.md:127` | macOS release (M3) |
 | A planner model | `RELEASE_READINESS.md:145` | v1.0 |
 | The WebView2 SDK licence text before distributing the Control Room | `COMPLETION_LEDGER.md:64` | The Control Room in any release |
-| Which four engines [v0.2.0] | section 3 | Browser release |
+| Confirm the engineering reading of the four engines (section 3; PR #882) | `.specgrain/specs/SG-000135.json:76` | Browser release |
 | Whether standing approvals (WP1-14) are in Windows Foundation; #847 makes them cover nothing until decided | PR #847 | W-3 |
 
 ## 5. Not determined
 
-- Which four engines the Browser release means, and what "advanced computer use" adds beyond the cited
-  items: no public file names them.
+- Whether the founder confirms the engineering reading of the four engines (section 3), and what
+  "advanced computer use" adds beyond the cited items: no public file names the latter.
 - The rest of v1.0: the Master Plan is private.
 - Whether the Control Room ships in Windows Foundation.
 - Whether anything reads the `0.1.0` in the website and Tauri configuration at install time.
-- CI state of the open PRs #879 and #880 on their final heads (both had failing macOS jobs on 2026-12-02,
-  runs 46735535676 and 46764436612; causes not examined here).
+- CI state of the open PRs #879 and #880 on their final heads (both had macOS jobs cancelled on 2026-12-02
+  because no hosted runner picked them up, with no step run: runs 46735535676 and 46764436612).
 
 ## 6. Known open defects for Windows Foundation
 
