@@ -709,9 +709,10 @@ struct StoreState {
     revocation: String,
 }
 
-/// A missing store has no leases and no revoke yet. An unreadable, corrupt or
-/// tampered one has no leases, and a mark of its bytes, so a revoke or a
-/// rewrite since is still seen.
+/// For reading without the lock (dispatch and the revocation mark). A missing
+/// store has no leases and no revoke yet. An unreadable, corrupt or tampered
+/// one has no leases, and a mark of its bytes, so a revoke or a rewrite since
+/// is still seen. Changes never use this; they use [`read_state_for_change`].
 fn read_state(path: &Path) -> StoreState {
     let empty = |revocation: String| StoreState {
         leases: Vec::new(),
@@ -736,6 +737,45 @@ fn read_state(path: &Path) -> StoreState {
         leases: stored.leases,
         revocation: stored.revocation,
     }
+}
+
+/// The store as a change must see it, read with its lock held. A missing
+/// store is empty. Any other read error, and a corrupt, tampered or
+/// oversized store, refuses the change with `INTERNAL_ERROR` and nothing is
+/// written, so a transient or partial read never saves an empty list over
+/// leases it could not see. Dispatch still fails closed meanwhile:
+/// [`load_leases`] reads such a store as having no leases.
+fn read_state_for_change(path: &Path) -> Result<StoreState, PolicyError> {
+    let refused = |why: String| {
+        internal(format!(
+            "the remote-session lease store {why}; nothing was changed. Until it is readable no remote request is allowed; remove remote_leases.json to start again with no leases"
+        ))
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(StoreState {
+                leases: Vec::new(),
+                revocation: String::new(),
+            })
+        }
+        Err(error) => return Err(refused(format!("could not be read ({error})"))),
+    };
+    let stored = serde_json::from_slice::<StoredLeases>(&bytes)
+        .map_err(|error| refused(format!("is not a lease store ({error})")))?;
+    if stored.schema != LEASE_STORE_SCHEMA {
+        return Err(refused(format!("has schema {}", stored.schema)));
+    }
+    if stored.checksum != leases_checksum(&stored.leases, &stored.revocation) {
+        return Err(refused("fails its checksum".into()));
+    }
+    if stored.leases.len() > MAX_LEASES {
+        return Err(refused(format!("holds {} leases", stored.leases.len())));
+    }
+    Ok(StoreState {
+        leases: stored.leases,
+        revocation: stored.revocation,
+    })
 }
 
 fn internal(message: String) -> PolicyError {
@@ -767,7 +807,9 @@ fn write_state(path: &Path, state: &StoreState) -> Result<(), PolicyError> {
 /// by every `orceld` and CLI process of the user). `change` sees the store as
 /// it is now, never an earlier copy, so no other change is lost. When the
 /// lock is not free within [`LEASE_STORE_LOCK_WAIT`] the change is refused
-/// with `PROVIDER_UNAVAILABLE` and nothing is written.
+/// with `PROVIDER_UNAVAILABLE` and nothing is written. When the store can't
+/// be read whole (see [`read_state_for_change`]) the change is refused with
+/// `INTERNAL_ERROR` and the store is left as it is.
 fn change_store<T>(
     path: &Path,
     change: impl FnOnce(&mut StoreState) -> Result<T, PolicyError>,
@@ -790,7 +832,7 @@ fn change_store<T>(
             }
         }
     })?;
-    let mut state = read_state(path);
+    let mut state = read_state_for_change(path)?;
     let result = change(&mut state)?;
     write_state(path, &state)?;
     Ok(result)
@@ -1518,6 +1560,60 @@ pub(crate) mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["remote_leases.json", "remote_leases.json.lock"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_is_never_written_over() {
+        let dir =
+            std::env::temp_dir().join(format!("orcel-lease-unreadable-{}", files::unique_token()));
+        let path = dir.join("remote_leases.json");
+        save_leases(&path, &[lease()]).unwrap();
+        let mark = revocation_mark(&path);
+        let refused = |result: Result<(), PolicyError>, what: &str| {
+            let error = result.expect_err(what);
+            assert_eq!(error.code, FailureCode::InternalError, "{what}");
+        };
+        // Corrupt, and a valid store whose checksum no longer matches.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let tampered = text.replace("\"orcel.write\"", "\"orcel.execute\"");
+        assert_ne!(text, tampered);
+        for bytes in [b"{not json".to_vec(), tampered.into_bytes()] {
+            std::fs::write(&path, &bytes).unwrap();
+            refused(
+                revoke_in_store(&path, None, NOW).map(drop),
+                "a revoke of every lease",
+            );
+            refused(
+                revoke_in_store(&path, Some("rc-1"), NOW).map(drop),
+                "a revoke of one lease",
+            );
+            refused(
+                create_lease_in_store(&path, lease(), NOW, &mark),
+                "a creation",
+            );
+            refused(
+                pin_in_store(&path, &lease().remote_connection_id, "cn-1", |_| Ok(())),
+                "a pin",
+            );
+            refused(save_leases(&path, &[]), "a save");
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                bytes,
+                "the store was rewritten"
+            );
+            // Dispatch meanwhile sees no lease, so it fails closed.
+            assert!(load_leases(&path).is_empty());
+        }
+        // A read error other than not-found: the store's name is a folder.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        refused(
+            revoke_in_store(&path, None, NOW).map(drop),
+            "a revoke over an unreadable store",
+        );
+        assert!(path.is_dir(), "the unreadable store was replaced");
+        assert!(load_leases(&path).is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

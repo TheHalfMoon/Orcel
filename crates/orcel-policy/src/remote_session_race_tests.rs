@@ -117,15 +117,30 @@ fn own(path: &Path, index: usize, rounds: usize, tag: &str) -> OwnerLog {
         log.revoked.extend(created);
     }
     // A revoke by another owner may refuse a creation approved meanwhile;
-    // ask again, as a person would.
-    for attempt in 0..50 {
+    // ask again, as a person would. The other owners stop revoking once their
+    // own rounds are done, so this keeps asking, backing off, until they
+    // have; the deadline is far beyond that even on a slow runner.
+    let deadline = std::time::Instant::now() + KEPT_CREATION_DEADLINE;
+    let mut pause = std::time::Duration::from_millis(1);
+    let mut attempt = 0u64;
+    loop {
         if let Some(id) = create(path, index, &format!("{tag}-{index}-kept-{attempt}")) {
             log.kept = Some(id);
             break;
         }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        attempt += 1;
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(std::time::Duration::from_millis(100));
     }
     log
 }
+
+/// How long an owner keeps asking for its last lease while other owners
+/// still revoke theirs.
+const KEPT_CREATION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// The store afterwards: a whole, well-formed file, one lease at most per
 /// remote connection, no revoked lease live again, every kept lease live.
