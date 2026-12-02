@@ -19,18 +19,23 @@ behaviour.
   network access. Per-destination OS filtering (Windows Filtering Platform,
   firewall rules) and a loopback exemption need administrator rights or a
   system change, so they were not measured.
-- **Whether the engine can work inside an AppContainer is still open.** The
-  two container kinds behave differently:
+- **Edge 158 does not work inside a no-capability AppContainer, so the
+  container cannot confine it today.** The two container kinds fail
+  differently:
   - **Lowbox token, no profile registered:** Edge 158's browser process
     stops at once with a fatal check, because its crash handler cannot
     create its named pipe.
   - **Registered per-user AppContainer profile** (the mechanism
-    `orcel-contain` already uses): Edge 158 does not stop that way and was
-    still running after 60 seconds. It did not print the page it was given
-    within those 60 seconds.
+    `orcel-contain` already uses): the browser process keeps running and
+    starts its GPU, network and storage processes, but it never renders a
+    page. Started by the host with the DevTools pipe, it never reads the
+    pipe: a 51-byte `Browser.getVersion` request was still unread after 45
+    to 120 seconds, in all six contained runs across four launch variants.
+    Outside the container, the same launcher got a reply in under 1 second
+    and rendered the test page. The cause inside Edge is not determined.
+    See "Edge 158 driven over the DevTools pipe in a registered profile".
 
-  Whether it loads pages, how its own sandbox behaves, and what its network
-  attempts meet are the next measurements.
+  So the contained-engine enforcement slice is not started.
 - **The worker cannot start the engine from inside a container.** Node's
   process spawn with stdio pipes never returns inside either container kind.
   So a contained engine must be started by the host, with the debugging
@@ -40,7 +45,8 @@ behaviour.
   - both container kinds refuse a public TCP connection and reach no
     loopback listener;
   - the engine stops in a lowbox container for the stated reason;
-  - the engine keeps running in a registered-profile container.
+  - the engine keeps running in a registered-profile container (running is
+    not working: the pipe measurement below shows it does not render).
 
 ## Phase 1: the wildcard UDP endpoint
 
@@ -232,16 +238,105 @@ a temporary profile the container may write, and `--dump-dom` of a
     for a sandboxed service.
   - A probe stopped it after the run.
 
-**Limits of these results:**
-- One engine (Edge 158) on one PC, with `--dump-dom` rather than the
-  worker's pipe-driven launch.
-- With a registered profile, it is not yet known:
-  - whether the engine renders a page;
-  - whether its renderer sandbox starts;
-  - what its network service does.
-- The difference between the two kinds is measured, not explained. A
-  plausible cause is the per-container named-pipe namespace that a
-  registered profile provides.
+The difference between the two kinds is measured, not explained. A
+plausible cause is the per-container named-pipe namespace that a registered
+profile provides.
+
+### Edge 158 driven over the DevTools pipe in a registered profile
+
+Measured 2026-12-02 on the same PC (Edge 158.0.4370.45), non-elevated, as
+the design below would launch it.
+
+**How it was launched.** A launcher outside the container did the following:
+- created a per-run AppContainer profile exactly as `orcel-contain` does:
+  `CreateAppContainerProfile` with no capabilities and the same display
+  name and description;
+- granted the container one temporary run folder only;
+- started `msedge.exe` with `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`,
+  inside a kill-on-close job, with an explicit inherited-handle list.
+
+The engine was started with:
+- `--headless --remote-debugging-pipe`;
+- a throwaway `--user-data-dir` in the run folder;
+- the DevTools pipe on fds 3 and 4, passed the way Node's spawn passes them
+  for Playwright.
+
+No resolver map and no proxy were set, so the OS, not the flags, met any
+network attempt. Over the pipe the launcher sent `Browser.getVersion`.
+Then it opened a local `file://` test page, which tries the following
+network attempts:
+- a fetch to a loopback TCP listener outside the container;
+- a fetch to `192.0.2.1`;
+- a fetch to a unique `*.example.com` name (DNS);
+- WebRTC STUN to a loopback UDP listener and to `192.0.2.1`.
+
+After each run the launcher:
+- read the DOM and took a screenshot;
+- read every job process's token;
+- killed the job and deleted the profile.
+
+The run then confirmed that neither the profile's package folder nor its
+registry mapping remained.
+
+**Control, the same launcher with no container:**
+- **Pipe and page:** `Browser.getVersion` was answered in 0.7 s. The page
+  rendered (DOM text and a screenshot over the pipe) and finished its
+  probes in 27 s.
+- **Network attempts:**
+  - the loopback TCP fetch succeeded, and the listener counted 1
+    connection;
+  - STUN reached the loopback UDP listener (6 datagrams);
+  - the `192.0.2.1` fetch timed out;
+  - the unique name failed to resolve.
+- **The engine's own sandbox:** renderers ran in the engine's own
+  AppContainer at untrusted integrity. The GPU and storage processes ran on
+  restricted tokens. The network service was unrestricted.
+- **Engine traffic outside the page:** without the confinement flags, the
+  network service held an established TCP connection to a Microsoft
+  address on port 443.
+
+**Contained, six runs, four launch variants:**
+- **The plain launch** (three runs).
+- **Explicit pipe handles:** `--remote-debugging-io-pipes` instead of
+  fds 3 and 4.
+- **`--disable-features=RendererAppContainer`.**
+- **`--no-sandbox`:** a diagnostic only, never a launch option.
+
+| Question | Result |
+|---|---|
+| Does the page render? | No. `Browser.getVersion` got no reply in 45 to 120 s in every run. The launcher peeked at the engine's read end, and all 51 request bytes were still unread: the browser process never reads the DevTools pipe. No page was opened, so there is no DOM or screenshot. |
+| Does the engine start? | The browser process stays running (exit code `STILL_ACTIVE`). It starts its crash handler, GPU, network and storage processes, and every one carries the run's container SID. The browser and network service run at Low integrity. The GPU process is restricted. The storage process is restricted, at untrusted integrity. |
+| Do its sandboxed renderers start? | Not in the plain launch: no renderer process appears. Renderers do start with `RendererAppContainer` disabled (restricted, untrusted integrity, the run's container SID) or with `--no-sandbox`. In both cases the pipe still stayed unread. |
+| What do its network attempts meet? | The page never ran, so its probes were never made. The engine logged `Failed to read DnsConfig` every 10 to 20 s: it cannot read the system's DNS configuration. In every run, no TCP connection appeared for any job process, and the loopback listeners counted 0 connections and 0 datagrams. The browser process bound UDP `0.0.0.0:5353` (mDNS, local only) in two runs. |
+| IP output counters | These are not attributable. A 60-second idle baseline on this PC showed +3324 IPv4 and +21126 IPv6 out requests. The contained runs (45 to 128 s) showed +409 to +2742 IPv4 and +4628 to +41565 IPv6, within the machine's own background traffic. The DNS client cache had no entry for any probe name, but neither did the control's, because the engine resolves with its own resolver. So the cache is not a usable observation either. |
+| Clean-up | Each run's profile was deleted (`hr=0x0`). The listing after each run showed no `orcel.sg108.pipeprobe*` package folder and no registry mapping. One early run hit a sharing violation (`0x80070020`) because the profile was deleted before the job's processes had exited. That profile was then deleted by hand, and its empty folder removed. The launcher now waits for the job to empty and retries the delete. |
+
+**Why it does not render.** The browser process never starts servicing the
+DevTools pipe: the request stays unread with or without the engine's own
+sandbox, and with either way of passing the pipe. The headless `--dump-dom`
+run in the previous section also never printed a page. So the engine does
+not reach a working state in this container.
+
+The contained startup log shows these failures:
+- an 8 to 13-second stall before the UI thread runs;
+- `Failed to read DnsConfig`;
+- disk caches and on-demand component updates failing with access denied
+  (error 5);
+- no renderer while the engine's own renderer AppContainer is enabled.
+
+None of these names the blocking step, and Edge's release build emits no
+verbose log (`--v=1` added nothing). The exact cause inside Edge is not
+determined.
+
+**Consequence:**
+- The contained-engine design below cannot be built on Edge 158 as it
+  stands, and the fail-closed enforcement slice is not started.
+- Chrome was not available on this PC and was not measured. A different
+  engine build may behave differently.
+- The native test `the_engine_keeps_running_in_a_registered_profile_container`
+  stays true, but running is not working. A future engine that renders in
+  the container would need a new pipe-driven native test before this
+  design is reconsidered.
 
 ### 2. Restricted tokens
 
@@ -272,10 +367,10 @@ Not enforcement.
   copy of the same browser.
 - **A loopback exemption** for a container is a system change.
 
-## Design for a contained engine (if the next measurements hold)
+## Design for a contained engine (blocked: Edge 158 does not render contained)
 
-These rules apply if the engine turns out to work in a registered-profile
-container:
+These rules are kept for an engine that renders in a registered-profile
+container. Edge 158 does not (see the pipe measurement above):
 
 - **The host starts the engine.** It runs in a per-lifetime registered
   profile with no network capability, inside the lifetime's job.
@@ -300,8 +395,8 @@ container:
 - **Clean up.** The profile is deleted at teardown, and the leftover sweep
   removes any profile a crashed lifetime left behind.
 
-If the engine cannot work in a registered profile, the remaining paths need
-a founder decision:
+Because Edge 158 does not work in a registered profile, the remaining paths
+need a founder decision:
 
 - scoped WFP filters installed by the elevated Authority service
   (SG-000132);
@@ -354,5 +449,5 @@ If job assignment fails, the suspended process is terminated.
 | Debugging channel | `--remote-debugging-pipe` (no port) | No network port exists |
 
 No row of this table is OS-enforced network confinement. That remains open
-until a contained engine is shown to work, or until a founder decision on
-the elevated paths.
+until an engine is shown to render in the container (Edge 158 does not),
+or until a founder decision on the elevated paths.

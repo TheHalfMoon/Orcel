@@ -98,8 +98,8 @@ launch preconditions below.
 
 None of the three is enforced by the OS. They are the engine's own network
 layers and Orcel's worker route, checked from outside by the native tests.
-User-mode OS enforcement was evaluated; it is not in place, and whether the
-engine can work in an AppContainer is still being measured
+User-mode OS enforcement was evaluated and is not in place: Edge 158 does
+not render in a no-capability AppContainer
 (`SG-000108_OS_NETWORK_CONFINEMENT.md`, which also holds the coverage
 classification).
 
@@ -214,8 +214,9 @@ absent from the shipped binaries. No runtime configuration may enable it.
     token does not deny sockets. An AppContainer without network capability
     does deny them, but the worker cannot start the engine from inside one
     (Node's spawn with stdio pipes never returns there). The engine stops at
-    once in a lowbox-token container and keeps running in a registered-profile
-    one; whether it works there is the next measurement. Today neither the
+    once in a lowbox-token container. In a registered-profile one it keeps
+    running but never reads its DevTools pipe or renders a page (measured
+    over the pipe, 2026-12-02). Today neither the
     worker nor the engine is OS-network-confined. The native
     `os_network_native_tests` hold these facts.
 - **Same-user processes.** The debugging pipe is not reachable by other users
