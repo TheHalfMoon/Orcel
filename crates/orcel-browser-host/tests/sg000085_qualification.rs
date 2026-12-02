@@ -1297,6 +1297,24 @@ fn no_shell_script_or_remote_process_surface_exists() {
         && persistent_profile.contains(
             "#[cfg(all(test, windows))]\n#[path = \"persistent_profile_tests.rs\"]\nmod junction_tests;\n",
         );
+    // SG-000108 OS network confinement evidence (recorded rule change,
+    // docs/security/SG-000108_OS_NETWORK_CONFINEMENT.md, "What this slice
+    // adds"): the native AppContainer tests run node.exe (a fixed probe
+    // script) once outside a container as a control, and icacls (fixed
+    // arguments) to grant the container its own temporary folder. They also
+    // start node.exe and the discovered engine inside a container through
+    // CreateProcessW / CreateProcessAsUserW. Admitted only while lib.rs
+    // declares the module once, privately, under #[cfg(all(test, windows))],
+    // and no other source names its file.
+    let os_network_named_elsewhere = sources.iter().any(|(file, text)| {
+        file != "lib.rs"
+            && file != "os_network_native_tests.rs"
+            && text.contains("os_network_native_tests")
+    });
+    let os_network_tests_only = !os_network_named_elsewhere
+        && lib.matches("mod os_network_native_tests;").count() == 1
+        && !lib.contains("pub mod os_network_native_tests")
+        && lib.contains("#[cfg(all(test, windows))]\nmod os_network_native_tests;\n");
     for (file, text) in &sources {
         if text.contains("Command::new") {
             assert!(
@@ -1312,7 +1330,8 @@ fn no_shell_script_or_remote_process_surface_exists() {
                     || (file == "discovery_linux_tests.rs" && linux_tests_only)
                     || (file == "unix_supervise.rs" && unix_test_only("unix_supervise"))
                     || (file == "unix_cleanup.rs" && unix_test_only("unix_cleanup"))
-                    || (file == "persistent_profile_tests.rs" && junction_tests_only),
+                    || (file == "persistent_profile_tests.rs" && junction_tests_only)
+                    || (file == "os_network_native_tests.rs" && os_network_tests_only),
                 "unexpected process spawn in {file}"
             );
         }

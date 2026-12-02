@@ -21,9 +21,11 @@
 //!    public addresses; the design records that measurement.)
 //! 2. In a lowbox container, the installed engine's browser process stops
 //!    with a fatal check: its crash handler cannot create its named pipe.
-//! 3. In a registered-profile container, the engine does not stop that way:
-//!    it is still running after 20 seconds. Whether it can load a page there,
-//!    and what its network attempts meet, is not measured by these tests.
+//! 3. In a registered-profile container, the engine renders no page within
+//!    20 seconds. Chrome 158 (CI) stops with the same crash-handler failure.
+//!    Edge 158 keeps running but, as the design records, never services its
+//!    DevTools pipe. Any other ending fails the test, and so does a rendered
+//!    page.
 //!
 //! The tests grant the container access to their own temporary folder, which
 //! is deleted.
@@ -799,7 +801,7 @@ fn the_engine_stops_in_a_lowbox_container_because_its_crash_handler_pipe_is_deni
 
 #[test]
 #[ignore = "native: needs an installed engine (run by npm run browser-launcher:native)"]
-fn the_engine_keeps_running_in_a_registered_profile_container() {
+fn the_engine_does_not_render_in_a_registered_profile_container() {
     let engine = discover_engine(&SearchConfig::production()).expect("an installed engine");
     let dir = TempDir::new("engine-profile");
     let container = Container::registered("Engine");
@@ -818,14 +820,21 @@ fn the_engine_keeps_running_in_a_registered_profile_container() {
         run.stdout.contains("inside-the-box"),
         run.stderr.lines().count()
     );
+    // Measured outcomes differ by engine: Chrome 158 (CI) stops with the
+    // crash handler's pipe denied; Edge 158 (the design's PC) keeps running
+    // but never services its DevTools pipe. What both share, and what the
+    // design rests on, is that no page is rendered.
     assert!(
-        !run.stderr.contains(CRASH_HANDLER_PIPE_DENIED),
-        "the crash handler's pipe was denied in the registered-profile container: {}",
-        run.stderr
+        !run.stdout.contains("inside-the-box"),
+        "the engine rendered a page in a registered-profile container: the SG-000108 OS network design assumes it cannot, revisit it (exit {:?})",
+        run.exit
     );
-    assert_eq!(
-        run.exit, None,
-        "the engine exited within 20 s in the registered-profile container (stderr: {})",
+    assert!(
+        run.exit.is_none()
+            || (run.exit == Some(STATUS_BREAKPOINT)
+                && run.stderr.contains(CRASH_HANDLER_PIPE_DENIED)),
+        "the engine ended for an unrecorded reason in the registered-profile container (exit {:?}): {}",
+        run.exit.map(|c| format!("{c:#x}")),
         run.stderr
     );
     drop(container);

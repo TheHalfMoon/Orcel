@@ -213,11 +213,12 @@ absent from the shipped binaries. No runtime configuration may enable it.
   - Outcome (2026-12-02, `SG-000108_OS_NETWORK_CONFINEMENT.md`): a restricted
     token does not deny sockets. An AppContainer without network capability
     does deny them, but the worker cannot start the engine from inside one
-    (Node's spawn with stdio pipes never returns there). The engine stops at
+    (Node's spawn with stdio pipes never returns there). The engine does not
+    work in either container kind (2026-12-02). Chrome 158 stops at once in
+    both because its crash handler cannot create its pipe. Edge 158 stops at
     once in a lowbox-token container. In a registered-profile one it keeps
-    running but never reads its DevTools pipe or renders a page (measured
-    over the pipe, 2026-12-02). Today neither the
-    worker nor the engine is OS-network-confined. The native
+    running but never reads its DevTools pipe or renders a page. Today
+    neither the worker nor the engine is OS-network-confined. The native
     `os_network_native_tests` hold these facts.
 - **Same-user processes.** The debugging pipe is not reachable by other users
   or the network. But a same-user, medium-integrity process can duplicate the

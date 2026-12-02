@@ -19,9 +19,11 @@ behaviour.
   network access. Per-destination OS filtering (Windows Filtering Platform,
   firewall rules) and a loopback exemption need administrator rights or a
   system change, so they were not measured.
-- **Edge 158 does not work inside a no-capability AppContainer, so the
-  container cannot confine it today.** The two container kinds fail
-  differently:
+- **Neither stock engine works inside a no-capability AppContainer, so the
+  container cannot confine the engine today.** On CI, Chrome 158 stops at
+  once in both container kinds, because its crash handler cannot create its
+  named pipe. Edge 158, measured on this PC, fails differently in each
+  kind:
   - **Lowbox token, no profile registered:** Edge 158's browser process
     stops at once with a fatal check, because its crash handler cannot
     create its named pipe.
@@ -45,8 +47,9 @@ behaviour.
   - both container kinds refuse a public TCP connection and reach no
     loopback listener;
   - the engine stops in a lowbox container for the stated reason;
-  - the engine keeps running in a registered-profile container (running is
-    not working: the pipe measurement below shows it does not render).
+  - the engine renders no page in a registered-profile container. On CI,
+    Chrome 158 stops there with the same crash-handler failure. Locally,
+    Edge 158 keeps running but never services its DevTools pipe.
 
 ## Phase 1: the wildcard UDP endpoint
 
@@ -331,12 +334,16 @@ determined.
 **Consequence:**
 - The contained-engine design below cannot be built on Edge 158 as it
   stands, and the fail-closed enforcement slice is not started.
-- Chrome was not available on this PC and was not measured. A different
-  engine build may behave differently.
-- The native test `the_engine_keeps_running_in_a_registered_profile_container`
-  stays true, but running is not working. A future engine that renders in
-  the container would need a new pipe-driven native test before this
-  design is reconsidered.
+- Chrome was not available on this PC. On CI (Chrome 158.0.8127.89, Node /
+  windows-latest, run 46794038198) it does worse in a registered profile:
+  the browser process stops with `STATUS_BREAKPOINT`, because its crash
+  handler's `CreateNamedPipe` is denied, the same failure as in a lowbox
+  container. So neither stock engine works in either container kind.
+- `the_engine_does_not_render_in_a_registered_profile_container` holds this.
+  The engine must render no page in 20 seconds, and it must either still be
+  running or have stopped with the crash-handler failure. A future engine
+  that renders in the container fails the test, and this design is then
+  reconsidered with a pipe-driven native test.
 
 ### 2. Restricted tokens
 
@@ -428,9 +435,18 @@ If job assignment fails, the suspended process is terminated.
   - the engine must exit with `STATUS_BREAKPOINT`;
   - its stderr must contain the crash handler's `CreateNamedPipe: Access is
     denied`.
-- `the_engine_keeps_running_in_a_registered_profile_container`:
-  - the engine must not report that failure;
-  - it must still be running after 20 seconds.
+- `the_engine_does_not_render_in_a_registered_profile_container`:
+  - the engine must not print the page within 20 seconds;
+  - it must either still be running (Edge 158) or have exited with
+    `STATUS_BREAKPOINT` and the crash-handler failure (Chrome 158).
+
+These tests spawn processes: `icacls`, to grant the container its folder;
+`node.exe` once outside a container, as the control; and `node.exe` and the
+engine inside a container. The SG-000085 qualification test's
+process-spawn tripwire therefore admits `os_network_native_tests.rs` by a
+recorded rule change, on one condition: `lib.rs` must declare the module
+once, privately, under `#[cfg(all(test, windows))]`, and no other source
+may name its file.
 
 ## Coverage classification (Windows browser lifetime)
 
