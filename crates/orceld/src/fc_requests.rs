@@ -317,7 +317,10 @@ pub(crate) fn status(
                 "operations": approval
                     .operations
                     .iter()
-                    .filter(|operation| !operation.starts_with("git_"))
+                    .filter(|operation| {
+                        orcel_authority::core::standing::operation_capability(operation)
+                            != Some("fc.git")
+                    })
                     .collect::<Vec<_>>(),
                 "folders": approval.roots,
                 "programs": approval.commands,

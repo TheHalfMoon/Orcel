@@ -59,7 +59,8 @@ satisfies all of these is that **a standing approval is issued with its lease, t
 - **Operations** (an addition to the spec 4.15 struct, needed because one executor carries both a run and the Git
   changes): some of `run`, `git_add`, `git_unstage`, `git_commit`, `git_branch_create`, the operations that otherwise
   ask on every call (the 2026-11-19 amendment). Reads and the lease-covered writes never ask, and deletion does not
-  exist; none of them can be named.
+  exist; none of them can be named. Since the founder decision of 2026-12-02 only `run` can be named: the service
+  refuses a standing approval that names a Git change, and never lets one cover it; each Git change asks.
 - **Folders** (`roots`): 1 to 8, each inside the lease's roots; every path a covered dispatch names must lie inside
   one of them.
 - **Programs** (`commands`): required with `run` (1 to 8), none without it; absolute `.exe` paths inside the folders,

@@ -85,8 +85,11 @@ fn resolve() -> Result<PathBuf, String> {
             mingw.join("libexec"),
             mingw.join("libexec").join("git-core"),
         ] {
-            if extra.exists() {
-                checked.push(extra);
+            // Review of #885: skipped only when it is not there; any other
+            // error refuses (the check below then reports it).
+            match std::fs::symlink_metadata(&extra) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => checked.push(extra),
             }
         }
         match checked

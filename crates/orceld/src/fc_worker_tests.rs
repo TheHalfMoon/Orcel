@@ -1328,12 +1328,15 @@ mod windows {
         drop(resolved);
         std::fs::rename(&program, root.join("moved.exe")).expect("released");
         // Git for Windows' own programs, wherever the roots reach.
+        // The folders are canonical (`\\?\C:\...` on Windows); a dispatch
+        // names plain drive paths.
         for install in crate::fc_worker::exec::git_install_folders() {
-            for tool in [
-                r"cmd\scalar.exe",
-                r"usr\bin\env.exe",
-                r"usr\bin\tr.exe",
-                r"mingw64\bin\git-upload-pack.exe",
+            let install = crate::fc_worker::exec::plain(&install);
+            for (tool, by_folder) in [
+                (r"cmd\scalar.exe", false),
+                (r"usr\bin\env.exe", true),
+                (r"usr\bin\tr.exe", true),
+                (r"mingw64\bin\git-upload-pack.exe", false),
             ] {
                 let tool = install.join(tool);
                 if tool.is_file() {
@@ -1347,12 +1350,24 @@ mod windows {
                         },
                         &[install.display().to_string(), root.display().to_string()],
                     );
+                    let refused = refused.err();
                     assert_eq!(
-                        refused.err().map(|e| e.code),
+                        refused.as_ref().map(|e| e.code.clone()),
                         Some(FailureCode::CapabilityDenied),
-                        "{}",
+                        "{}: {refused:?}",
                         tool.display()
                     );
+                    // A name Full Control does not refuse is refused by its
+                    // folder.
+                    if by_folder {
+                        assert!(
+                            refused.as_ref().is_some_and(|e| e
+                                .message
+                                .contains("programs under the Git installation")),
+                            "{}: {refused:?}",
+                            tool.display()
+                        );
+                    }
                 }
             }
         }

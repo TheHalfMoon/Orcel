@@ -61,14 +61,13 @@ pub const INDICATOR_HEARTBEAT_MS: u64 = 5_000;
 
 /// The operations a standing approval may name: the ones that otherwise ask
 /// a fresh per-action approval on every call (SG-000096 A3, the SG-000132
-/// amendment of 2026-11-19): a process run and the four Git changes.
-pub const STANDING_OPERATIONS: [&str; 5] = [
-    "run",
-    "git_add",
-    "git_unstage",
-    "git_commit",
-    "git_branch_create",
-];
+/// amendment of 2026-11-19). Founder decision of 2026-12-02: every Git
+/// change asks in the Windows dialog on every call, so only a process run.
+pub const STANDING_OPERATIONS: [&str; 1] = ["run"];
+
+/// Why a standing approval never names or covers a Git change.
+pub const GIT_NEVER_STANDING: &str =
+    "no standing approval covers a Git change; each asks in the Windows dialog on every call";
 
 /// The largest program that is pinned (hashed); a larger one is never
 /// covered by a standing approval.
@@ -368,10 +367,11 @@ impl StandingScope {
             return Err(invalid("a standing approval names at least one operation"));
         }
         for (index, operation) in self.operations.iter().enumerate() {
+            if operation_capability(operation) == Some("fc.git") {
+                return Err(invalid(GIT_NEVER_STANDING));
+            }
             if !STANDING_OPERATIONS.contains(&operation.as_str()) {
-                return Err(invalid(
-                    "a standing approval names only run, git_add, git_unstage, git_commit or git_branch_create",
-                ));
+                return Err(invalid("a standing approval names only run"));
             }
             if self.operations[..index].contains(operation) {
                 return Err(invalid("an operation is named twice"));
@@ -518,6 +518,10 @@ impl StandingApproval {
         };
         if matches!(cover.executor, ExecutorClass::Admin | ExecutorClass::Remote) {
             return refuse("it never covers the Admin or Remote executors");
+        }
+        // Even an approval recorded before the decision of 2026-12-02.
+        if operation_capability(cover.operation) == Some("fc.git") || cover.capability == "fc.git" {
+            return refuse(GIT_NEVER_STANDING);
         }
         if cover.lease_id != self.lease_id {
             return refuse("it is bound to another lease");
@@ -930,7 +934,7 @@ impl AuthorityCore {
 pub(super) fn confirmation_paragraph(scope: &StandingScope, lease_minutes: u64) -> String {
     let minutes = scope.minutes.unwrap_or(lease_minutes);
     format!(
-        "STANDING APPROVAL: while it lasts, Orcel does NOT ask you before each of these actions by this client for this task:\n{}\nA program is covered only while its contents (SHA-256) and file match what is shown here; if either changes, Orcel asks again.\nStanding approval expires: {minutes} minutes after approval (never after the lease)\nIt never covers Admin, remote callers, browser actions or another client, and it ends with Stop, locking the PC, sign-out, revoke or the lease's end.",
+        "STANDING APPROVAL: while it lasts, Orcel does NOT ask you before each of these actions by this client for this task:\n{}\nA program is covered only while its contents (SHA-256) and file match what is shown here; if either changes, Orcel asks again.\nGit changes are never covered: Orcel asks you before each one.\nStanding approval expires: {minutes} minutes after approval (never after the lease)\nIt never covers Admin, remote callers, browser actions or another client, and it ends with Stop, locking the PC, sign-out, revoke or the lease's end.",
         scope.describe()
     )
 }

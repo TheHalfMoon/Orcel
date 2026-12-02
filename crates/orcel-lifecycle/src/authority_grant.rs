@@ -321,7 +321,7 @@ pub fn parse_operations(list: &str) -> Result<Vec<String>, LifecycleError> {
             if offered_operations().contains(&name) {
                 return Ok(name.to_owned());
             }
-            if STANDING_OPERATIONS.contains(&name) {
+            if operation_capability(name) == Some("fc.git") {
                 return Err(LifecycleError::usage(format!("{name}: {GIT_NOT_STANDING}")));
             }
             Err(LifecycleError::usage(format!(
@@ -974,7 +974,7 @@ mod tests {
         };
         let roots = vec![r"D:\work".to_owned()];
         let ok = standing(
-            "run,git_commit",
+            "run",
             &[r"D:\work\repo"],
             Some(vec![r"D:\work\repo\tool.exe"]),
         )
@@ -1006,15 +1006,27 @@ mod tests {
                 );
             }
         }
-        let outside = standing("git_commit", &[r"E:\elsewhere"], None).and_then(|scope| {
-            standing_request(client.clone(), "b".into(), roots.clone(), 30, scope)
-        });
+        // The service refuses a Git operation itself.
+        let git = standing(
+            "run,git_commit",
+            &[r"D:\work\repo"],
+            Some(vec![r"D:\work\repo\tool.exe"]),
+        )
+        .and_then(|scope| standing_request(client.clone(), "b".into(), roots.clone(), 30, scope));
+        assert!(git.is_err());
+        let tool = || Some(vec![r"D:\work\repo\tool.exe"]);
+        let outside = standing(
+            "run",
+            &[r"E:\elsewhere"],
+            Some(vec![r"E:\elsewhere\tool.exe"]),
+        )
+        .and_then(|scope| standing_request(client.clone(), "b".into(), roots.clone(), 30, scope));
         assert!(outside.is_err());
-        let unidentified = standing("git_commit", &[r"D:\work\repo"], None).and_then(|scope| {
+        let unidentified = standing("run", &[r"D:\work\repo"], tool()).and_then(|scope| {
             standing_request("orcel-owner".into(), "b".into(), roots.clone(), 30, scope)
         });
         assert!(unidentified.is_err());
-        let admin = standing("git_commit", &[r"D:\work\repo"], None).and_then(|mut scope| {
+        let admin = standing("run", &[r"D:\work\repo"], tool()).and_then(|mut scope| {
             scope.executors = vec![ExecutorClass::Admin];
             standing_request(client.clone(), "b".into(), roots.clone(), 30, scope)
         });
