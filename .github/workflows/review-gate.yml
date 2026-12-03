@@ -195,6 +195,9 @@ jobs:
     env:
       # Only a boolean; the key itself reaches the token step alone.
       AUTHORITY_CONFIGURED: ${{ vars.REVIEW_AUTHORITY_CLIENT_ID != '' && secrets.REVIEW_AUTHORITY_PRIVATE_KEY != '' }}
+      # The repository variable the founder sets to true at step C: from then on a missing
+      # client ID or key fails this job loudly instead of skipping the check run.
+      AUTHORITY_REQUIRED: ${{ vars.REVIEW_GATE_APP_REQUIRED == 'true' }}
     steps:
       - name: Post the verdict on the validated head
         env:
@@ -220,6 +223,12 @@ jobs:
             -f context="Alibaba OCR Delegation" \
             -f description="${description:0:140}" \
             -f target_url="$TARGET_URL" > /dev/null
+      - name: Refuse to finish without the review authority once it is required
+        if: env.AUTHORITY_REQUIRED == 'true' && env.AUTHORITY_CONFIGURED != 'true'
+        shell: bash
+        run: |
+          echo "::error::The review authority is required but its client ID or key is missing from the review-authority environment"
+          exit 1
       # The review authority App's token: this repository only, checks: write only, revoked when
       # the job ends. Skipped until the App's client ID and key are in the environment.
       - id: authority

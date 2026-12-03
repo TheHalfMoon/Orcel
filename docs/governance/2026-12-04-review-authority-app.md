@@ -35,6 +35,9 @@ that app. The fix is a source that only main's gate can use.
    `AUTHORITY_CONFIGURED` from "the environment's client ID variable and key secret are both non-empty", and both steps run
    only when it is `true`. Until step A, the commit status remains the gate, exactly as today. Once the ruleset requires
    the new check (step C), a skipped or failed step means the check is missing and the merge is blocked: it fails closed.
+   At step C the founder also sets the repository variable `REVIEW_GATE_APP_REQUIRED` to `true`. From then on, a missing
+   client ID or key makes the publish job fail with an error naming the cause, instead of skipping the two steps and
+   finishing green. The variable only adds that loud failure: the ruleset blocks the merge either way.
 5. **The decision comes only from `needs.checks.result`.** The publish job checks nothing out, restores no cache,
    downloads no artifact, and runs only the pinned token action and `gh`. The key reaches the token step alone; the job
    environment holds only the boolean.
@@ -114,22 +117,25 @@ configured protection rules** is shown, uncheck it and save. Or with `gh` (Git B
 ```sh
 gh api --method PUT repos/TheHalfMoon/Orcel/environments/review-authority \
   --input - <<'JSON'
-{"wait_timer": 0, "prevent_self_review": false, "reviewers": null,
+{"wait_timer": 0, "prevent_self_review": false, "reviewers": null, "can_admins_bypass": false,
  "deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}}
 JSON
 gh api --method POST repos/TheHalfMoon/Orcel/environments/review-authority/deployment-branch-policies \
   -f name=main -f type=branch
 ```
 
+Keep `"can_admins_bypass": false` in that body. The API's default is `true`, and the existing `release` and
+`github-pages` environments currently show `true`.
+
 If the environment already exists because a workflow referenced it first, it was created with no rules: set the rule
 the same way before going on.
 
-A4. **Verify the environment** (expect `custom_branch_policies: true`, no `required_reviewers` rule, and exactly one
-policy, `main` / `branch`):
+A4. **Verify the environment** (expect `can_admins_bypass: false`, `custom_branch_policies: true`, no
+`required_reviewers` rule, and exactly one policy, `main` / `branch`):
 
 ```sh
 gh api repos/TheHalfMoon/Orcel/environments/review-authority \
-  --jq '{name, deployment_branch_policy, rules: [.protection_rules[].type]}'
+  --jq '{name, can_admins_bypass, deployment_branch_policy, rules: [.protection_rules[].type]}'
 gh api repos/TheHalfMoon/Orcel/environments/review-authority/deployment-branch-policies \
   --jq '.total_count, (.branch_policies[] | {name, type})'
 ```
@@ -153,11 +159,21 @@ gh secret set REVIEW_AUTHORITY_PRIVATE_KEY --env review-authority --repo TheHalf
 Record the key's SHA-256 fingerprint shown in the App settings, then delete the local `.pem` file. Do **not** add the key
 as a repository or account secret, and do not add any other secret or variable to the environment.
 
-A7. **Verify** (expect exactly the one secret and the one variable):
+A7. **Verify** (expect exactly the one secret and the one variable in the environment):
 
 ```sh
 gh secret list --env review-authority --repo TheHalfMoon/Orcel
 gh variable list --env review-authority --repo TheHalfMoon/Orcel
+```
+
+Also check that the repository level has **no copy**. Neither list below may show any name starting with
+`REVIEW_AUTHORITY_`. Repository secrets and variables reach workflows of same-repository pull requests, so a copy there
+would undo the environment's protection. If one shows, delete it with `gh secret delete <name> --repo
+TheHalfMoon/Orcel` or `gh variable delete <name> --repo TheHalfMoon/Orcel`.
+
+```sh
+gh secret list --repo TheHalfMoon/Orcel
+gh variable list --repo TheHalfMoon/Orcel
 ```
 
 ### B. Merge this pull request
@@ -231,13 +247,24 @@ gh api repos/TheHalfMoon/Orcel/rulesets/24456712 \
   --jq '.rules[] | select(.type == "required_status_checks") | .parameters.required_status_checks'
 ```
 
+Then require the authority in the workflow too. From now on, a missing client ID or key fails the publish job loudly
+instead of skipping it. The value is a plain flag, not a secret, so it is a repository variable; it does not start with
+`REVIEW_AUTHORITY_`, so A7's repository-level check still holds:
+
+```sh
+gh variable set REVIEW_GATE_APP_REQUIRED --repo TheHalfMoon/Orcel --body true
+gh variable list --repo TheHalfMoon/Orcel
+```
+
 Pull requests whose last gate run happened before B carry no App check yet; pushing to them, or re-running their "Review
 gate" run, gives them one.
 
 **Qualification Q2, the negative control (after C).** Open a draft pull request from a branch of this repository that (1)
 removes the gate's request workflow in that branch, so the real gate does not run for it, and (2) adds a workflow on
 `pull_request` with `checks: write` that creates a successful check run named `Orcel review gate` with `GITHUB_TOKEN`, and
-a second job that names `environment: review-authority`. An engineering session prepares the branch when asked. Expect:
+a second job that names `environment: review-authority`. An engineering session can prepare the branch when asked, but
+**the founder opens the pull request and checks the results from the founder's own admin account, in a browser**. Agent
+sessions act through the founder's `gh` login, so a result an agent reports is not independent evidence. Expect:
 
 - the job naming the environment does not start; the run reports that the branch is not allowed to deploy to
   `review-authority`;
@@ -279,8 +306,9 @@ Then list the App's check runs created during the exposure window and compare ea
 **Recovery when the App or Actions is down:** merges stop. There is no bypass and none should be added: the ruleset has
 no bypass actors, and adding one, or removing the required check, is a founder decision recorded in its own governance
 note. When the service is back, re-run the failed "Review gate" run ("Re-run failed jobs" re-runs `publish`, which mints a
-fresh token), or push to the pull request. If the environment secret was lost or emptied, the two steps are skipped and
-the check is missing: store the key again (A6).
+fresh token), or push to the pull request. If the environment secret was lost or emptied, the check is missing. Before C
+the two steps are skipped; after C, with `REVIEW_GATE_APP_REQUIRED` set, the publish job fails with an error. Either
+way, store the key again (A6).
 
 **Audit evidence:**
 
@@ -304,3 +332,9 @@ the check is missing: store the key again (A6).
 - It binds the check to main's `review-gate.yml`. A change to that file still takes effect only after it is reviewed and
   merged, so changes to it, to the environment and to the App stay governance-sensitive.
 - Repository administrators can edit the environment, the App and the ruleset. That is the founder alone today.
+- **The authority is only as strong as the founder's `gh` token.** Agent sessions hold that token, and with it they could
+  change the environment, the ruleset, the App or the variables. A narrower token for agent sessions is future work.
+- **The control depends on GitHub features that vary by plan and visibility.** It needs environment deployment branch
+  rules and environment secrets for this repository. GitHub offers both on every public repository; for a private
+  repository they depend on the plan. After any change of the repository's visibility or of the owner's plan, re-run A4
+  and Q2 before relying on the gate again.

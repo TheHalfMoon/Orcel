@@ -150,6 +150,7 @@ test("the trusted gate runs main's version on workflow_run, with each job's perm
     "      statuses: write",
     "    env:",
     "      AUTHORITY_CONFIGURED: ${{ vars.REVIEW_AUTHORITY_CLIENT_ID != '' && secrets.REVIEW_AUTHORITY_PRIVATE_KEY != '' }}",
+    "      AUTHORITY_REQUIRED: ${{ vars.REVIEW_GATE_APP_REQUIRED == 'true' }}",
     "    steps:",
     ""
   ].join("\n")));
@@ -174,12 +175,14 @@ test("the trusted gate runs main's version on workflow_run, with each job's perm
   assert.equal(/GITHUB_(ENV|PATH|OUTPUT)/.test(gate), false);
   assert.equal(/jev|typesafe/i.test(gate), false);
   assert.equal(existsSync(join(repo, ".github", "scripts", "jev-exact-diff.mjs")), false);
-  // Four conditions in the whole file, however their key is written: the evidence is uploaded
-  // whatever happened, the verdict is written whatever the checks did, for a validated head, and
-  // the review authority's two steps run once its client ID and key are in the environment.
+  // Five conditions in the whole file, however their key is written: the evidence is uploaded
+  // whatever happened, the verdict is written whatever the checks did, for a validated head, a
+  // required but unconfigured authority fails the job, and the review authority's two steps run
+  // once its client ID and key are in the environment.
   assert.deepEqual(gate.match(/^[\s-]*["']?if["']?\s*:.*$/gm), [
     "        if: always()",
     "    if: always() && needs.validate.result == 'success'",
+    "        if: env.AUTHORITY_REQUIRED == 'true' && env.AUTHORITY_CONFIGURED != 'true'",
     "        if: env.AUTHORITY_CONFIGURED == 'true'",
     "        if: env.AUTHORITY_CONFIGURED == 'true'"
   ]);
@@ -376,7 +379,7 @@ test("the checks job's steps keep their order, run main's scripts only, and read
 
 test("the verdict is success only when the checks succeeded, on the validated head, with the required context", () => {
   const [pending, ...pendingMore] = stepsOf(jobOf("pending"));
-  const [publish, token, authority, ...more] = stepsOf(jobOf("publish"));
+  const [publish, required, token, authority, ...more] = stepsOf(jobOf("publish"));
   assert.equal(pendingMore.length, 0);
   assert.equal(more.length, 0);
   const target = "  TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}";
@@ -423,6 +426,17 @@ test("the verdict is success only when the checks succeeded, on the validated he
     '    -f description="${description:0:140}" \\',
     '    -f target_url="$TARGET_URL" > /dev/null'
   ));
+  // Once the founder sets REVIEW_GATE_APP_REQUIRED (step C), a missing client ID or key fails the
+  // job instead of skipping the check run.
+  assert.equal(required, whole(
+    "name: Refuse to finish without the review authority once it is required",
+    "if: env.AUTHORITY_REQUIRED == 'true' && env.AUTHORITY_CONFIGURED != 'true'",
+    "shell: bash",
+    "run: |",
+    '  echo "::error::The review authority is required but its client ID or key is missing from the review-authority environment"',
+    "  exit 1"
+  ));
+  assert.equal(stripComments(gate).match(/REVIEW_GATE_APP_REQUIRED/g)?.length, 1);
   // The review authority: a token for this repository with checks: write alone, then one
   // completed check run on validate's head whose conclusion is the checks job's result.
   assert.equal(token, whole(
@@ -481,7 +495,7 @@ test("only the review gate's publish job enters the review-authority environment
   for (const name of workflows) {
     const code = stripComments(read(`.github/workflows/${name}`));
     // The environment, its variables and its key are named in review-gate.yml alone.
-    assert.equal(/review-authority|REVIEW_AUTHORITY/i.test(code), name === "review-gate.yml", name);
+    assert.equal(/review-authority|REVIEW_AUTHORITY|REVIEW_GATE_APP_REQUIRED/i.test(code), name === "review-gate.yml", name);
     // The secrets context (secrets.X, secrets['X'], toJSON(secrets)), not the word in a command.
     assert.equal(/\bsecrets\s*(\.|\[|\))/.test(code), name === "review-gate.yml", name);
     assert.equal(/\bvars\s*\./.test(code), name === "review-gate.yml", name);
