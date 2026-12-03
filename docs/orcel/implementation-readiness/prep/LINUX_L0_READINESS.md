@@ -38,7 +38,7 @@ Linux is further along than macOS was at its M0 on the kernel side, and behind i
 - Secrets go to the Secret Service over a local session bus only, with no plaintext fallback (`crates/orceld/src/secret_store.rs:888-889`, `:1082-1110`, `ci.yml:447-458`).
 - The contained tier uses Landlock (ABI 3 or later) plus a seccomp filter that denies every socket (`apps/orcel-contain/src/linux.rs:1-24`).
 - The Safe tier puts children in a delegated cgroup and ends the tree with `cgroup.kill` (`crates/orcel-provider-process/src/unix.rs:13-54`, `ci.yml:261-270`).
-- Clipboard works on X11 and on Wayland data-control compositors (`crates/orcel-provider-clipboard/src/unix.rs:8-20`, `ci.yml:275-300`).
+- Clipboard works on X11 and on Wayland compositors with a data-control protocol; GNOME's Wayland session, the floor desktop, has none (ext), so row 13 is PARTIAL (`crates/orcel-provider-clipboard/src/unix.rs:8-20`, `ci.yml:275-300`).
 - The native host observes, captures, acts and sends bounded input on X11 through AT-SPI, and observes on Wayland (`apps/orcel-native-host/src/worker.rs:280-320`). Conformance runs under Xvfb/Openbox and headless Sway (`ci.yml:731-750`).
 - deb, rpm and tarball are built, checksummed, attested and drafted by `release.yml:83-141`. CI installs them on Ubuntu 24.04 and Fedora 41 (`ci.yml:1998-2000`).
 
@@ -53,7 +53,7 @@ Linux is further along than macOS was at its M0 on the kernel side, and behind i
 - Tunnel supervision is Windows-only (`crates/orcel-lifecycle/src/per_os.rs:63-72`, `crates/orcel-lifecycle/src/lifecycle.rs:916-921`).
 - The Tauri Control Room shell builds on Windows only (`ci.yml:1380-1382`).
 
-**Matrix summary (section 3, 25 rows):** 8 IMPLEMENTED, 8 PARTIAL, 8 FAIL-CLOSED, 1 NOT STARTED. **Parity is claimed for none.** No Linux approval, desktop action or install has run on a real Linux desktop.
+**Matrix summary (section 3, 25 rows):** 7 IMPLEMENTED, 9 PARTIAL, 8 FAIL-CLOSED, 1 NOT STARTED. **Parity is claimed for none.** No Linux approval, desktop action or install has run on a real Linux desktop.
 
 **Findings that need action before Linux authority grows** (none is reachable in a release build today):
 1. **Approval surface.** Linux SOFT approvals are drawn by Orcel's own GTK4 helper (`apps/orcel-approval-helper-linux/src/main.rs:1-19`). Windows uses a system-modal `MessageBoxW`, and macOS uses the system-drawn `CFUserNotification`. Linux has no generic system yes/no dialog. The helper is a separate pinned, non-dumpable process, not the app or a webview. But it is Orcel-drawn, and the founder's rule says approvals stay in OS dialogs. This needs F-3 before any Linux authority is activated (section 5).
@@ -86,7 +86,7 @@ Linux is further along than macOS was at its M0 on the kernel side, and behind i
 | 10 | Actions and raw input (X11 XTest, Wayland) | PARTIAL | X11: bounded input with a human-input tick from MIT-SCREEN-SAVER (`apps/orcel-native-host/src/input.rs:698-736`); keyboard needs a uinput virtual master keyboard, absent under Xvfb (`input.rs:46-50`). Wayland: raw input and cursor unavailable by design, "the portal and libei routes ask the user, which this host never does" (`apps/orcel-native-host/src/worker.rs:298-309`, `SECURITY_INTEGRATION.md:160`) | CI: X11 pointer input against fixtures; refusals on Wayland | L | F-8 (Wayland stance); lease (row 7) |
 | 11 | Screen capture | PARTIAL | X11 exact-window capture with occlusion refusal; Wayland unavailable because whole-output capture would include other windows (`apps/orcel-native-host/src/worker.rs:280-286`, `:310-314`) | CI: XP-07 probe under Xvfb (`ci.yml:631-640`) | L | F-8 (portal ScreenCast or stay unavailable) |
 | 12 | 3-second manual-intervention pause | PARTIAL | Native host: input refused when the person touched the input after the tick (`input.rs:24-25`, X11 only). Browser takeover gate: 3000 ms quiet (`crates/orcel-browser-session/src/machine.rs:54`, `crates/orceld/src/takeover_gate.rs:44-58`), but its input source reads `GetLastInputInfo` and exists only on Windows (`crates/orceld/src/human_input.rs:1-46`) | CI: pure gate tests on every OS | P (gate), W (source) | LNX-L3-04: X11 source via MIT-SCREEN-SAVER; Wayland source UNVERIFIED (section 4); without a source, Visible mode refuses on Linux |
-| 13 | Clipboard | IMPLEMENTED | X11 through short-lived x11rb reads with a deadline; Wayland through wl-clipboard-rs data-control (`crates/orcel-provider-clipboard/src/unix.rs:8-20`) | CI: Xvfb and headless Sway live tests (`ci.yml:275-300`) | U (module), L (backends) | GNOME Mutter has no data-control protocol (ext): clipboard there UNVERIFIED |
+| 13 | Clipboard | PARTIAL | X11 through short-lived x11rb reads with a deadline; Wayland through wl-clipboard-rs data-control (`crates/orcel-provider-clipboard/src/unix.rs:8-20`) | CI: Xvfb and headless Sway live tests (`ci.yml:275-300`) | U (module), L (backends) | GNOME Mutter, the default session on the Ubuntu 24.04 floor, has no data-control protocol (ext): clipboard there is unavailable or UNVERIFIED (LNX-L3-06) |
 | 14 | Remote sessions (SG-000055) | FAIL-CLOSED | Lease management local-only, STRONG to create (`crates/orceld/src/remote_lease.rs:1-6`); workstation `Unknown` off Windows, so no remote dispatch (`crates/orceld/src/workstation.rs:63-66`); remote browser actions are never lease-covered (`crates/orceld/src/browser_remote.rs:5-17`) | CI: portable lease tests | P (policy), W (workstation) | LNX-L2-03: logind active/locked binding; remote coverage stays "ask every time" |
 | 15 | Orcel Browser engines | FAIL-CLOSED | Discovery verifies Chrome and Edge packages through `dpkg --verify`/`rpm -V` and root ownership (`crates/orcel-browser-host/src/discovery.rs:619-628`, `:981`); `engine_launch_admitted` refuses only macOS (`crates/orcel-browser-host/src/host.rs:518-528`), but the worker launcher is a stub off Windows (`worker_launch.rs:1682-1683`, `:4537-4545`) and `live_browser` is Windows-only (`crates/orceld/src/sg000039_main.rs:156-160`); engines per `prep/SG-000135_ORCEL_BROWSER.md:16-17` | CI: real Chrome install tree verified, copy refused (`ci.yml:142-155`) | L (discovery), U (SG-000115 A modules) | SG-000115 activation for Linux (F-7); S-07 residual |
 | 16 | Browser network confinement | FAIL-CLOSED | Windows' `0.0.0.0:9` no-route proxy reaches loopback on Unix (S-06, `SECURITY_INTEGRATION.md:40`); the loopback sink argv is test-only (`crates/orcel-browser-host/src/unix_confinement.rs:1-21`); B6b PID namespace evidence on the runner (`ci.yml:156-170`, `prep/SG-000115.md:239`) | CI: inert leak tests; B6b evidence line | U (sink), L (namespaces) | Section 6; finding 2 |
@@ -97,10 +97,10 @@ Linux is further along than macOS was at its M0 on the kernel side, and behind i
 | 21 | Crash recovery | IMPLEMENTED | fsynced journal plus parent directory fsync on Unix (`crates/orcel-journal/src/lib.rs:124-135`); owner liveness by `/proc` start time and `boot_id` (`crates/orcel-platform/src/process.rs:95-106`); `KillMode=control-group` ends a connection's tree (`orceld@.service:27`) | CI: workspace tests | U (journal), L (`/proc`) | Kill-and-restart journey under the socket unit (LNX-L1-07) |
 | 22 | Constrained processes and contained tier | IMPLEMENTED | Landlock ABI 3 or later + seccomp (sockets, `io_uring`, process creation, ptrace denied), no namespaces (`apps/orcel-contain/src/linux.rs:1-24`, `:333-343`); refuses without Landlock (`SECURITY_INTEGRATION.md:59`); Safe tier cgroup kill (`crates/orcel-provider-process/src/unix.rs:13-54`) | CI: `Contained tier / ubuntu-latest` (`ci.yml:856-862`, kernel and LSM printed at `:886-890`); cgroup step (`ci.yml:261-270`) | L | Full User shells absent (row 7) |
 | 23 | Install, uninstall, packaging | PARTIAL | deb, rpm, tarball; no maintainer scripts, no system service, no setuid (`distribution/linux/README.md:1-6`, `:26-72`); glibc 2.39 floor checked (`README.md:159-175`) | CI: install, systemd, tamper report, uninstall (`ci.yml:1881-1998`); Fedora 41 container (`ci.yml:2000`) | L | The CLI install flow (row 3); finding 4 |
-| 24 | Control Room | NOT STARTED | Headless TypeScript client runs on Linux; the Tauri shell job is Windows-only (`ci.yml:1344-1353`, `:1380-1382`) | CI: client against real `orceld` on `ubuntu-latest` | P (client) | L4, after Windows and macOS |
+| 24 | Control Room | NOT STARTED | Headless TypeScript client runs on Linux; the Tauri shell job is Windows-only (`ci.yml:1380-1382`) | CI: `Control Room client` job against real `orceld` on `ubuntu-latest` (`ci.yml:1339-1353`) | P (client) | L4, after Windows and macOS |
 | 25 | Release provenance and SBOM | IMPLEMENTED | Linux assets with `SHA256SUMS-linux.txt` and build-provenance attestations; publishing stays in the `release` environment (`release.yml:83-141`, `:220-261`) | Release workflow on `ubuntu-24.04` | L | No rebuild-for-identical-bytes check on Linux (`distribution/linux/README.md:165-168`) |
 
-**Counts:** IMPLEMENTED 8 (rows 2, 4, 13, 19, 20, 21, 22, 25); PARTIAL 8 (rows 1, 5, 6, 9, 10, 11, 12, 23); FAIL-CLOSED 8 (rows 3, 7, 8, 14, 15, 16, 17, 18; rows 3, 15 and 16 have native parts that are tested but not reachable); NOT STARTED 1 (row 24). **Parity YES: 0. Run by a person on a real Linux desktop: 0.**
+**Counts:** IMPLEMENTED 7 (rows 2, 4, 19, 20, 21, 22, 25); PARTIAL 9 (rows 1, 5, 6, 9, 10, 11, 12, 13, 23); FAIL-CLOSED 8 (rows 3, 7, 8, 14, 15, 16, 17, 18; rows 3, 15 and 16 have native parts that are tested but not reachable); NOT STARTED 1 (row 24). **Parity YES: 0. Run by a person on a real Linux desktop: 0.**
 
 ### What is Unix-shared with macOS
 
@@ -147,11 +147,11 @@ Today on Linux:
 - **SOFT** is a separate GTK4 process that Orcel ships (`apps/orcel-approval-helper-linux/src/main.rs:1-19`). It is not the Control Room or a webview. It is pinned, non-dumpable, gets a cleared environment and is bound to the request digest. It is still Orcel-drawn. Same-user residuals are recorded in S-04 (`SECURITY_INTEGRATION.md:38`): a same-user process can show the dialog on a compositor it controls, or click Approve through XTest on X11. Neither can supply the polkit password.
 
 Options for F-3, from strongest to weakest:
-- **(a) polkit for every approval.** Every SOFT approval also goes through polkit `auth_self`, with the GTK helper kept only as the read-only request display before it. Every approval then needs the password or fingerprint, so prompt fatigue is real. It matches the rule fully: only the OS agent can approve.
+- **(a) polkit for every approval.** Every SOFT approval also goes through polkit `auth_self`. The GTK helper must then become display-only or Deny-only: it shows the request and can refuse it, but has no Approve button, so no Orcel-drawn control is a decisive approving step. Today its Approve button is one (`apps/orcel-approval-helper-linux/src/main.rs:10-12`; the session gate that decides where it is shown is `crates/orcel-approval/src/linux.rs:35-43`). Every approval then needs the password or fingerprint, so prompt fatigue is real. It does not fully match the rule either: the polkit prompt is static and cannot show the request (`crates/orcel-approval/src/linux.rs:28-31`), so the person relies on the Orcel-drawn display to know what they are confirming, and a same-user process that controls the display (S-04) can show something else. (a) makes the OS agent the only approving step, not the only surface involved.
 - **(b) Keep the GTK helper for SOFT, polkit for STRONG.** This is the status quo. It is documented as the Linux counterpart of Windows' `MessageBoxW`, and has the S-04 residuals. The helper's Approve button is an approval drawn by Orcel code.
 - **(c) A portal dialog.** `xdg-desktop-portal` has no generic confirmation interface (ext), so this is not available. It is recorded only so that it is not proposed again.
 
-**Recommendation: (a) for anything authority-bearing on Linux (Full User lease, remote lease, emergency revoke, browser Full Access grants), and (b) only for workspace-scoped SOFT approvals, if the founder accepts the residual.** Under either option the app never shows an Approve or Grant button: approval and consent prompts are not design surfaces, and orceld raises them through the operating system (`docs/orcel/design-handoff/CONTRACT.md:53`). Linux text says "Linux will ask you to confirm" and points to the polkit agent.
+**Recommendation: (a), with the helper display-only or Deny-only, for anything authority-bearing on Linux (Full User lease, remote lease, emergency revoke, browser Full Access grants), and (b) only for workspace-scoped SOFT approvals, if the founder accepts the residual.** Under either option the app never shows an Approve or Grant button: approval and consent prompts are not design surfaces, and orceld raises them through the operating system (`docs/orcel/design-handoff/CONTRACT.md:53`). Linux text says "Linux will ask you to confirm" and points to the polkit agent.
 
 ## 6. Browser network confinement on Linux: genuine enforcement options
 
@@ -170,11 +170,12 @@ Activation acceptance (category B, needs F-7) must show with a real engine:
 - a listener on another loopback port and a public IP literal both receive zero bytes;
 - a WebRTC UDP probe gets no route;
 - the engine cannot reach `$XDG_RUNTIME_DIR/orcel/app-api.sock` (`prep/SG-000115.md:81`). A network namespace does not hide filesystem sockets, so this needs a mount namespace or a Landlock rule over the runtime directory: UNVERIFIED which;
-- the launch is refused on a host whose AppArmor policy denies the namespace.
+- the launch is refused on a host whose AppArmor policy denies the namespace;
+- if the browser host runs in a separate user unit (F-7), another same-user process cannot start that unit with arguments or an environment of its choosing. The unit takes no arguments from its instance name or the environment. Its executable and arguments are fixed in a unit file under a root-owned directory (a package install) or in the verified install. The host launches an engine only for a request that `orceld` authenticates over its own channel, and `orceld` sends one only after checking the host's peer identity and executable. A test shows that a start of the unit, or of a changed copy of it, by another same-user process launches no engine and gets no request.
 
 ## 7. Install, uninstall and zero-cost packaging
 
-Rules: no root unless an OS dialog grants it, and nothing that costs money. Orcel code never runs `sudo`, `su`, `pkexec` or `systemd-run` on its own. These are already refused names in the executable registry (`crates/orcel-policy/src/executable_registry.rs:149-155`).
+Rules: no root unless an OS dialog grants it, and nothing that costs money. Orcel's own code must never run `sudo`, `su`, `pkexec` or `systemd-run`. No guard enforces that today: a search of `crates/` at the audit base found such calls only in test code (`crates/orceld/src/app_api/tests.rs:1288`, and `crates/orcel-browser-host/src/unix_supervise.rs:1823`, a module compiled only into Unix test builds, `crates/orcel-browser-host/src/lib.rs:44-60`). The names listed in `crates/orcel-policy/src/executable_registry.rs:149-155` are refused for the agent's registered executables, which is a different guard and says nothing about Orcel's own code. LNX-L1-01 adds a test that scans the shipped Linux lifecycle code for these names and fails if one appears.
 
 | Option | Root? | Cost | State today | Recommendation |
 |---|---|---|---|---|
@@ -211,11 +212,11 @@ Acceptance:
 
 | Slice | Scope | Acceptance criteria (finite, testable) | Founder |
 |---|---|---|---|
-| LNX-L1-01 | `LinuxPlatform` in `orcel-lifecycle` (sibling of `MacosPlatform`): XP-17 layout, hash-verified versions under `$XDG_DATA_HOME/orcel`, unit files written and the socket enabled with `systemctl --user`, never root (refuses euid 0) | A `tests/linux_install.rs` on `Rust / ubuntu-latest` (lingering user manager, as `ci.yml:156-165`): install, verify, `orceld` answers `system.status` through the socket, uninstall leaves no unit, socket or payload. Refusals are tested for a tampered file, an unlisted file, a symlink, a hard link, a group-writable `bin/orcel`, a foreign-owned ancestor and root. Windows and macOS install tests unchanged | F-4 to switch `host_platform()` |
+| LNX-L1-01 | `LinuxPlatform` in `orcel-lifecycle` (sibling of `MacosPlatform`): XP-17 layout, hash-verified versions under `$XDG_DATA_HOME/orcel`, unit files written and the socket enabled with `systemctl --user`, never root (refuses euid 0) | A `tests/linux_install.rs` on `Rust / ubuntu-latest` (lingering user manager, as `ci.yml:156-165`): install, verify, `orceld` answers `system.status` through the socket, uninstall leaves no unit, socket or payload. Refusals are tested for a tampered file, an unlisted file, a symlink, a hard link, a group-writable `bin/orcel`, a foreign-owned ancestor and root. The `systemctl --user` call (the first process `orcel` spawns on Linux) is tested to run from a pinned absolute path (`/usr/bin/systemctl`, root-owned and writable by nobody else, else refused), never through a `PATH` lookup, with a cleared environment holding only `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`; `XDG_RUNTIME_DIR` must be absolute, owned by this user and mode 0700, or the command refuses before spawning (tests: a fake `systemctl` first on `PATH` is never run; a 0755 or foreign-owned runtime directory is refused; a planted environment variable does not reach the child). The source scan for `sudo`, `su`, `pkexec` and `systemd-run` (section 7) passes. Windows and macOS install tests unchanged | F-4 to switch `host_platform()` |
 | LNX-L1-02 | `per_os::LINUX_COMMANDS` explicit allowlist (finding 3) | A test that every command outside the list refuses on Linux before it reads or creates anything; Windows and macOS messages pinned by exact strings | F-4 |
 | LNX-L1-03 | `orcel` finds `orceld` from the verified install on a tarball install, and from `/usr/lib/orcel` on a package install (finding 5) | A test that a sibling `orceld` beside an installed `orcel` is never run; a test that a package `orceld` not owned by root is refused | none |
 | LNX-L1-04 | Package the `orcel` CLI and `orcel-mcp-host` in deb, rpm and tarball (closing the gap in `linux.rs:29-31`) | `dpkg -c` and `rpm -qlp` file lists match; glibc floor check passes; still no maintainer scripts | none |
-| LNX-L1-05 | Workspace containment on case-folded ext4 directories (`chattr +F`) | A test on a casefold loop device in CI (root only to create the image), or a recorded UNVERIFIED if the runner kernel lacks it | none |
+| LNX-L1-05 | Workspace containment on case-folded ext4 directories (`chattr +F`) | CI creates a casefold ext4 loop image (root only to create it) and requires `is_within` to refuse a case alias of the workspace root and of `.git`. Pass: every alias refused. Fail: any alias admitted, or the image cannot be created (the step fails; it does not record UNVERIFIED and pass) | none |
 | LNX-L1-06 | Network fetch transport on Linux and macOS (public HTTPS only, the same policy as WinHTTP) | `sg000040_security.rs` unchanged; live fetch against a fixture; leak tests | Dependency admission (F-12) |
 | LNX-L1-07 | Crash recovery under the socket unit | `orceld` killed mid-request; the next connection recovers the journal; audit chain verifies (`ci.yml` step on ubuntu) | none |
 | LNX-L1-08 | `orcel mcp stdio` through the installed copy; `orcel doctor` Linux checks (kernel, glibc, polkit action present, agent running, Secret Service reachable) | Test client lists tools and gets `system_status`; Full User tools refuse with `AUTHORITY_UNAVAILABLE`, audited; doctor reports each check as pass, fail or unknown without prompting | F-4 |
@@ -224,7 +225,7 @@ Acceptance:
 
 | Slice | Scope | Acceptance criteria | Founder |
 |---|---|---|---|
-| LNX-L2-01 | Full User lease on Linux: key from `getrandom`, runtime session bound to the logind session id and audit session (`crates/orcel-platform/src/session.rs:91-143`) | CI: lease refused without STRONG; revoke voids it; a different logind session cannot use it. HW: founder grants and revokes once | F-10 (activation) |
+| LNX-L2-01 | Full User lease on Linux: key from `getrandom`, runtime session bound to the logind session id and audit session (`crates/orcel-platform/src/session.rs:91-143`) | CI: lease refused without STRONG; revoke voids it. An unset audit session (`/proc/self/sessionid` = 4294967295, `source = "linux-no-audit-session"`), an audit session that logind does not confirm (`session_verified = false`), and a lingering user manager with no login session all fail closed with no lease created or used (`crates/orcel-platform/src/session.rs:97-143`). Hosted runners cannot create a second logind session, so "a different session cannot use it" is tested in CI through `linux_session` with injected values (a lease bound to session A refused under session B), and on hardware by the founder: a lease granted in the desktop session is refused from a second login (a TTY or SSH session of the same user). HW: founder grants and revokes once | F-10 (activation) |
 | LNX-L2-02 | Approval surface per F-3 | CI: headless fail-closed in debug and release with bypass variables set; HW: XP-10 manual check steps 1-5 pass on GNOME (Wayland) and KDE (`SECURITY_INTEGRATION.md:79-92`) | F-3, F-9 |
 | LNX-L2-03 | Workstation state from logind (`Active`, `LockedHint`, `Remote`) for SG-000055 | Tests: locked, inactive, remote and switched sessions fail closed; remote browser actions still ask every time (`browser_remote.rs:16-17`) | F-10 |
 | LNX-L2-04 | Tunnel client as a systemd user unit, supervised like Windows | CI: unit starts, stops and refuses a changed setup while running; `orcel-mcp-host` allowlist pinned per OS | none for CI |
@@ -240,14 +241,14 @@ Acceptance:
 | LNX-L3-03 | Wayland stance per F-8 (stay unavailable, or portal routes with the system dialog) | Refusal tests stay green; if portals are chosen, the HW run shows the portal dialog and a denied portal leaves nothing sent | F-8 |
 | LNX-L3-04 | 3-second pause source on Linux: X11 via MIT-SCREEN-SAVER; Wayland per compositor or Visible refused | Gate tests with the Linux source: input within 3000 ms refuses with `HUMAN_TAKEOVER`, resumes only after a new observation; a missing source refuses Visible mode | none |
 | LNX-L3-05 | Browser (SG-000115 category B for Linux) with N1 network namespace + N2 Landlock, and the unit design that resolves finding 2 | Section 6 activation acceptance on `ubuntu-latest` with Chrome installed; Edge qualified separately | F-7 |
-| LNX-L3-06 | Clipboard on GNOME (no data-control) | HW: read and write either work or report `PROVIDER_UNAVAILABLE` with a reason | F-9 |
+| LNX-L3-06 | Clipboard on GNOME (no data-control) | HW on GNOME Wayland at the floor: a read and a write either round-trip the exact text or return `PROVIDER_UNAVAILABLE` with a reason naming the missing protocol. Fail: any hang over the read deadline, any other error, any write that changes the clipboard while reporting unavailable, or any XWayland fallback | F-9 |
 
 ### L4 Control Room on Linux (after Windows and macOS are stable)
 
 | Slice | Scope | Acceptance criteria | Founder |
 |---|---|---|---|
 | LNX-L4-01 | Build the SG-000119 Tauri shell for Linux (WebKitGTK), unchanged config: strict CSP, no remote content, no shell or filesystem plugins, no updater, no Approve, no Stop | `ubuntu-latest` build and CSP/capability tests | Opening the Linux leg |
-| LNX-L4-02 | Read-only views against the Linux socket; Orca screen reader check | CI plus HW Orca run | F-9 |
+| LNX-L4-02 | Read-only views against the Linux socket; Orca screen reader check | CI: the views have accessible names and roles (automated check). HW: Orca reads the name and state of every view's controls and status fields. Fail: any control or status field Orca cannot name, or any view reachable only by pointer | F-9 |
 
 ### L5 qualification (release v0.5.0 if F-1 confirms)
 
@@ -256,7 +257,7 @@ Acceptance:
 | LNX-L5-01 | Native end-to-end journey with a real MCP client on Linux | HW evidence lines on GNOME and KDE | F-9 |
 | LNX-L5-02 | Linux release security review (counterpart of `docs/security/RELEASE_SECURITY_REVIEW.md`) | Independent review record on the final head | none |
 | LNX-L5-03 | Packaging per F-6: tarball + `orcel install`, deb and rpm, uninstall on the floor distributions | CI on `ubuntu-24.04`, Ubuntu and Fedora containers; HW install through a graphical package installer | F-6 |
-| LNX-L5-04 | Rebuild check for identical bytes of the Linux packages, as Windows has (`README.md:165-168`) | A second build compares digests or records each difference | none |
+| LNX-L5-04 | Rebuild check for identical bytes of the Linux packages, as Windows has (`README.md:165-168`) | A second independent build on a fresh runner from the same commit. Pass: every file in the deb, rpm and tarball has the same SHA-256. Fail: any digest differs; each difference is listed, and the step stays red until it is fixed or the founder records it as an accepted exception | none |
 | LNX-L5-05 | Parity sign-off: every row of section 3 cited again with HW evidence | Updated matrix | Calling Linux supported (F-13) |
 
 ## 10. Founder decisions needed
@@ -279,8 +280,8 @@ Each decision is asked explicitly. A general go-ahead does not settle any of the
 
 **F-3. The SOFT approval surface (section 5).**
 - Why: the GTK helper is Orcel-drawn, and the rule says approvals stay in OS dialogs.
-- Steps: choose (a) polkit for every approval, (b) keep the helper for SOFT, or (a) for authority-bearing approvals and (b) for workspace SOFT (recommended).
-- Security impact: (a) removes the S-04 SOFT residuals for the covered approvals, at the cost of more password prompts.
+- Steps: choose (a) polkit for every approval with the helper made display-only or Deny-only, (b) keep the helper for SOFT, or (a) for authority-bearing approvals and (b) for workspace SOFT (recommended).
+- Security impact: under (a) the only approving step is the OS agent's password or fingerprint; the helper loses its Approve button, so a same-user click on it can no longer approve. (a) does not remove the S-04 display residual: the polkit prompt is static and cannot show the request (`crates/orcel-approval/src/linux.rs:28-31`), so what the person confirms is still described by the Orcel-drawn display. More password prompts.
 - Verification: XP-10 tests per option; the HW run (F-9).
 - Blocks: LNX-L2-02 and every authority activation on Linux.
 
@@ -300,16 +301,16 @@ Each decision is asked explicitly. A general go-ahead does not settle any of the
 
 **F-6. Privileged install routes (section 7, finding 4).**
 - Why: package installs and the tarball's polkit action need root.
-- Steps: approve documenting the graphical package installer (PackageKit, polkit dialog) as the default, and a `pkexec install` command the person runs for the tarball's polkit action. Orcel never runs either.
-- Security impact: root is granted only in polkit's dialog by the person.
-- Verification: HW install on the floor distributions; CI keeps refusing root in `orcel`.
+- Steps: approve documenting the graphical package installer (PackageKit, polkit dialog) as the default, and a `pkexec install` command the person runs for the tarball's polkit action. Before running it, the person checks the policy file's SHA-256 against the value published in `SHA256SUMS-linux.txt` for that release. Orcel never runs either.
+- Security impact: root is granted only in polkit's dialog by the person. The installed action must stay exactly `allow_active=auth_self`, `allow_any=no`, `allow_inactive=no` (`distribution/linux/ai.orcel.approve.policy:33-37`). A wider default would let polkit approve without the person.
+- Verification: HW install on the floor distributions; the person's digest check matches; `orcel doctor` reads the installed action with `pkaction --verbose` and fails unless the three defaults are exactly those values; CI keeps refusing root in `orcel`.
 - Blocks: LNX-L2-02 for tarball users, LNX-L5-03.
 
 **F-7. Activate SG-000115 for Linux, and choose the network enforcement (section 6).**
 - Why: the browser on Linux is new authority, and S-07 (package-database verification) is weaker than Authenticode or codesign.
 - Steps: accept or reject the S-07 residual; approve N1 + N2 with refusal where unavailable (or N3 through an OS dialog); approve a separate hardened user unit for the browser host that admits user, PID and network namespaces, while `orceld@.service` keeps `RestrictNamespaces=yes`.
 - Security impact: genuine kernel enforcement of the engine's routes; `orceld`'s own restrictions unchanged.
-- Verification: the section 6 activation acceptance with a real engine.
+- Verification: the section 6 activation acceptance with a real engine, including the criterion that another same-user process cannot start the browser-host unit with arguments of its choosing.
 - Blocks: LNX-L3-05, browser parity.
 
 **F-8. Wayland input and capture.**
