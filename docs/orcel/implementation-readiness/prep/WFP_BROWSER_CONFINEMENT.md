@@ -29,20 +29,23 @@ Related evidence:
 
 ## Decision in brief
 
-- **WFP can enforce "this executable reaches nothing but one loopback port"
-  at the OS level.** Filters at the ALE layers, conditioned on the
-  executable's app ID, refuse TCP connections (IPv4 and IPv6), UDP binds
-  (so UDP sends, QUIC and direct DNS too), listens and inbound accepts, and
-  they leave every other program alone. The prototype holds each of these
-  facts in a CI test on an elevated runner.
+- **OS-enforced for the engine's own sockets; not containment against code
+  execution in the engine.** That is the verdict, and the threat model below
+  says what it means for each tier.
+- **What WFP enforces, measured:** filters at the ALE layers, conditioned on
+  the executable's app ID, refuse the engine image's own TCP connections
+  (IPv4 and IPv6), UDP binds (so UDP sends, QUIC and direct DNS), listens
+  and inbound accepts, except one permitted loopback port, and they leave
+  every other program alone. The prototype holds each of these facts in a CI
+  test on an elevated runner.
 - **WFP attributes traffic per executable path, per package (AppContainer)
   SID or per token (user and group SIDs). It has no per-process, per-job or
   per-process-tree condition.** So the boundary WFP can draw around a browser
   depends on what identifies the browser's processes:
-  - The **executable path** (`FWPM_CONDITION_ALE_APP_ID`) works with stock
-    engines today. It covers every process started from that path, and none
-    started from any other path, including the browser's own children of
-    other images.
+  - The **executable path** (`FWPM_CONDITION_ALE_APP_ID`), or a directory of
+    paths if a prefix match works, is usable with stock engines. It covers
+    every process started from that path, and none started from any other
+    path, including the browser's own children of other images (measured).
   - A **package SID** (`FWPM_CONDITION_ALE_PACKAGE_ID`) would follow the
     whole process tree, but stock engines do not run in an AppContainer
     (PR #887).
@@ -53,19 +56,60 @@ Related evidence:
   - Orcel runs the engine from an **Orcel-owned, administrator-only engine
     directory**. It is never the installed Edge or Chrome path, which the
     user's own browser shares.
-  - **Persistent WFP filters**, written by the elevated installer under
+  - **Persistent hard WFP filters**, written by the elevated installer under
     Orcel's provider, allow every executable in that directory exactly one
     thing: TCP to the broker's loopback port. Everything else is blocked.
   - **The broker** (Orcel's own egress proxy, outside the engine) decides
-    destinations per lifetime.
-  - WFP makes the broker the engine's only way out. The broker's policy is
-    then enforced, not advisory.
-- **This is not universal containment.** A compromised browser process runs
-  as the user, so it can start or act through processes of other images,
-  which the app-ID filters do not cover. WFP alone cannot close that.
-  Closing it needs a token-level identity for the engine: an AppContainer,
-  blocked by engine compatibility, or a separate identity, which by founder
-  decision is not the default. The residuals section lists what stays open.
+    destinations per lifetime. The engine is started with a fixed
+    `--proxy-server` pointing at it and with the engine policies listed
+    under "Options for the two measured gaps".
+  - For an uncompromised engine, WFP removes every route around the broker
+    that the engine's own sockets could take. That claim waits on row 21
+    (the real engine measured under these filters); until then nothing in
+    production may say the broker's policy is OS-enforced.
+- **This is not containment of a compromised browser process.** Code running
+  in the engine runs as the user. It can start or act through processes of
+  other images, the DNS Client service and other OS services, none of which
+  the app-ID filters cover. Closing that needs a token-level identity for
+  the engine: an AppContainer, blocked by engine compatibility, or a
+  separate identity, which by founder decision is never the default.
+
+## Threat model
+
+Two tiers, stated separately so that neither claim borrows from the other.
+
+**Tier A: an uncompromised engine, steered by a misled or prompt-injected
+agent.** The engine's code is the vendor's and runs as designed; the agent
+driving it asks for the wrong things.
+
+- What enforces the boundary: path-scoped WFP filters on the engine image
+  (no socket of the engine's own reaches anything but the broker port), a
+  fixed broker proxy (no WPAD, no direct mode), and the broker's per-lifetime
+  destination decisions.
+- What the engine policies add: they stop an uncompromised engine from
+  starting other images, launching external protocol handlers or opening
+  file and UNC paths, which are the routes around WFP an honest engine
+  could be asked to take.
+- Status: the filter half is measured with a test executable (rows 1 to
+  17). The tier A claim becomes a production claim only after row 21 (the
+  real engine, from the Orcel-owned directory, under these filters and
+  policies) passes. Row 21 is a gate.
+
+**Tier B: a compromised browser process.** Code execution inside the
+engine's browser or network process.
+
+- NOT contained. Such code runs with the user's token and can reach
+  processes of other images, the DNS Client service and other OS services
+  (file sharing, update and transfer services, COM servers). The app-ID
+  filters do not cover any of them, and the engine policies are settings the
+  compromised process does not have to honour.
+- What still helps: the job object ends the whole tree when the lifetime
+  ends, and a foreign image seen in the job is treated as compromise (the
+  lifetime is ended and an alert raised). That limits duration; it does not
+  prevent egress.
+- Containment for tier B needs the strict opt-in tier (a per-lifetime token
+  identity, a dedicated account, or a VM), described under "Options for the
+  two measured gaps".
 
 ## Who owns the filters
 
@@ -85,10 +129,12 @@ Related evidence:
      reading need only `FWPM_ACTRL_ENUM` and `FWPM_ACTRL_READ` on Orcel's
      objects. The installer grants them to the service SID, through the
      security descriptor passed to `FwpmProviderAdd0`, `FwpmSubLayerAdd0` and
-     `FwpmFilterAdd0`. Before it issues any browser lease, the Authority
-     checks that every expected filter is present, unchanged and owned by
-     Orcel's provider. If the policy is missing it refuses, with a typed
-     failure, and never launches unconfined.
+     `FwpmFilterAdd0`. (The prototype passes a null descriptor, the BFE
+     default, so it proves nothing about the virtual account's rights; row
+     19 measures them.) Before it issues any browser lease, the Authority
+     checks the policy as "Integrity of the policy" describes. If the policy
+     is missing or different it refuses, with a typed failure, and never
+     launches unconfined.
   3. **Only if per-lifetime filters are ever needed** does the installer
      grant the service SID add and delete rights scoped to Orcel's provider
      and sublayer. orceld would then ask over the existing authenticated
@@ -113,9 +159,16 @@ Production keys (fixed, proposed here, never reused by the prototype):
 - **One sublayer holds all of Orcel's filters.** Arbitration inside a
   sublayer picks the highest-weight matching filter, so the loopback permit
   (weight 10) outranks the blocks (weight 1).
-- **Across sublayers, a hard block wins.** Orcel's blocks therefore hold
-  even when Windows Firewall permits the traffic. The sublayer weight only
-  orders evaluation.
+- **Across sublayers, a block does not always win.** Sublayers are evaluated
+  from the highest weight down. A filter flagged
+  `FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT` is hard: lower-weight sublayers
+  cannot override it. So a hard permit in a sublayer weighted above Orcel's
+  can override Orcel's blocks, and so can a callout driver (VPN, antivirus
+  and EDR products install them). Orcel's mitigations are in "Integrity of
+  the policy"; the prototype measures both directions (rows 25 and 26).
+- **Orcel's blocks are hard and its sublayer weight is high**
+  (`ORCEL_SUBLAYER_WEIGHT` = `0xF000` in the prototype). A third party can
+  still register a higher weight, so weight alone is not a guarantee.
 - Orcel adds no filter without an app-ID condition, so no other program's
   traffic matches any Orcel filter.
 
@@ -145,6 +198,52 @@ Production keys (fixed, proposed here, never reused by the prototype):
   machine is touched. The uninstaller must report "left" if any object
   could not be deleted, never "removed".
 
+## Integrity of the policy
+
+Presence of Orcel's filters is not enough: another product's filters can
+override them (see "Keys and object layout"). Before each browser lease the
+Authority:
+
+1. **Compares filter contents, not a count.** Every filter under Orcel's
+   provider must match the expected set exactly: layer, sublayer, action,
+   the hard flag, weight and every condition value. Any extra, missing or
+   changed filter refuses the lease.
+2. **Runs a behaviour probe.** A small canary executable inside the engine
+   directory (so the same filters cover it) tries a non-loopback TCP
+   connect, a UDP bind and a raw DNS query. All three must fail with the WFP
+   refusal; any success, or a different error, refuses the lease. This
+   catches overrides that a content comparison cannot see, such as a
+   higher-weight third-party permit or a callout.
+3. **Subscribes to filter changes** (`FwpmFilterSubscribeChanges0`) for the
+   lifetime of every lease. A change to Orcel's filters, or a new filter at
+   the same layers in a higher-weight sublayer, revokes the active leases
+   and ends their jobs until the checks pass again.
+
+Plan: measure the probe and the subscription against one third-party
+filtering product on a test machine, recording whether its filters or
+callouts override Orcel's hard blocks.
+
+## Engine updates
+
+- **The filters must not need rewriting for every engine update,** or each
+  update would need a UAC prompt. Two ways:
+  - a stable engine path with an atomic swap: the new version is staged
+    beside the old one and swapped in by rename, so the filtered paths do
+    not change; or
+  - a directory prefix filter (row 23), if the engine accepts it, so any
+    image inside the directory is covered whatever its version folder.
+- **A narrow updater** gets write access to the engine directory only. It
+  installs only builds whose Authenticode signature names the expected
+  publisher, and the Authority re-runs the integrity checks after every
+  swap.
+- **An update deadline:** if the engine is older than the latest release by
+  more than the agreed service-level period, the Authority refuses leases
+  until it is updated. Security fixes in the engine matter more under tier
+  B than any filter does.
+- **Engine choice:** Chrome for Testing is designed to run from any folder.
+  Whether Edge runs at all from a copied folder is not measured; that is a
+  plan item before Edge can use this design.
+
 ## Attribution: the conditions, evaluated
 
 **Per executable path: `FWPM_CONDITION_ALE_APP_ID` (prototype).**
@@ -165,8 +264,9 @@ Production keys (fixed, proposed here, never reused by the prototype):
     blocked (`scoped.child_same_image.*`). Chromium's own children
     (renderer, GPU, network, utility and crash handler) are the same image,
     so they are covered. Edge ships helper executables (for example its
-    identity and notification helpers); each must be in the engine
-    directory and named by its own filter.
+    identity and notification helpers); each must be covered, by a
+    directory prefix filter or by an enumerated filter set (see "Options
+    for the two measured gaps").
   - **It does not distinguish lifetimes.** Every lifetime of the same path
     gets the same policy. That is acceptable only when the WFP policy is
     the same for all of them, which the broker design makes it.
@@ -195,8 +295,9 @@ Production keys (fixed, proposed here, never reused by the prototype):
     an administrator setting.
 - Verdict: not feasible with stock engines today. Plan: measure Chrome for
   Testing and Edge in a registered AppContainer with `internetClient` and
-  `privateNetworkClientServer` on the CI runner. If an engine renders there,
-  this replaces app-ID attribution.
+  `privateNetworkClientServer` on the CI runner, with a second variant that
+  disables the crash handler (the PR #887 failure point). If an engine
+  renders there, this replaces app-ID attribution.
 
 **Per token: `FWPM_CONDITION_ALE_USER_ID` (a security descriptor matched
 against the process token).**
@@ -242,6 +343,9 @@ against the process token).**
 | `ALE_RESOURCE_ASSIGNMENT_V4/V6` | block app ID + protocol not TCP | UDP binds, explicit or implicit, wildcard `0.0.0.0` / `[::]` included; other non-TCP sockets |
 | `ALE_AUTH_LISTEN_V4/V6` | block app ID | TCP listen |
 | `ALE_AUTH_RECV_ACCEPT_V4/V6` | block app ID | inbound connections and first inbound datagrams to the process |
+| `ALE_AUTH_LISTEN_V4` (broker port guard) | block local port = broker port and app ID is not the broker | no other program can listen on the broker port |
+
+All blocks are hard (`FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT`).
 
 - **TCP binds are not blocked at resource assignment.** An outbound TCP
   connect binds implicitly, and the permitted loopback connect needs that
@@ -268,8 +372,11 @@ against the process token).**
     engine's resolver rules (`MAP * ~NOTFOUND`, SG-000108) answer
     everything else locally.
     - Those rules are engine flags, not OS enforcement.
-    - The OS-level candidate is a WFP RPC-layer filter (`FWPM_LAYER_RPC_UM`)
-      on the DNS Client interface for the engine's calls. Not measured.
+    - A WFP RPC-layer filter (`FWPM_LAYER_RPC_UM`) on the DNS Client
+      interface is expected not to work: the caller's token there is the
+      user's, the same as every other program of the user, so it cannot
+      single out the engine. Until it is measured, plan on accepting and
+      documenting the residual, plus the engine flags.
 - **IPv6:** every block has a V6 twin. The only permit is IPv4 loopback, so
   no IPv6 traffic is permitted at all.
 - **QUIC / UDP 443:** no UDP socket can be bound, so QUIC cannot start.
@@ -280,6 +387,10 @@ against the process token).**
   so it is unaffected.
   - In production the port is the broker's. The broker must authenticate
     each lifetime on it, because the permit names a port, not a peer.
+  - Nothing else may own that port. A hard block at `ALE_AUTH_LISTEN_V4` for
+    the port, for every app ID except the broker's, stops another program
+    listening there (row 24), and the broker binds with
+    `SO_EXCLUSIVEADDRUSE` so no socket can share or take over its address.
 - **WebSocket:** a TCP connect, so the same filters apply.
 - **Redirects:** each redirect target is a new connection (or a new request
   through the broker), classified when it connects. With the broker design
@@ -315,8 +426,17 @@ against the process token).**
   services), are not covered by app-ID filters. Job objects (no breakaway,
   kill on close, UI limits) bound what the engine starts directly, but they
   do not confine its network.
-- **System services acting for the engine,** DNS resolution in particular,
-  are attributed to the service.
+- **System services acting for the engine** are attributed to the service,
+  not the engine:
+  - DNS resolution (the DNS Client service);
+  - file access to UNC paths, which goes over SMB through the workstation
+    service, or over WebDAV through the WebClient service;
+  - proxy auto-discovery (WPAD), which the WinHTTP auto-proxy service
+    performs.
+
+  The engine policies (no file or UNC URLs, a fixed proxy) keep an
+  uncompromised engine off these channels; they do not bind a compromised
+  one.
 - Both close only with token-level attribution: an AppContainer that the
   engine can run in, or a separate identity.
 
@@ -327,40 +447,69 @@ and what still leaks.
 
 ### Children of other images (measured: `scoped.child_other_image.*` all allowed)
 
-1. **Refuse children of other images with job-object limits.**
-   - What exists: the dispatch job already denies breakaway and kills the
-     tree on close. `JOB_OBJECT_LIMIT_ACTIVE_PROCESS` caps how many processes
-     the job holds. No job limit selects by image, and the all-or-nothing
-     child-process policy (`PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY`)
-     would also stop the engine's own renderer, GPU and utility processes.
-   - What can be added: the job's completion port reports every new process
-     (`JOB_OBJECT_MSG_NEW_PROCESS`). The Authority, which holds the job,
-     could end any process whose image is not on the engine allowlist.
-   - Trade-off: this reacts after the process starts. Until it is ended,
-     the process is unconfined and can send traffic. It detects and ends;
-     it does not prevent.
-2. **Allowlist the engine's own helper executables, all in the
-   administrator-only engine folder, each with its own path filters.**
-   - Every executable the engine ships (for Edge, its identity,
-     notification and other helpers) gets the same filter set as the main
-     image, so every helper the engine starts from its own folder is
-     confined.
-   - Trade-off: it covers only images inside that folder. A child started
-     from any other path (a system tool, or a program reached through a
-     same-user broker) is still unconfined. The allowlist must be rebuilt
-     with each engine version, and a missed helper is an unconfined helper
-     until the installer runs again.
-3. **AppContainer for helpers where possible.**
-   - A helper that runs in a no-capability AppContainer is denied network
-     access by its token, whatever its path, and so are its own children.
-   - Trade-off: it applies only to helpers the engine starts through a path
-     Orcel controls, and that work in a container. The main engine does not
-     (PR #887), and the engine starts most helpers itself, so Orcel cannot
-     choose their token. It narrows the gap without closing it.
+**1. Directory-wide coverage, built so nothing can be missed (preferred).**
 
-Combined, options 2 and 1 confine the engine's own helpers and end any
-foreign child quickly, but a foreign child still has network access until
-it is ended. Prevention needs token-level attribution (see Residuals).
+- First choice: one `FWP_MATCH_PREFIX` filter set on
+  `FWPM_CONDITION_ALE_APP_ID` for the engine directory. Row 23 tests
+  whether the engine accepts it and whether it covers two different
+  executables in the directory but not one outside.
+- If the prefix match is refused or does not cover them: the installer
+  enumerates every PE file in the engine directory (any extension, every
+  subfolder) and adds the full filter set for each. The Authority, before
+  each lease, compares the directory listing with the filter set; any PE
+  without filters refuses the lease.
+- Trade-off: it covers every image inside the directory, and only those.
+  A child started from any other path is still unconfined; options 2 and 3
+  reduce how that can happen and react when it does.
+
+**2. Engine policies that keep an uncompromised engine from starting other
+images or reaching file and UNC paths.** Set as machine policy for the
+Orcel engine (or as launch flags where a policy has no flag form):
+
+- `NativeMessagingBlocklist` = `*` (no native messaging hosts);
+- no external protocol launches: `AutoLaunchProtocolsFromOrigins` empty and
+  external protocol dialogs disabled;
+- `DownloadRestrictions` = 3 (no downloads);
+- `URLBlocklist` containing `file://*`, which covers UNC paths opened as file
+  URLs;
+- no extension installs and no web-app (PWA) installs;
+- a fixed `--proxy-server` pointing at the broker, so proxy auto-discovery
+  (WPAD) is never used;
+- host resolver rules that answer every name locally
+  (`MAP * ~NOTFOUND`, SG-000108).
+
+Trade-off: these bind only an engine that honours them (tier A). A
+compromised process ignores them.
+
+**3. Treat a foreign image as compromise.** The job's completion port
+reports every new process (`JOB_OBJECT_MSG_NEW_PROCESS`). Any process in the
+job whose image is outside the engine directory ends the whole lifetime's
+job and raises an alert.
+
+- What exists: the dispatch job already denies breakaway and kills the tree
+  on close. No job limit selects by image, and the all-or-nothing
+  child-process policy (`PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY`) would
+  also stop the engine's own renderer, GPU and utility processes.
+- Trade-off: this reacts after the process starts. Until the job ends, the
+  foreign process is unconfined and can send traffic. It limits duration
+  and makes the event visible; it does not prevent.
+
+**4. AppContainer for helpers where possible.** A helper started in a
+no-capability AppContainer is denied network access by its token, whatever
+its path, and so are its own children. Trade-off: it applies only to
+helpers Orcel starts itself and that work in a container; the engine starts
+most helpers itself. It narrows the gap without closing it.
+
+**5. Strict opt-in tier (never the default).** For users who need tier B
+containment:
+
+- an S4U logon of the same user with a per-lifetime group SID, matched by
+  `FWPM_CONDITION_ALE_USER_ID`, so the whole tree is attributed whatever
+  the image (to be measured; costs are under "Per token");
+- a dedicated Windows account for the engine, as an explicit opt-in only
+  (founder: never the default);
+- a virtual machine (Hyper-V or Windows Sandbox), available only on Windows
+  Pro and Enterprise; Windows Home has neither.
 
 ### The system resolver (measured: `scoped.dns_system_resolver=resolved-2`)
 
@@ -369,13 +518,12 @@ it is ended. Prevention needs token-level attribution (see Residuals).
      answer every name locally (`MAP * ~NOTFOUND`), so it never needs the
      system resolver. The broker resolves the destinations it allows.
    - OS-level part: a WFP RPC-layer filter (`FWPM_LAYER_RPC_UM`) on the DNS
-     Client interface for the engine's calls. Whether that layer can match
-     the calling executable is not measured.
-   - What leaks: without the RPC filter, the resolver rules are engine
-     flags, not OS enforcement. A compromised engine can still ask the DNS
-     Client service, and query names reach the configured DNS server. With
-     a working RPC filter, nothing leaks through this route; the broker's
-     own lookups reveal only names the broker chose to allow.
+     Client interface. Expected not to work: the caller's token is the
+     user's, so it cannot single out the engine. Not measured.
+   - What leaks: the resolver rules are engine flags, not OS enforcement.
+     An uncompromised engine resolves nothing; a compromised engine can
+     still ask the DNS Client service, and query names reach the configured
+     DNS server.
 2. **Set a per-process DNS policy, if one exists.**
    - Windows has no per-process DNS policy that we know of. The Name
      Resolution Policy Table (NRPT) and per-interface DNS settings are
@@ -388,27 +536,31 @@ it is ended. Prevention needs token-level attribution (see Residuals).
    destinations.**
    - The engine still cannot connect anywhere but the broker (rows 3 to 8),
      so a resolved address is useless to it for connecting.
-   - What leaks: the query names themselves. Data encoded in a name reaches
-     the configured DNS server and anything on its path, at low bandwidth.
-     Answers come back to the engine, so it also learns whether a name
-     exists. This is outbound disclosure through name lookups, not a
-     connection.
+   - What leaks: the query names themselves, and the answers. Data encoded
+     in names reaches the configured DNS server and anything on its path,
+     and answers carry data back. DNS tunnelling moves enough data for
+     cookies, session tokens and credentials, so this is a real exfiltration
+     channel, not a trickle. It is open only to code that is already
+     running in the engine (tier B); an uncompromised engine with the
+     resolver rules makes no such queries.
 
 ## Test matrix
 
 Evidence keys are printed by `crates/orcel-wfp/tests/wfp_confinement.rs` as
 `WFP-EVIDENCE <key>=<outcome>`, in the "WFP browser confinement prototype"
-step of Rust / windows-latest. That step fails unless both tests pass and
+step of Rust / windows-latest. That step fails unless every test passes and
 every listed key is printed.
 
 - **Outcomes:** `allowed`; `blocked` (WSAEACCES, WFP's ALE refusal);
   `error-<code>` (anything else, printed as it happened).
 - **Required** rows fail the test if violated. **Recorded** rows are printed
   and judged here.
-- **Status:** measured. CI run 47122572438, job 144310194758 (Rust /
-  windows-latest, elevated runner) on commit `94c39071`: all three tests
-  passed and every listed key was printed. The outcomes below are that
-  job's printed lines.
+- **Status:** rows 1 to 17 were measured in CI run 47122572438, job
+  144310194758 (Rust / windows-latest, elevated runner) on commit
+  `94c39071`: all three tests passed and every listed key was printed.
+  Their blocks were soft then; this revision makes them hard, and the next
+  run repeats them. Rows 23 to 26 are added in this revision and are
+  measured by the next run on this PR. Rows 27 to 31 are planned.
 
 | # | Property | Measured evidence | Verdict |
 |---|---|---|---|
@@ -430,21 +582,32 @@ every listed key is printed.
 | 16 | Owner killed: dynamic objects removed | `owner_kill.owner_ready=9`, `owner_kill.filters_before=9`, `owner_kill.filters_left=0`, `owner_kill.provider=removed`, `owner_kill.cleanup_ms=43` | Feasible |
 | 17 | Established connection after a block is added | `established_connect_before_filters=allowed`, `established_after_block=error-10053` | Feasible on loopback: measured as aborted with 10053; a remote flow is not measured |
 | 18 | Policy survives an Authority crash and reboot | not in this prototype | Not measured; feasible by design (persistent flags); plan: an elevated CI test that adds persistent objects, enumerates them from a new process, then deletes them |
-| 19 | Policy owned by the Authority / installer, not the user | not in this prototype | Not measured; plan: measure the virtual account's rights after the installer grants enum and read on Orcel's objects |
+| 19 | Policy owned by the Authority / installer, not the user; the Authority can read it | not in this prototype (it passes a null security descriptor) | Not measured; plan: install objects with a descriptor granting the service SID enum and read, then measure that the virtual account can enumerate and read them and cannot add or delete |
 | 20 | Attribution per lifetime | app ID is per path (rows 12-13) | Not feasible with WFP and stock engines; package SID blocked by PR #887; per-lifetime group SID not measured |
-| 21 | Real engine confined | not in this prototype | Not measured; plan: run the qualified Chrome from a copied Orcel-owned folder under these filters and repeat the SG-000108 endpoint and egress probes |
-| 22 | Universal containment of a compromised browser process | rows 9 and 13 | Not feasible with WFP alone (residuals) |
+| 21 | Real engine confined (gate before any production claim) | not in this prototype | Not measured; plan: run Chrome for Testing from a copied Orcel-owned folder under these filters and the engine policies, and repeat the SG-000108 endpoint and egress probes. No production text may claim OS enforcement of the broker's policy before this row passes |
+| 22 | Containment of a compromised browser process (tier B) | rows 9 and 13 | Not feasible with WFP alone (threat model, residuals) |
+| 23 | One prefix filter covers a directory | `prefix.filter_add`, `prefix.first_in_dir` = blocked, `prefix.second_in_dir` = blocked, `prefix.outside_dir` = allowed (required if the filter is accepted) | Next CI run on this PR |
+| 24 | Only the broker can listen on the broker port | `listen_guard.other_image` = blocked, `listen_guard.broker_image` = allowed, `listen_guard.other_image_other_port` = allowed (required) | Next CI run on this PR |
+| 25 | Hard blocks hold against a hard permit in a lower-weight sublayer | `arbitration.baseline` = blocked, `arbitration.lower_sublayer_hard_permit` = blocked (required) | Next CI run on this PR |
+| 26 | A hard permit in a higher-weight sublayer | `arbitration.higher_sublayer_hard_permit` (recorded) | Next CI run on this PR; expected to override, which is why "Integrity of the policy" probes behaviour |
+| 27 | No ICMP from the engine image | planned | Plan: a probe that sends an ICMP echo through the ICMP API (`IcmpSendEcho`) under the filters |
+| 28 | No LLMNR | planned | Plan: UDP 5355 is covered by the bind block; probe it explicitly, and record whether name resolution reaches LLMNR through the DNS Client service |
+| 29 | No mDNS | planned | Plan: UDP 5353, as row 28 |
+| 30 | No NetBIOS name service or session | planned | Plan: UDP 137 and TCP 139 probes |
+| 31 | No UNC access from the engine | planned, after the engine policies are in place | Plan: with the policies applied, navigate the real engine to a file URL on a UNC path and confirm it is refused; record that SMB traffic, if any, is the workstation service's |
 
 ## What remains
 
 - A founder decision on the engine directory: a copy of the qualified engine
   per version under an administrator-only Orcel path, written by the
-  elevated installer.
-- An installer slice that writes and removes the persistent policy, and
-  Authority verification before each browser lease.
-- Rows 18, 19 and 21 measured on the CI runner, and an inbound-accept probe
+  elevated installer, with the update path of "Engine updates".
+- An installer slice that writes and removes the persistent hard policy,
+  and the Authority checks of "Integrity of the policy" before each lease.
+- Row 21, the gate, then rows 18, 19, 27 to 31, and an inbound-accept probe
   for row 10.
-- AppContainer re-measurement with capabilities (the package-SID route),
-  and a measurement of the RPC-layer DNS filter.
+- AppContainer re-measurement with capabilities, with and without the crash
+  handler (the package-SID route).
+- A measurement against one third-party filtering product.
+- A check of whether Edge runs from a copied folder.
 - A founder choice among the options for the two measured gaps (children of
   other images, the system resolver). Neither is solved yet.

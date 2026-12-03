@@ -30,7 +30,9 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use orcel_wfp::wfp::{self, ConfinementSpec, Engine, SessionKind, GUID};
+use orcel_wfp::wfp::{
+    self, Action, AppId, Condition, ConfinementSpec, Engine, FilterSpec, SessionKind, GUID,
+};
 
 const CI_GATE: &str = "ORCEL_WFP_PROTOTYPE_CI";
 const ROLE: &str = "ORCEL_WFP_PROBE_ROLE";
@@ -41,6 +43,7 @@ const OTHER_IMAGE: &str = "ORCEL_WFP_OTHER_IMAGE";
 const OWNER_PROVIDER: &str = "ORCEL_WFP_OWNER_PROVIDER";
 const OWNER_SUBLAYER: &str = "ORCEL_WFP_OWNER_SUBLAYER";
 const OWNER_APP: &str = "ORCEL_WFP_OWNER_APP";
+const LISTEN_PORT: &str = "ORCEL_WFP_LISTEN_PORT";
 
 /// WSAEACCES: what a socket call returns when WFP blocks it at an ALE layer.
 const WSAEACCES: i32 = 10013;
@@ -167,6 +170,10 @@ fn probe_entry() {
         "suite" => probe_suite(),
         "established" => probe_established(),
         "owner" => probe_owner(),
+        "listen" => report(
+            "listen",
+            classify(TcpListener::bind((Ipv4Addr::LOCALHOST, port(LISTEN_PORT))).map(|_| ())),
+        ),
         other => report("unknown_role", other),
     }
 }
@@ -371,6 +378,15 @@ impl Lab {
             scoped,
             unscoped,
         }
+    }
+}
+
+impl Lab {
+    /// Another copy of this test binary in the lab folder, under `name`.
+    fn copy_as(&self, name: &str) -> PathBuf {
+        let copy = self.dir.join(name);
+        fs::copy(&self.unscoped, &copy).expect("copy the probe");
+        plain_canonical(&copy)
     }
 }
 
@@ -725,5 +741,241 @@ fn wfp_dynamic_filters_vanish_when_the_owner_is_killed() {
         if provider_left { "present" } else { "removed" },
         "removed",
     );
+    need.finish();
+}
+
+/// A free loopback port: bound once by the parent, then released.
+fn free_port() -> u16 {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .and_then(|listener| listener.local_addr())
+        .map(|address| address.port())
+        .expect("find a free port")
+}
+
+fn open_dynamic_with_sublayer(provider: GUID, sublayer: GUID, weight: u16) -> Engine {
+    let engine = Engine::open(SessionKind::Dynamic)
+        .expect("open a dynamic WFP session (needs the elevated CI runner)");
+    engine
+        .transaction(|engine| {
+            engine.add_provider(provider)?;
+            engine.add_sublayer(sublayer, provider, weight)
+        })
+        .expect("add the provider and sublayer");
+    engine
+}
+
+/// Review item (i): can one `FWP_MATCH_PREFIX` filter on the app ID cover a
+/// whole directory? Two different executables inside the directory and one
+/// outside it are probed. If the engine refuses the filter, that refusal is
+/// the evidence and the test records it without failing.
+#[test]
+fn wfp_app_id_prefix_covers_a_directory() {
+    if !gate("wfp_app_id_prefix_covers_a_directory") {
+        return;
+    }
+    let lab = Lab::new("prefix");
+    let second = lab.copy_as("orcel-wfp-second-probe.exe");
+    let listeners = Listeners::start();
+    let probe_env = listeners.env(&lab);
+    let mut need = Requirements::default();
+
+    let app = AppId::for_path(&lab.scoped).expect("app ID of the scoped copy");
+    let prefix = app.directory_prefix().expect("a directory prefix");
+    evidence("prefix.app_id_prefix", prefix.display());
+    let provider = wfp::random_guid();
+    let sublayer = wfp::random_guid();
+    let engine = open_dynamic_with_sublayer(provider, sublayer, wfp::ORCEL_SUBLAYER_WEIGHT);
+    let added = engine.add_filter(&FilterSpec {
+        provider,
+        sublayer,
+        layer: wfp::FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+        conditions: &[Condition::AppIdPrefix(&prefix)],
+        action: Action::Block,
+        weight: wfp::BLOCK_WEIGHT,
+        hard: true,
+    });
+    match added {
+        Err(error) => {
+            evidence("prefix.filter_add", error.tag());
+            evidence("prefix.first_in_dir", "not-run");
+            evidence("prefix.second_in_dir", "not-run");
+            evidence("prefix.outside_dir", "not-run");
+        }
+        Ok(()) => {
+            evidence("prefix.filter_add", "ok");
+            let first = run_probe(&lab.scoped, "local", &probe_env);
+            let other = run_probe(&second, "local", &probe_env);
+            let outside = run_probe(&lab.unscoped, "local", &probe_env);
+            let key = "tcp_loopback_other_v4";
+            evidence("prefix.first_in_dir", value(&first, key));
+            evidence("prefix.second_in_dir", value(&other, key));
+            evidence("prefix.outside_dir", value(&outside, key));
+            need.equal("prefix.first_in_dir", value(&first, key), "blocked");
+            need.equal("prefix.second_in_dir", value(&other, key), "blocked");
+            need.equal("prefix.outside_dir", value(&outside, key), "allowed");
+        }
+    }
+    drop(engine);
+    need.finish();
+}
+
+/// Review item (ii): the broker-port listen guard. One hard block at
+/// `ALE_AUTH_LISTEN_V4` for the port, for every app ID except the
+/// designated broker image.
+#[test]
+fn wfp_only_the_broker_can_listen_on_the_broker_port() {
+    if !gate("wfp_only_the_broker_can_listen_on_the_broker_port") {
+        return;
+    }
+    let lab = Lab::new("listen");
+    let broker = lab.copy_as("orcel-wfp-broker-probe.exe");
+    let mut need = Requirements::default();
+    let guarded = free_port();
+    evidence("listen_guard.port", guarded);
+    let listen_env = [(LISTEN_PORT, guarded.to_string())];
+
+    let before = run_probe(&lab.unscoped, "listen", &listen_env);
+    evidence("listen_guard.other_before", value(&before, "listen"));
+    need.equal(
+        "listen_guard.other_before",
+        value(&before, "listen"),
+        "allowed",
+    );
+
+    let broker_app = AppId::for_path(&broker).expect("app ID of the broker copy");
+    let provider = wfp::random_guid();
+    let sublayer = wfp::random_guid();
+    let engine = open_dynamic_with_sublayer(provider, sublayer, wfp::ORCEL_SUBLAYER_WEIGHT);
+    engine
+        .add_filter(&FilterSpec {
+            provider,
+            sublayer,
+            layer: wfp::FWPM_LAYER_ALE_AUTH_LISTEN_V4,
+            conditions: &[
+                Condition::LocalPort(guarded),
+                Condition::AppIdNotEqual(&broker_app),
+            ],
+            action: Action::Block,
+            weight: wfp::BLOCK_WEIGHT,
+            hard: true,
+        })
+        .expect("add the listen guard");
+
+    let other = run_probe(&lab.unscoped, "listen", &listen_env);
+    let designated = run_probe(&broker, "listen", &listen_env);
+    let elsewhere = run_probe(
+        &lab.unscoped,
+        "listen",
+        &[(LISTEN_PORT, free_port().to_string())],
+    );
+    evidence("listen_guard.other_image", value(&other, "listen"));
+    evidence("listen_guard.broker_image", value(&designated, "listen"));
+    evidence(
+        "listen_guard.other_image_other_port",
+        value(&elsewhere, "listen"),
+    );
+    need.equal(
+        "listen_guard.other_image",
+        value(&other, "listen"),
+        "blocked",
+    );
+    need.equal(
+        "listen_guard.broker_image",
+        value(&designated, "listen"),
+        "allowed",
+    );
+    need.equal(
+        "listen_guard.other_image_other_port",
+        value(&elsewhere, "listen"),
+        "allowed",
+    );
+    drop(engine);
+    need.finish();
+}
+
+/// Review item (iii): Orcel's hard blocks against competing permits. A hard
+/// permit with the highest filter weight in a lower-weight sublayer must not
+/// override them (required). A hard permit in a higher-weight sublayer is
+/// then added and its effect recorded, because a third party can register
+/// one.
+#[test]
+fn wfp_hard_blocks_hold_against_a_lower_sublayer_permit() {
+    if !gate("wfp_hard_blocks_hold_against_a_lower_sublayer_permit") {
+        return;
+    }
+    let lab = Lab::new("arbitration");
+    let listeners = Listeners::start();
+    let probe_env = listeners.env(&lab);
+    let mut need = Requirements::default();
+    let key = "tcp_loopback_other_v4";
+
+    let provider = wfp::random_guid();
+    let sublayer = wfp::random_guid();
+    let engine = Engine::open(SessionKind::Dynamic)
+        .expect("open a dynamic WFP session (needs the elevated CI runner)");
+    engine
+        .add_confinement(&ConfinementSpec {
+            provider,
+            sublayer,
+            app_path: &lab.scoped,
+            permitted_loopback_tcp_port: listeners.permitted,
+        })
+        .expect("add the confinement");
+    let app = AppId::for_path(&lab.scoped).expect("app ID of the scoped copy");
+    let permit = |sublayer: GUID| FilterSpec {
+        provider,
+        sublayer,
+        layer: wfp::FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+        conditions: &[],
+        action: Action::Permit,
+        weight: wfp::MAX_FILTER_WEIGHT,
+        hard: true,
+    };
+
+    let baseline = run_probe(&lab.scoped, "local", &probe_env);
+    evidence("arbitration.baseline", value(&baseline, key));
+    need.equal("arbitration.baseline", value(&baseline, key), "blocked");
+
+    let lower = wfp::random_guid();
+    let conditions = [Condition::AppIdEqual(&app)];
+    engine
+        .transaction(|engine| {
+            engine.add_sublayer(lower, provider, 0x1000)?;
+            engine.add_filter(&FilterSpec {
+                conditions: &conditions,
+                ..permit(lower)
+            })
+        })
+        .expect("add the lower-sublayer hard permit");
+    let with_lower = run_probe(&lab.scoped, "local", &probe_env);
+    evidence(
+        "arbitration.lower_sublayer_hard_permit",
+        value(&with_lower, key),
+    );
+    need.equal(
+        "arbitration.lower_sublayer_hard_permit",
+        value(&with_lower, key),
+        "blocked",
+    );
+
+    let higher = wfp::random_guid();
+    let added_higher = engine.transaction(|engine| {
+        engine.add_sublayer(higher, provider, 0xFFFF)?;
+        engine.add_filter(&FilterSpec {
+            conditions: &conditions,
+            ..permit(higher)
+        })
+    });
+    match added_higher {
+        Ok(()) => {
+            let with_higher = run_probe(&lab.scoped, "local", &probe_env);
+            evidence(
+                "arbitration.higher_sublayer_hard_permit",
+                value(&with_higher, key),
+            );
+        }
+        Err(error) => evidence("arbitration.higher_sublayer_hard_permit", error.tag()),
+    }
+    drop(engine);
     need.finish();
 }

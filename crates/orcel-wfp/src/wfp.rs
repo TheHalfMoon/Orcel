@@ -1,27 +1,34 @@
-//! WFP feasibility prototype: one dynamic WFP session that confines the
-//! processes of one executable path.
+//! WFP feasibility prototype: dynamic WFP sessions that confine the
+//! processes of one executable path (or one directory), plus the building
+//! blocks the CI evidence tests combine.
 //!
-//! What it adds, all inside one transaction, all owned by a provider and a
-//! sublayer whose keys the caller chooses:
+//! [`Engine::add_confinement`] adds, in one transaction, all owned by a
+//! provider and a sublayer whose keys the caller chooses:
 //!
-//! - a block filter for the executable's app ID at `ALE_AUTH_CONNECT_V4/V6`
-//!   (outbound TCP connections and the first UDP send to each remote),
+//! - a hard block (`FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT`) for the
+//!   executable's app ID at `ALE_AUTH_CONNECT_V4/V6` (outbound TCP
+//!   connections and the first UDP send to each remote),
 //!   `ALE_AUTH_LISTEN_V4/V6` (TCP listen) and `ALE_AUTH_RECV_ACCEPT_V4/V6`
 //!   (inbound connections and datagrams);
-//! - a block filter for the app ID at `ALE_RESOURCE_ASSIGNMENT_V4/V6` for
-//!   every protocol except TCP, so the process cannot bind a UDP socket at
-//!   all (wildcard `0.0.0.0` / `[::]` binds included);
+//! - a hard block for the app ID at `ALE_RESOURCE_ASSIGNMENT_V4/V6` for every
+//!   protocol except TCP, so the process cannot bind a UDP socket at all
+//!   (wildcard `0.0.0.0` / `[::]` binds included);
 //! - one higher-weight permit at `ALE_AUTH_CONNECT_V4` for TCP to
 //!   `127.0.0.1:<port>`, the stand-in for the broker's loopback port.
 //!
-//! The session is opened with `FWPM_SESSION_FLAG_DYNAMIC`, so the base
-//! filtering engine deletes every object it added when the engine handle is
-//! closed or the owning process ends. The CI test proves both.
+//! [`Engine::add_filter`] adds any one filter from [`FilterSpec`]; the tests
+//! use it for the directory-prefix condition, the broker-port listen guard
+//! and competing sublayers.
 //!
-//! Attribution is `FWPM_CONDITION_ALE_APP_ID`, which is per executable path:
-//! every process started from that path is confined, and no process started
-//! from any other path is, including a child of a confined process. The
-//! design document explains why that alone is not a browser boundary.
+//! Sessions are opened with `FWPM_SESSION_FLAG_DYNAMIC`, so the base
+//! filtering engine deletes every object a session added when its handle is
+//! closed or its process ends. The CI tests prove both.
+//!
+//! Attribution is `FWPM_CONDITION_ALE_APP_ID`, which is per executable path
+//! (or per directory with `FWP_MATCH_PREFIX`, if the engine accepts it): no
+//! process started from any other path is covered, including a child of a
+//! confined process. The design document explains why that alone is not a
+//! browser boundary.
 //!
 //! Test builds only: this module exists only with the non-default
 //! `wfp-prototype` feature, and nothing in Orcel depends on this crate.
@@ -40,15 +47,18 @@ use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0, FwpmGetAppIdFromFileName0,
     FwpmProviderAdd0, FwpmProviderGetByKey0, FwpmSubLayerAdd0, FwpmSubLayerGetByKey0,
     FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0, FWPM_ACTION0,
-    FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS,
-    FWPM_CONDITION_IP_REMOTE_PORT, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
+    FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_IP_LOCAL_PORT, FWPM_CONDITION_IP_PROTOCOL,
+    FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_FILTER0,
+    FWPM_FILTER_CONDITION0, FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT, FWPM_FILTER_FLAG_NONE,
+    FWPM_PROVIDER0, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0, FWP_ACTION_BLOCK,
+    FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0, FWP_MATCH_EQUAL,
+    FWP_MATCH_NOT_EQUAL, FWP_MATCH_PREFIX, FWP_MATCH_TYPE, FWP_UINT16, FWP_UINT32, FWP_UINT8,
+};
+pub use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_LISTEN_V4,
     FWPM_LAYER_ALE_AUTH_LISTEN_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
     FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4,
-    FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V6, FWPM_PROVIDER0, FWPM_SESSION0,
-    FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT,
-    FWP_ACTION_TYPE, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0, FWP_MATCH_EQUAL,
-    FWP_MATCH_NOT_EQUAL, FWP_MATCH_TYPE, FWP_UINT16, FWP_UINT32, FWP_UINT8,
+    FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V6,
 };
 
 /// `RPC_C_AUTHN_WINNT`: local NTLM authentication to the base filtering
@@ -59,18 +69,21 @@ pub const FWP_E_PROVIDER_NOT_FOUND: u32 = 0x8032_0005;
 /// `FWP_E_SUBLAYER_NOT_FOUND`.
 pub const FWP_E_SUBLAYER_NOT_FOUND: u32 = 0x8032_0007;
 /// `IPPROTO_TCP`.
-const IPPROTO_TCP: u8 = 6;
+pub const IPPROTO_TCP: u8 = 6;
 /// 127.0.0.1 in host byte order, as `FWP_UINT32` address conditions take it.
-const LOOPBACK_V4: u32 = 0x7F00_0001;
+pub const LOOPBACK_V4: u32 = 0x7F00_0001;
 /// How many filters one `FwpmFilterEnum0` call asks for.
 const ENUM_PAGE: u32 = 512;
-/// The sublayer's weight among other sublayers. Arbitration across
-/// sublayers lets any hard block win, so the value only orders evaluation.
-const SUBLAYER_WEIGHT: u16 = 0x8000;
+/// Orcel's sublayer weight: high, so Orcel's hard blocks are evaluated
+/// before most other sublayers. A third party can still register a higher
+/// weight (the design document's arbitration section).
+pub const ORCEL_SUBLAYER_WEIGHT: u16 = 0xF000;
 /// Filter weights inside the sublayer: the loopback permit outranks the
 /// blocks, so it decides the one flow it matches.
-const BLOCK_WEIGHT: u8 = 1;
-const PERMIT_WEIGHT: u8 = 10;
+pub const BLOCK_WEIGHT: u8 = 1;
+pub const PERMIT_WEIGHT: u8 = 10;
+/// The highest `FWP_UINT8` filter weight.
+pub const MAX_FILTER_WEIGHT: u8 = 15;
 
 /// A failed WFP management call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,19 +157,34 @@ pub fn random_guid() -> GUID {
     GUID::from_u128(value)
 }
 
-/// The WFP app ID (the NT device path of the image) of one executable,
-/// allocated by `FwpmGetAppIdFromFileName0` and freed on drop.
+/// A WFP app ID (the NT device path of an image as UTF-16LE bytes), or a
+/// directory prefix of one, owned by Rust. The `FWP_BYTE_BLOB` is boxed so
+/// its address stays fixed while filters point at it.
 pub struct AppId {
-    blob: *mut FWP_BYTE_BLOB,
+    bytes: Vec<u8>,
+    blob: Box<FWP_BYTE_BLOB>,
 }
 
 impl AppId {
+    fn from_bytes(bytes: Vec<u8>) -> Self {
+        let mut owned = Self {
+            bytes,
+            blob: Box::new(FWP_BYTE_BLOB {
+                size: 0,
+                data: ptr::null_mut(),
+            }),
+        };
+        owned.blob.size = owned.bytes.len() as u32;
+        owned.blob.data = owned.bytes.as_mut_ptr();
+        owned
+    }
+
     /// The app ID of `path`, which must exist.
     pub fn for_path(path: &Path) -> Result<Self, WfpError> {
         let name: Vec<u16> = path.as_os_str().encode_wide().chain(once(0)).collect();
         let mut blob: *mut FWP_BYTE_BLOB = ptr::null_mut();
         // SAFETY: `name` is NUL-terminated and outlives the call; `blob`
-        // receives a buffer the engine allocates, freed in `Drop`.
+        // receives a buffer the engine allocates, copied and freed below.
         let code = unsafe { FwpmGetAppIdFromFileName0(name.as_ptr(), &mut blob) };
         check("FwpmGetAppIdFromFileName0", code)?;
         if blob.is_null() {
@@ -165,66 +193,146 @@ impl AppId {
                 code: u32::MAX,
             });
         }
-        Ok(Self { blob })
+        // SAFETY: the engine returned a blob of `size` bytes at `data`.
+        let bytes = unsafe {
+            let size = (*blob).size as usize;
+            let data = (*blob).data;
+            if data.is_null() || size == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(data, size).to_vec()
+            }
+        };
+        let mut memory = blob.cast::<c_void>();
+        // SAFETY: allocated by `FwpmGetAppIdFromFileName0`, freed once.
+        unsafe { FwpmFreeMemory0(&mut memory) };
+        Ok(Self::from_bytes(bytes))
     }
 
-    fn condition(&self) -> FWPM_FILTER_CONDITION0 {
-        // SAFETY: an all-zero condition is a valid empty value; every field
-        // the engine reads is set below.
+    /// The directory part of this app ID: every UTF-16 unit up to and
+    /// including the last backslash, with no terminator. With
+    /// `FWP_MATCH_PREFIX` it would match every image in that directory tree.
+    pub fn directory_prefix(&self) -> Option<Self> {
+        let units: Vec<u16> = self
+            .bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        let last = units.iter().rposition(|unit| *unit == u16::from(b'\\'))?;
+        let bytes = units[..=last]
+            .iter()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        Some(Self::from_bytes(bytes))
+    }
+
+    /// The app ID as text, for evidence lines (no terminator).
+    pub fn display(&self) -> String {
+        let units: Vec<u16> = self
+            .bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .take_while(|unit| *unit != 0)
+            .collect();
+        String::from_utf16_lossy(&units)
+    }
+
+    fn blob_ptr(&self) -> *mut FWP_BYTE_BLOB {
+        ptr::addr_of!(*self.blob).cast_mut()
+    }
+}
+
+/// One filter condition. Conditions on different fields are ANDed.
+pub enum Condition<'a> {
+    /// The process image is exactly this app ID.
+    AppIdEqual(&'a AppId),
+    /// The process image is not this app ID.
+    AppIdNotEqual(&'a AppId),
+    /// The process image starts with this prefix (a directory).
+    AppIdPrefix(&'a AppId),
+    /// The IP protocol is this one.
+    ProtocolEqual(u8),
+    /// The IP protocol is not this one.
+    ProtocolNotEqual(u8),
+    /// The remote IPv4 address (host byte order).
+    RemoteV4(u32),
+    /// The remote port.
+    RemotePort(u16),
+    /// The local port.
+    LocalPort(u16),
+}
+
+impl Condition<'_> {
+    fn raw(&self) -> FWPM_FILTER_CONDITION0 {
+        // SAFETY: an all-zero condition value is a valid empty value; the
+        // type and the matching union member are set below.
         let mut value: FWP_CONDITION_VALUE0 = unsafe { std::mem::zeroed() };
-        value.r#type = FWP_BYTE_BLOB_TYPE;
-        value.Anonymous.byteBlob = self.blob;
+        let (field, match_type): (GUID, FWP_MATCH_TYPE) = match self {
+            Condition::AppIdEqual(app)
+            | Condition::AppIdNotEqual(app)
+            | Condition::AppIdPrefix(app) => {
+                value.r#type = FWP_BYTE_BLOB_TYPE;
+                value.Anonymous.byteBlob = app.blob_ptr();
+                let match_type = match self {
+                    Condition::AppIdNotEqual(_) => FWP_MATCH_NOT_EQUAL,
+                    Condition::AppIdPrefix(_) => FWP_MATCH_PREFIX,
+                    _ => FWP_MATCH_EQUAL,
+                };
+                (FWPM_CONDITION_ALE_APP_ID, match_type)
+            }
+            Condition::ProtocolEqual(protocol) | Condition::ProtocolNotEqual(protocol) => {
+                value.r#type = FWP_UINT8;
+                value.Anonymous.uint8 = *protocol;
+                let match_type = if matches!(self, Condition::ProtocolEqual(_)) {
+                    FWP_MATCH_EQUAL
+                } else {
+                    FWP_MATCH_NOT_EQUAL
+                };
+                (FWPM_CONDITION_IP_PROTOCOL, match_type)
+            }
+            Condition::RemoteV4(address) => {
+                value.r#type = FWP_UINT32;
+                value.Anonymous.uint32 = *address;
+                (FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_MATCH_EQUAL)
+            }
+            Condition::RemotePort(port) => {
+                value.r#type = FWP_UINT16;
+                value.Anonymous.uint16 = *port;
+                (FWPM_CONDITION_IP_REMOTE_PORT, FWP_MATCH_EQUAL)
+            }
+            Condition::LocalPort(port) => {
+                value.r#type = FWP_UINT16;
+                value.Anonymous.uint16 = *port;
+                (FWPM_CONDITION_IP_LOCAL_PORT, FWP_MATCH_EQUAL)
+            }
+        };
         FWPM_FILTER_CONDITION0 {
-            fieldKey: FWPM_CONDITION_ALE_APP_ID,
-            matchType: FWP_MATCH_EQUAL,
+            fieldKey: field,
+            matchType: match_type,
             conditionValue: value,
         }
     }
 }
 
-impl Drop for AppId {
-    fn drop(&mut self) {
-        let mut memory = self.blob.cast::<c_void>();
-        // SAFETY: `blob` came from `FwpmGetAppIdFromFileName0` and is freed
-        // once, here.
-        unsafe { FwpmFreeMemory0(&mut memory) };
-    }
+/// What a filter does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Block,
+    Permit,
 }
 
-fn protocol_condition(match_type: FWP_MATCH_TYPE, protocol: u8) -> FWPM_FILTER_CONDITION0 {
-    // SAFETY: as in `AppId::condition`.
-    let mut value: FWP_CONDITION_VALUE0 = unsafe { std::mem::zeroed() };
-    value.r#type = FWP_UINT8;
-    value.Anonymous.uint8 = protocol;
-    FWPM_FILTER_CONDITION0 {
-        fieldKey: FWPM_CONDITION_IP_PROTOCOL,
-        matchType: match_type,
-        conditionValue: value,
-    }
-}
-
-fn remote_v4_condition(address: u32) -> FWPM_FILTER_CONDITION0 {
-    // SAFETY: as in `AppId::condition`.
-    let mut value: FWP_CONDITION_VALUE0 = unsafe { std::mem::zeroed() };
-    value.r#type = FWP_UINT32;
-    value.Anonymous.uint32 = address;
-    FWPM_FILTER_CONDITION0 {
-        fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
-        matchType: FWP_MATCH_EQUAL,
-        conditionValue: value,
-    }
-}
-
-fn remote_port_condition(port: u16) -> FWPM_FILTER_CONDITION0 {
-    // SAFETY: as in `AppId::condition`.
-    let mut value: FWP_CONDITION_VALUE0 = unsafe { std::mem::zeroed() };
-    value.r#type = FWP_UINT16;
-    value.Anonymous.uint16 = port;
-    FWPM_FILTER_CONDITION0 {
-        fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
-        matchType: FWP_MATCH_EQUAL,
-        conditionValue: value,
-    }
+/// One filter.
+pub struct FilterSpec<'a> {
+    pub provider: GUID,
+    pub sublayer: GUID,
+    pub layer: GUID,
+    pub conditions: &'a [Condition<'a>],
+    pub action: Action,
+    /// `FWP_UINT8` weight inside the sublayer (0 to 15).
+    pub weight: u8,
+    /// `FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT`: a hard action that a
+    /// lower-priority sublayer cannot override.
+    pub hard: bool,
 }
 
 /// What to confine, and under which keys.
@@ -285,21 +393,23 @@ impl Engine {
         Ok(Self { handle })
     }
 
-    /// Adds the provider, the sublayer and the filters in one transaction.
-    /// Returns how many filters were added.
-    pub fn add_confinement(&self, spec: &ConfinementSpec<'_>) -> Result<usize, WfpError> {
-        let app = AppId::for_path(spec.app_path)?;
+    /// Runs `body` in one WFP transaction: committed if it succeeds,
+    /// aborted otherwise.
+    pub fn transaction<T>(
+        &self,
+        body: impl FnOnce(&Self) -> Result<T, WfpError>,
+    ) -> Result<T, WfpError> {
         // SAFETY: an open engine handle; flags 0 is a read-write transaction.
         check("FwpmTransactionBegin0", unsafe {
             FwpmTransactionBegin0(self.handle, 0)
         })?;
-        match self.add_objects(spec, &app) {
-            Ok(count) => {
+        match body(self) {
+            Ok(value) => {
                 // SAFETY: the transaction begun above.
                 check("FwpmTransactionCommit0", unsafe {
                     FwpmTransactionCommit0(self.handle)
                 })?;
-                Ok(count)
+                Ok(value)
             }
             Err(error) => {
                 // SAFETY: the transaction begun above; its result is moot,
@@ -310,118 +420,125 @@ impl Engine {
         }
     }
 
-    fn add_objects(&self, spec: &ConfinementSpec<'_>, app: &AppId) -> Result<usize, WfpError> {
-        let mut provider_name = wide("Orcel WFP prototype provider (test)");
+    /// Adds a non-persistent provider.
+    pub fn add_provider(&self, key: GUID) -> Result<(), WfpError> {
+        let mut name = wide("Orcel WFP prototype provider (test)");
         // SAFETY: an all-zero provider is valid; non-persistent, no data.
         let mut provider: FWPM_PROVIDER0 = unsafe { std::mem::zeroed() };
-        provider.providerKey = spec.provider;
-        provider.displayData.name = provider_name.as_mut_ptr();
+        provider.providerKey = key;
+        provider.displayData.name = name.as_mut_ptr();
         // SAFETY: `provider` and its name outlive the call; default
         // security descriptor.
         check("FwpmProviderAdd0", unsafe {
             FwpmProviderAdd0(self.handle, &provider, ptr::null_mut())
-        })?;
+        })
+    }
 
-        let mut provider_key = spec.provider;
-        let mut sublayer_name = wide("Orcel WFP prototype sublayer (test)");
-        // SAFETY: as above.
+    /// Adds a non-persistent sublayer owned by `provider`.
+    pub fn add_sublayer(&self, key: GUID, provider: GUID, weight: u16) -> Result<(), WfpError> {
+        let mut provider_key = provider;
+        let mut name = wide("Orcel WFP prototype sublayer (test)");
+        // SAFETY: an all-zero sublayer is valid; non-persistent, no data.
         let mut sublayer: FWPM_SUBLAYER0 = unsafe { std::mem::zeroed() };
-        sublayer.subLayerKey = spec.sublayer;
-        sublayer.displayData.name = sublayer_name.as_mut_ptr();
+        sublayer.subLayerKey = key;
+        sublayer.displayData.name = name.as_mut_ptr();
         sublayer.providerKey = ptr::addr_of_mut!(provider_key);
-        sublayer.weight = SUBLAYER_WEIGHT;
+        sublayer.weight = weight;
         // SAFETY: `sublayer`, its name and `provider_key` outlive the call.
         check("FwpmSubLayerAdd0", unsafe {
             FwpmSubLayerAdd0(self.handle, &sublayer, ptr::null_mut())
-        })?;
-
-        let mut count = 0;
-        for layer in [
-            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-            FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-            FWPM_LAYER_ALE_AUTH_LISTEN_V4,
-            FWPM_LAYER_ALE_AUTH_LISTEN_V6,
-            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
-            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
-        ] {
-            let mut conditions = [app.condition()];
-            self.add_filter(
-                spec,
-                &mut provider_key,
-                layer,
-                &mut conditions,
-                FWP_ACTION_BLOCK,
-                BLOCK_WEIGHT,
-            )?;
-            count += 1;
-        }
-        for layer in [
-            FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4,
-            FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V6,
-        ] {
-            let mut conditions = [
-                app.condition(),
-                protocol_condition(FWP_MATCH_NOT_EQUAL, IPPROTO_TCP),
-            ];
-            self.add_filter(
-                spec,
-                &mut provider_key,
-                layer,
-                &mut conditions,
-                FWP_ACTION_BLOCK,
-                BLOCK_WEIGHT,
-            )?;
-            count += 1;
-        }
-        let mut conditions = [
-            app.condition(),
-            protocol_condition(FWP_MATCH_EQUAL, IPPROTO_TCP),
-            remote_v4_condition(LOOPBACK_V4),
-            remote_port_condition(spec.permitted_loopback_tcp_port),
-        ];
-        self.add_filter(
-            spec,
-            &mut provider_key,
-            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-            &mut conditions,
-            FWP_ACTION_PERMIT,
-            PERMIT_WEIGHT,
-        )?;
-        count += 1;
-        Ok(count)
+        })
     }
 
-    fn add_filter(
-        &self,
-        spec: &ConfinementSpec<'_>,
-        provider_key: &mut GUID,
-        layer: GUID,
-        conditions: &mut [FWPM_FILTER_CONDITION0],
-        action: FWP_ACTION_TYPE,
-        weight: u8,
-    ) -> Result<(), WfpError> {
+    /// Adds one filter.
+    pub fn add_filter(&self, spec: &FilterSpec<'_>) -> Result<(), WfpError> {
+        let mut conditions: Vec<FWPM_FILTER_CONDITION0> =
+            spec.conditions.iter().map(Condition::raw).collect();
+        let mut provider_key = spec.provider;
         let mut name = wide("Orcel WFP prototype filter (test)");
         // SAFETY: an all-zero filter is valid: a zero key asks the engine to
-        // generate one, flags none, no provider context.
+        // generate one, no provider context.
         let mut filter: FWPM_FILTER0 = unsafe { std::mem::zeroed() };
         filter.displayData.name = name.as_mut_ptr();
-        filter.providerKey = provider_key as *mut GUID;
-        filter.layerKey = layer;
+        filter.flags = if spec.hard {
+            FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT
+        } else {
+            FWPM_FILTER_FLAG_NONE
+        };
+        filter.providerKey = ptr::addr_of_mut!(provider_key);
+        filter.layerKey = spec.layer;
         filter.subLayerKey = spec.sublayer;
         filter.weight.r#type = FWP_UINT8;
-        filter.weight.Anonymous.uint8 = weight;
+        filter.weight.Anonymous.uint8 = spec.weight;
         filter.numFilterConditions = conditions.len() as u32;
         filter.filterCondition = conditions.as_mut_ptr();
         // SAFETY: an all-zero action union is valid for block and permit,
         // which read no filter type or callout key.
-        let mut filter_action: FWPM_ACTION0 = unsafe { std::mem::zeroed() };
-        filter_action.r#type = action;
-        filter.action = filter_action;
+        let mut action: FWPM_ACTION0 = unsafe { std::mem::zeroed() };
+        action.r#type = match spec.action {
+            Action::Block => FWP_ACTION_BLOCK,
+            Action::Permit => FWP_ACTION_PERMIT,
+        };
+        filter.action = action;
         let mut id: u64 = 0;
-        // SAFETY: `filter`, its name, `provider_key` and `conditions` (and
-        // the app ID blob they point to) outlive the call; default security.
+        // SAFETY: `filter`, its name, `provider_key`, `conditions` and the
+        // app ID blobs they point to (borrowed by `spec`) outlive the call;
+        // default security descriptor.
         check("FwpmFilterAdd0", unsafe {
             FwpmFilterAdd0(self.handle, &filter, ptr::null_mut(), &mut id)
+        })
+    }
+
+    /// Adds the provider, the sublayer (at [`ORCEL_SUBLAYER_WEIGHT`]) and the
+    /// confinement filters in one transaction. Returns how many filters were
+    /// added.
+    pub fn add_confinement(&self, spec: &ConfinementSpec<'_>) -> Result<usize, WfpError> {
+        let app = AppId::for_path(spec.app_path)?;
+        self.transaction(|engine| {
+            engine.add_provider(spec.provider)?;
+            engine.add_sublayer(spec.sublayer, spec.provider, ORCEL_SUBLAYER_WEIGHT)?;
+            let mut count = 0;
+            for layer in [
+                FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                FWPM_LAYER_ALE_AUTH_LISTEN_V4,
+                FWPM_LAYER_ALE_AUTH_LISTEN_V6,
+                FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+            ] {
+                engine.add_filter(&hard_block(spec, layer, &[Condition::AppIdEqual(&app)]))?;
+                count += 1;
+            }
+            for layer in [
+                FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4,
+                FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V6,
+            ] {
+                engine.add_filter(&hard_block(
+                    spec,
+                    layer,
+                    &[
+                        Condition::AppIdEqual(&app),
+                        Condition::ProtocolNotEqual(IPPROTO_TCP),
+                    ],
+                ))?;
+                count += 1;
+            }
+            engine.add_filter(&FilterSpec {
+                provider: spec.provider,
+                sublayer: spec.sublayer,
+                layer: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                conditions: &[
+                    Condition::AppIdEqual(&app),
+                    Condition::ProtocolEqual(IPPROTO_TCP),
+                    Condition::RemoteV4(LOOPBACK_V4),
+                    Condition::RemotePort(spec.permitted_loopback_tcp_port),
+                ],
+                action: Action::Permit,
+                weight: PERMIT_WEIGHT,
+                hard: false,
+            })?;
+            count += 1;
+            Ok(count)
         })
     }
 
@@ -517,6 +634,23 @@ impl Engine {
                 code: other,
             }),
         }
+    }
+}
+
+/// A hard block at `layer` in the confinement's sublayer.
+fn hard_block<'a>(
+    spec: &ConfinementSpec<'_>,
+    layer: GUID,
+    conditions: &'a [Condition<'a>],
+) -> FilterSpec<'a> {
+    FilterSpec {
+        provider: spec.provider,
+        sublayer: spec.sublayer,
+        layer,
+        conditions,
+        action: Action::Block,
+        weight: BLOCK_WEIGHT,
+        hard: true,
     }
 }
 
