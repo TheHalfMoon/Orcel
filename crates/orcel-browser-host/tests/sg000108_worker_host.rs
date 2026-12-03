@@ -8,8 +8,8 @@ use orcel_browser_host::worker_host::{
     BindAction, FormNavigation, WorkerHostReply, WorkerHostRequest,
 };
 use orcel_browser_host::{
-    assert_no_managed_policy, discover_engine, LiveWorkerHost, RegistryPolicySource, SearchConfig,
-    Supervisor, WorkerHostLaunch,
+    assert_no_managed_policy, select_worker_engine, LiveWorkerHost, RegistryPolicySource,
+    SearchConfig, Supervisor, WorkerHostLaunch,
 };
 use sha2::{Digest, Sha256};
 use std::io::BufRead;
@@ -118,8 +118,11 @@ fn launch(label: &str) -> (Supervisor, WorkerHostLaunch, PathBuf) {
 /// one) every open is refused, typed, before anything starts; the tests
 /// then require exactly that refusal and no profile left behind.
 fn managed_policy_present() -> bool {
-    let engine = discover_engine(&SearchConfig::production()).expect("an installed engine");
-    assert_no_managed_policy(engine.kind(), &RegistryPolicySource).is_err()
+    // WPB-01b: the engine the host itself selects for a lifetime (the
+    // first qualified one), not merely the first that verifies.
+    let selected =
+        select_worker_engine(&SearchConfig::production()).expect("an installed qualified engine");
+    assert_no_managed_policy(selected.engine.kind(), &RegistryPolicySource).is_err()
 }
 
 /// Under a managed policy: the open is refused with the closed code and the
@@ -180,11 +183,16 @@ fn open(host: &mut LiveWorkerHost, fixture: &Fixture, profile_root: &Path) -> Op
             assert!(lifetime.bytes().all(|b| b.is_ascii_hexdigit()));
             assert_eq!(pinned, "127.0.0.1");
             // WPB-01a: the lifetime names the qualified engine it runs on.
+            // WPB-01b: exactly the engine selection chooses on this machine
+            // (kind, version and what was passed over), and a version the
+            // worker is qualified on.
             let engine = engine.expect("the engine report");
-            assert!(
-                ["edge", "chromium"].contains(&engine.engine.as_str()),
-                "{engine:?}"
-            );
+            let selected = select_worker_engine(&SearchConfig::production())
+                .expect("an installed qualified engine");
+            assert!(selected.engine.worker_qualified(), "{selected:?}");
+            assert_eq!(engine.engine, selected.engine.kind().as_str());
+            assert_eq!(engine.version, selected.engine.version());
+            assert_eq!(engine, selected.report);
             eprintln!("WPB01A-EVIDENCE lifetime engine: {engine:?}");
             Some(lifetime)
         }

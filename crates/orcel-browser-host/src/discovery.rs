@@ -220,8 +220,14 @@ impl Engine {
     /// engine does for any profile) keeps the profile usable; another
     /// engine, or the same family at another path, is still refused.
     pub fn profile_family(&self) -> String {
-        format!("{:?}:{}", self.kind, self.path.to_string_lossy())
+        profile_family_of(self.kind, &self.path)
     }
+}
+
+/// [`Engine::profile_family`] for an engine kind at `path`, also for a
+/// candidate whose verification did not finish.
+fn profile_family_of(kind: EngineKind, path: &Path) -> String {
+    format!("{:?}:{}", kind, path.to_string_lossy())
 }
 
 /// Where to look. Production scans isolated extra roots (none) plus the
@@ -280,7 +286,7 @@ fn candidates(search: &SearchConfig) -> Vec<PathBuf> {
 /// has at most a handful of candidates; the cap only bounds the reply.
 pub const MAX_PASSED_OVER: usize = 8;
 
-/// Why engine selection passed over an engine that verified.
+/// Why engine selection passed over an installed engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PassOverReason {
@@ -291,21 +297,30 @@ pub enum PassOverReason {
     /// that was passed over and it does not stand in a protected location,
     /// which a fallback requires (`protected_location`).
     NotProtected,
+    /// WPB-01b: the session's persistent profile was made with another
+    /// engine (family and path), so this one was not used while a usable
+    /// engine of the profile's own might follow.
+    ProfileEngine,
+    /// WPB-01b: verifying this engine ran out of time (#503), so it was
+    /// skipped; it might have been usable. Its version is not known.
+    VerificationTimedOut,
 }
 
-/// A verified engine that selection did not choose: its kind and version,
+/// An installed engine that selection did not choose: its kind and version,
 /// never its path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PassedOver {
     /// `edge` or `chromium` (`EngineKind::as_str`).
     pub engine: String,
-    pub version: String,
+    /// `null` when it was never read (a verification that timed out).
+    pub version: Option<String>,
     pub reason: PassOverReason,
 }
 
-/// WPB-01a: the engine a lifetime runs on, and every verified engine passed
-/// over before it, so a fallback is reported and never silent (C-08). It
+/// WPB-01a: the engine a lifetime runs on, and the installed engines passed
+/// over before it (verified but not chosen, or skipped because verifying
+/// them timed out), so a fallback is reported and never silent (C-08). It
 /// names kinds and versions only, never a path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -318,7 +333,7 @@ pub struct EngineReport {
 }
 
 impl EngineReport {
-    /// Whether selection fell back past another verified engine.
+    /// Whether selection fell back past another installed engine.
     pub fn fell_back(&self) -> bool {
         !self.passed_over.is_empty()
     }
@@ -341,13 +356,18 @@ pub struct EngineChoice {
 /// wherever it is installed, exactly as before.
 ///
 /// A fallback is narrower than that first choice. Once an engine has been
-/// passed over, a later engine is chosen only when it also stands in a
+/// passed over, for any reason (not qualified, not protected, made for
+/// another profile's engine, or a verification that timed out), a later
+/// engine is chosen only when it also stands in a
 /// protected location (`protected_location`: on Windows below Program Files
 /// with an administrators-only owner and permissions on the file and every
 /// folder above it; on Linux the vendor package's root-owned tree that
 /// publisher verification already requires; never on macOS). A qualified
 /// engine elsewhere is passed over as `NotProtected`; the launch re-checks
-/// the location of a fallback engine just before it runs (`reverify`).
+/// the location of a fallback engine just before it runs (`reverify`). An
+/// engine is marked as a fallback exactly when its report names an engine
+/// passed over, so the report (and the session's audit chain) says
+/// truthfully which choices were held to the protected-location rule.
 ///
 /// Nothing is widened: the launch still re-verifies the chosen engine and
 /// refuses one the worker is not qualified on (A10), and a candidate that
@@ -361,42 +381,124 @@ pub struct EngineChoice {
 /// at `b06e2533`); no code is copied, and agent-browser's engine launchers,
 /// which use a debugging port, are not used.
 pub fn select_worker_engine(search: &SearchConfig) -> Result<EngineChoice, HostError> {
-    first_qualified(candidates(search), verify_candidate, protected_location)
+    select_worker_engine_for(search, None)
 }
 
+/// WPB-01b: as [`select_worker_engine`], for a lifetime in a persistent
+/// Orcel-managed profile marked for `profile_family`
+/// ([`Engine::profile_family`]): a qualified engine of that family wins
+/// over an earlier qualified engine of another one, which is passed over
+/// with [`PassOverReason::ProfileEngine`], so the profile keeps the engine
+/// it was made with. Passing an engine over for the profile starts a
+/// fallback like any other (WPB-01a): the profile's engine is then chosen
+/// only in a protected location, is marked as a fallback and has its
+/// location re-checked by `reverify` before launch, so a profile marker
+/// never steers selection past an engine to one outside a protected
+/// location. With no usable engine of that family, the first qualified
+/// engine is chosen as without a profile (the same location rule applies
+/// to it), and the profile check refuses it as before (a profile is never
+/// re-marked for another engine). When the profile's own engine is
+/// installed but verifying it ran out of time, the answer is
+/// `VerificationTimedOut` (#503), not another engine.
+pub fn select_worker_engine_for(
+    search: &SearchConfig,
+    profile_family: Option<&str>,
+) -> Result<EngineChoice, HostError> {
+    first_qualified_for(
+        candidates(search),
+        verify_candidate,
+        protected_location,
+        profile_family,
+    )
+}
+
+#[cfg(test)]
 fn first_qualified(
     candidates: Vec<PathBuf>,
     verify: impl Fn(&Path) -> Result<Engine, HostError>,
     protected: impl Fn(&Engine) -> bool,
 ) -> Result<EngineChoice, HostError> {
+    first_qualified_for(candidates, verify, protected, None)
+}
+
+fn first_qualified_for(
+    candidates: Vec<PathBuf>,
+    verify: impl Fn(&Path) -> Result<Engine, HostError>,
+    protected: impl Fn(&Engine) -> bool,
+    profile_family: Option<&str>,
+) -> Result<EngineChoice, HostError> {
     let mut timed_out = false;
     let mut unqualified = false;
+    // Whether any installed engine has been passed over (for any reason): a
+    // later choice is then a fallback, held to the protected-location rule.
+    let mut fell_back = false;
     let mut passed_over = Vec::new();
+    // The first usable qualified engine of another family than the
+    // profile's, with what was passed over before it: the choice if no
+    // engine of the profile's family is usable.
+    let mut other_family: Option<EngineChoice> = None;
+    // Whether verifying the profile's own engine ran out of time.
+    let mut profile_timed_out = false;
     for path in candidates {
         match verify(&path) {
-            // Before any engine is passed over: the first verified engine,
-            // as `discover_engine` chooses it.
-            Ok(engine) if engine.worker_qualified() && !unqualified => {
-                return Ok(chosen(engine, Vec::new()));
-            }
             // A fallback: only to an engine in a protected location.
-            Ok(mut engine) if engine.worker_qualified() => {
-                if protected(&engine) {
-                    engine.fallback = true;
-                    return Ok(chosen(engine, passed_over));
-                }
+            Ok(engine) if engine.worker_qualified() && fell_back && !protected(&engine) => {
                 pass_over(&mut passed_over, &engine, PassOverReason::NotProtected);
+            }
+            Ok(mut engine) if engine.worker_qualified() => {
+                // Before any engine is passed over this is the first verified
+                // engine, as `discover_engine` chooses it, wherever it is.
+                engine.fallback = fell_back;
+                if profile_family.is_some_and(|family| engine.profile_family() != family) {
+                    if other_family.is_none() {
+                        other_family = Some(chosen(engine.clone(), passed_over.clone()));
+                    }
+                    pass_over(&mut passed_over, &engine, PassOverReason::ProfileEngine);
+                    fell_back = true;
+                    continue;
+                }
+                return Ok(chosen(engine, passed_over));
             }
             Ok(engine) => {
                 unqualified = true;
+                fell_back = true;
                 pass_over(&mut passed_over, &engine, PassOverReason::NotQualified);
             }
             Err(HostError::Unavailable(UnavailableReason::VerificationTimedOut)) => {
                 timed_out = true;
+                fell_back = true;
+                // WPB-01b: a skip that may have passed over a usable engine
+                // is reported too (C-08). Verification names the kind from
+                // the file name before anything that can time out, so a
+                // candidate that timed out always has one.
+                if let Some(kind) = candidate_kind(&path) {
+                    if profile_family.is_some_and(|family| profile_family_of(kind, &path) == family)
+                    {
+                        profile_timed_out = true;
+                    }
+                    if passed_over.len() < MAX_PASSED_OVER {
+                        passed_over.push(PassedOver {
+                            engine: kind.as_str().to_owned(),
+                            version: None,
+                            reason: PassOverReason::VerificationTimedOut,
+                        });
+                    }
+                }
             }
             Err(HostError::Unavailable(_)) => continue,
             Err(other) => return Err(other),
         }
+    }
+    // WPB-01b review: the profile's own engine is installed but verifying it
+    // ran out of time. That is the answer (#503: it might have been usable),
+    // never another engine the profile check would refuse as a mismatch.
+    if profile_timed_out {
+        return Err(HostError::Unavailable(
+            UnavailableReason::VerificationTimedOut,
+        ));
+    }
+    if let Some(choice) = other_family {
+        return Ok(choice);
     }
     Err(HostError::Unavailable(if timed_out {
         UnavailableReason::VerificationTimedOut
@@ -412,7 +514,7 @@ fn pass_over(passed_over: &mut Vec<PassedOver>, engine: &Engine, reason: PassOve
     if passed_over.len() < MAX_PASSED_OVER {
         passed_over.push(PassedOver {
             engine: engine.kind.as_str().to_owned(),
-            version: engine.version.clone(),
+            version: Some(engine.version.clone()),
             reason,
         });
     }
@@ -626,14 +728,15 @@ fn candidate_executables(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn verify_candidate(path: &Path) -> Result<Engine, HostError> {
+/// The engine kind a candidate's file name names, if any.
+fn candidate_kind(path: &Path) -> Option<EngineKind> {
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let kind = if ["msedge.exe", "msedge", "microsoft edge"].contains(&file_name.as_str()) {
-        EngineKind::Edge
+    if ["msedge.exe", "msedge", "microsoft edge"].contains(&file_name.as_str()) {
+        Some(EngineKind::Edge)
     } else if [
         "chrome.exe",
         "chrome",
@@ -643,8 +746,14 @@ fn verify_candidate(path: &Path) -> Result<Engine, HostError> {
     ]
     .contains(&file_name.as_str())
     {
-        EngineKind::Chromium
+        Some(EngineKind::Chromium)
     } else {
+        None
+    }
+}
+
+fn verify_candidate(path: &Path) -> Result<Engine, HostError> {
+    let Some(kind) = candidate_kind(path) else {
         return Err(HostError::Unavailable(UnavailableReason::UnsupportedEngine));
     };
     if !path.is_file() {
@@ -1895,9 +2004,9 @@ mod tests {
 
     /// WPB-01a: a deterministic stand-in for verification, by path name:
     /// `edge-<version>` and `chrome-<version>` verify as that kind and
-    /// version; `timeout` and `io` fail as named; anything else is refused.
-    /// A `user:` prefix marks an engine outside a protected location
-    /// (`stand_in_protected`).
+    /// version; `timeout/<engine file>` (such as `timeout/msedge.exe`) and
+    /// `io` fail as named; anything else is refused. A `user:` prefix marks
+    /// an engine outside a protected location (`stand_in_protected`).
     fn stand_in_verify(path: &Path) -> Result<Engine, HostError> {
         let full = path.to_string_lossy().into_owned();
         let name = full.strip_prefix(USER_WRITABLE).unwrap_or(&full);
@@ -1906,7 +2015,9 @@ mod tests {
             Some(("chrome", version)) => (EngineKind::Chromium, version),
             _ => {
                 return Err(match name {
-                    "timeout" => HostError::Unavailable(UnavailableReason::VerificationTimedOut),
+                    _ if name.starts_with("timeout/") => {
+                        HostError::Unavailable(UnavailableReason::VerificationTimedOut)
+                    }
                     "io" => HostError::Platform("stand-in platform failure".into()),
                     _ => HostError::Unavailable(UnavailableReason::UnsupportedEngine),
                 })
@@ -1978,7 +2089,7 @@ mod tests {
                 version: "158.0.8127.89".into(),
                 passed_over: vec![PassedOver {
                     engine: "edge".into(),
-                    version: "158.0.4400.10".into(),
+                    version: Some("158.0.4400.10".into()),
                     reason: PassOverReason::NotQualified,
                 }],
             }
@@ -1990,10 +2101,28 @@ mod tests {
         let choice = select(&["bad", "chrome-157.0.8103.79"]).expect("the qualified Chrome");
         assert_eq!(choice.report.engine, "chromium");
         assert!(choice.report.passed_over.is_empty());
-        // A later candidate that verifies still wins over an earlier timeout.
-        let choice = select(&["timeout", "edge-156.0.4314.42"]).expect("the qualified Edge");
+        // A later candidate that verifies still wins over an earlier
+        // timeout, and the skipped engine is reported (C-08: it might have
+        // been usable), by kind, with no version read.
+        let choice =
+            select(&["timeout/chrome.exe", "edge-156.0.4314.42"]).expect("the qualified Edge");
         assert_eq!(choice.report.engine, "edge");
-        assert!(!choice.report.fell_back());
+        assert!(choice.report.fell_back());
+        // A skip is a fallback like any other: the engine chosen after it is
+        // held to the protected-location rule and re-checked before launch.
+        assert!(choice.engine.fallback);
+        assert_eq!(
+            choice.report.passed_over,
+            vec![PassedOver {
+                engine: "chromium".into(),
+                version: None,
+                reason: PassOverReason::VerificationTimedOut,
+            }]
+        );
+        assert_eq!(
+            serde_json::to_value(&choice.report.passed_over[0]).expect("serializes"),
+            serde_json::json!({"engine": "chromium", "version": null, "reason": "verification_timed_out"})
+        );
     }
 
     #[test]
@@ -2005,7 +2134,10 @@ mod tests {
         );
         // A timeout outranks an unqualified engine (#503: it might have been
         // usable), in either order.
-        for names in [["timeout", "edge-158.0.1.2"], ["edge-158.0.1.2", "timeout"]] {
+        for names in [
+            ["timeout/msedge.exe", "edge-158.0.1.2"],
+            ["edge-158.0.1.2", "timeout/msedge.exe"],
+        ] {
             assert_eq!(
                 unavailable_reason(select(&names)),
                 Some(UnavailableReason::VerificationTimedOut)
@@ -2028,6 +2160,211 @@ mod tests {
         ));
     }
 
+    /// WPB-01b: a persistent profile keeps the engine it was made with.
+    #[test]
+    fn wpb01b_a_persistent_profile_prefers_the_engine_it_was_made_with() {
+        let names = ["edge-157.0.4341.60", "chrome-158.0.8127.89"];
+        let select_for = |family: Option<&'static str>| {
+            first_qualified_for(
+                paths_of(&names),
+                stand_in_verify,
+                stand_in_protected,
+                family,
+            )
+        };
+        // Made with Chrome: Chrome is chosen, and the earlier qualified Edge
+        // is named as passed over for the profile.
+        let choice = select_for(Some("Chromium:chrome-158.0.8127.89")).expect("Chrome");
+        assert_eq!(choice.engine.path, PathBuf::from(names[1]));
+        // Chosen past another engine: a fallback (WPB-01a), so its location
+        // is re-checked before launch.
+        assert!(choice.engine.fallback);
+        assert_eq!(
+            choice.report.passed_over,
+            vec![PassedOver {
+                engine: "edge".into(),
+                version: Some("157.0.4341.60".into()),
+                reason: PassOverReason::ProfileEngine,
+            }]
+        );
+        // Made with Edge, or no profile: the first qualified engine, as
+        // before, with nothing passed over.
+        for family in [Some("Edge:edge-157.0.4341.60"), None] {
+            let choice = select_for(family).expect("Edge");
+            assert_eq!(choice.engine.path, PathBuf::from(names[0]));
+            assert!(!choice.report.fell_back());
+            assert!(!choice.engine.fallback);
+        }
+        // Made with an engine that is gone or no longer qualified: the first
+        // qualified engine, exactly as without a profile (the profile check
+        // then refuses it; a profile is never re-marked).
+        let choice = select_for(Some("Chromium:elsewhere/chrome")).expect("first qualified");
+        assert_eq!(choice.engine.path, PathBuf::from(names[0]));
+        assert!(!choice.report.fell_back());
+        assert!(!choice.engine.fallback);
+        let gone = first_qualified_for(
+            paths_of(&["edge-157.0.4341.60", "chrome-159.0.1.2"]),
+            stand_in_verify,
+            stand_in_protected,
+            Some("Chromium:chrome-159.0.1.2"),
+        )
+        .expect("the qualified Edge");
+        assert_eq!(gone.report.engine, "edge");
+        assert!(!gone.report.fell_back());
+        assert!(!gone.engine.fallback);
+        // With no qualified engine at all, the refusal is unchanged.
+        assert_eq!(
+            unavailable_reason(first_qualified_for(
+                paths_of(&["edge-158.0.1.2"]),
+                stand_in_verify,
+                stand_in_protected,
+                Some("Edge:edge-158.0.1.2"),
+            )),
+            Some(UnavailableReason::UnsupportedEngine)
+        );
+        assert_eq!(
+            serde_json::to_value(PassOverReason::ProfileEngine).expect("serializes"),
+            serde_json::json!("profile_engine")
+        );
+    }
+
+    /// WPB-01b review: when the profile's own engine timed out being
+    /// verified, the timeout is the answer, never another engine that the
+    /// profile check would refuse as a mismatch.
+    #[test]
+    fn wpb01b_a_timed_out_profile_engine_is_reported_as_a_timeout() {
+        let select_for = |names: &[&str], family: &str| {
+            first_qualified_for(
+                paths_of(names),
+                stand_in_verify,
+                stand_in_protected,
+                Some(family),
+            )
+        };
+        // Another family's qualified engine comes first: not the substitute.
+        assert_eq!(
+            unavailable_reason(select_for(
+                &["edge-157.0.4341.60", "timeout/chrome.exe"],
+                "Chromium:timeout/chrome.exe",
+            )),
+            Some(UnavailableReason::VerificationTimedOut)
+        );
+        // In either order.
+        assert_eq!(
+            unavailable_reason(select_for(
+                &["timeout/chrome.exe", "edge-157.0.4341.60"],
+                "Chromium:timeout/chrome.exe",
+            )),
+            Some(UnavailableReason::VerificationTimedOut)
+        );
+        // A timeout of another engine leaves the substitute as before (the
+        // profile check then refuses it as a mismatch).
+        let choice = select_for(
+            &["edge-157.0.4341.60", "timeout/msedge.exe"],
+            "Chromium:elsewhere/chrome.exe",
+        )
+        .expect("the substitute Edge");
+        assert_eq!(choice.report.engine, "edge");
+        assert!(!choice.engine.fallback);
+        // Same file name, another installation: not the profile's engine.
+        assert!(select_for(
+            &["edge-157.0.4341.60", "timeout/chrome.exe"],
+            "Chromium:other/chrome.exe",
+        )
+        .is_ok());
+    }
+
+    /// WPB-01b with WPB-01a: a profile's preference is a fallback like any
+    /// other. It never steers selection past an engine to one outside a
+    /// protected location, the engine it reaches is re-checked before
+    /// launch, and the report says what was passed over and why.
+    #[test]
+    fn wpb01b_a_profile_engine_is_held_to_the_fallback_location_rule() {
+        let select_for = |names: &[&str], family: &str| {
+            first_qualified_for(
+                paths_of(names),
+                stand_in_verify,
+                stand_in_protected,
+                Some(family),
+            )
+        };
+        // The profile's engine comes after another qualified engine and is
+        // outside a protected location: not chosen. The first qualified
+        // engine is, as without a profile (the profile check then refuses
+        // it as a mismatch), and it is no fallback.
+        let names = ["edge-157.0.4341.60", "user:chrome-158.0.8127.89"];
+        let choice =
+            select_for(&names, "Chromium:user:chrome-158.0.8127.89").expect("the first qualified");
+        assert_eq!(choice.engine.path, PathBuf::from(names[0]));
+        assert!(!choice.engine.fallback);
+        assert!(!choice.report.fell_back());
+        // The profile's engine first, nothing passed over: chosen wherever
+        // it is, exactly as before.
+        let names = ["user:chrome-158.0.8127.89", "edge-157.0.4341.60"];
+        let choice = select_for(&names, "Chromium:user:chrome-158.0.8127.89").expect("Chrome");
+        assert_eq!(choice.engine.path, PathBuf::from(names[0]));
+        assert!(!choice.engine.fallback);
+        // Past an unqualified and an unprotected engine to the profile's
+        // protected one: a fallback, reported in full.
+        let names = [
+            "edge-158.0.4400.10",
+            "user:chrome-158.0.8127.89",
+            "chrome-157.0.8103.79",
+        ];
+        let choice = select_for(&names, "Chromium:chrome-157.0.8103.79").expect("Chrome 157");
+        assert_eq!(choice.engine.path, PathBuf::from(names[2]));
+        assert!(choice.engine.fallback);
+        assert_eq!(
+            choice.report.passed_over,
+            vec![
+                PassedOver {
+                    engine: "edge".into(),
+                    version: Some("158.0.4400.10".into()),
+                    reason: PassOverReason::NotQualified,
+                },
+                PassedOver {
+                    engine: "chromium".into(),
+                    version: Some("158.0.8127.89".into()),
+                    reason: PassOverReason::NotProtected,
+                },
+            ]
+        );
+        // Its location is re-checked just before launch.
+        let fresh = Engine::for_tests_at(
+            PathBuf::from(names[2]),
+            EngineKind::Chromium,
+            "157.0.8103.79",
+        );
+        assert!(choice.engine.matches_fresh(&fresh, |_| true).is_ok());
+        assert!(matches!(
+            choice.engine.matches_fresh(&fresh, |_| false),
+            Err(HostError::Unavailable(UnavailableReason::UnsupportedEngine))
+        ));
+        // The engine chosen when the profile's own is not usable is held to
+        // the same rule: after a fallback, an unprotected one is not chosen.
+        assert_eq!(
+            unavailable_reason(select_for(
+                &["edge-158.0.4400.10", "user:chrome-158.0.8127.89"],
+                "Edge:elsewhere/msedge.exe",
+            )),
+            Some(UnavailableReason::UnsupportedEngine)
+        );
+        // After a skipped verification, the profile's unprotected engine is
+        // not chosen either, and the timeout is the answer (#503).
+        assert_eq!(
+            unavailable_reason(select_for(
+                &["timeout/msedge.exe", "user:chrome-158.0.8127.89"],
+                "Chromium:user:chrome-158.0.8127.89",
+            )),
+            Some(UnavailableReason::VerificationTimedOut)
+        );
+        // An unprotected engine after a skip is refused with no profile too.
+        assert_eq!(
+            unavailable_reason(select(&["timeout/msedge.exe", "user:chrome-158.0.8127.89"])),
+            Some(UnavailableReason::VerificationTimedOut)
+        );
+    }
+
     #[test]
     fn wpb01a_the_report_is_bounded_and_names_no_path() {
         let mut names: Vec<String> = (0..12).map(|n| format!("edge-158.0.{n}.1")).collect();
@@ -2039,7 +2376,10 @@ mod tests {
         )
         .expect("the qualified Chrome");
         assert_eq!(choice.report.passed_over.len(), MAX_PASSED_OVER);
-        assert_eq!(choice.report.passed_over[0].version, "158.0.0.1");
+        assert_eq!(
+            choice.report.passed_over[0].version.as_deref(),
+            Some("158.0.0.1")
+        );
         let wire = serde_json::to_value(&choice.report).expect("serializes");
         assert_eq!(
             wire["passed_over"][0],
@@ -2109,12 +2449,12 @@ mod tests {
                 passed_over: vec![
                     PassedOver {
                         engine: "edge".into(),
-                        version: "158.0.4400.10".into(),
+                        version: Some("158.0.4400.10".into()),
                         reason: PassOverReason::NotQualified,
                     },
                     PassedOver {
                         engine: "chromium".into(),
-                        version: "158.0.8127.89".into(),
+                        version: Some("158.0.8127.89".into()),
                         reason: PassOverReason::NotProtected,
                     },
                 ],

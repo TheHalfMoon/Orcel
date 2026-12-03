@@ -74,6 +74,14 @@ pub enum UnavailableReason {
     CaptureOversized,
     /// SG-000135 OB-03: the lifetime already holds its cap of tabs.
     TabLimitReached,
+    /// WPB-01b: the persistent profile was made with another engine (kind
+    /// or installation) than the one this lifetime would run on, because no
+    /// qualified engine of the profile's own is installed where selection
+    /// may use it. The profile's engine may be installed but outside a
+    /// protected location, which an engine reached after another engine was
+    /// skipped must be in (WPB-01a). The profile is refused, never moved to
+    /// another engine, and left as it was.
+    ProfileEngineMismatch,
 }
 
 impl fmt::Display for UnavailableReason {
@@ -111,6 +119,13 @@ impl fmt::Display for UnavailableReason {
             Self::NavigationInFlight => write!(f, "a navigation of the page is in flight"),
             Self::CaptureOversized => write!(f, "the screenshot is larger than its bounds"),
             Self::TabLimitReached => write!(f, "this browser lifetime holds its cap of tabs"),
+            Self::ProfileEngineMismatch => write!(
+                f,
+                "the persistent profile was made with another browser engine or installation, \
+                 and no qualified one of its own is installed where Orcel can use it (it may be \
+                 installed outside a protected location, which an engine reached after another \
+                 engine was skipped must be in)"
+            ),
         }
     }
 }

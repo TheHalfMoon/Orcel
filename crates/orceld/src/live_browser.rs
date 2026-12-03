@@ -756,7 +756,25 @@ fn unknown_tab() -> ProviderError {
     )
 }
 
+/// WPB-01b: the host's closed code for a persistent profile made with
+/// another engine kind or installation than any qualified engine installed.
+const PROFILE_ENGINE_MISMATCH: &str = "unavailable:profileenginemismatch";
+
 fn refused(code: &str) -> ProviderError {
+    if code == PROFILE_ENGINE_MISMATCH {
+        return ProviderError::new(
+            failure_for(code),
+            format!(
+                "browser host refused: {code}: this persistent profile was made with another \
+                 browser engine (Edge or Chromium) or another installation of it, and no \
+                 qualified engine of its own is installed where Orcel can use it (an engine \
+                 reached past another one must be in a protected location such as Program \
+                 Files). Orcel never moves a profile to \
+                 another engine; install a qualified engine of the kind it was made with, or \
+                 use another profile"
+            ),
+        );
+    }
     ProviderError::new(failure_for(code), format!("browser host refused: {code}"))
 }
 
@@ -1256,11 +1274,15 @@ impl LiveBrowser {
             .map(|access| access.status(now_ms()))
     }
 
-    /// WPB-01a: the engine the session's latest lifetime ran on and every
-    /// verified engine passed over for it, for `browser_task_status`
-    /// (`null` before the first lifetime). Kinds and versions, never a path.
+    /// WPB-01a: the engine the session's latest lifetime ran on and the
+    /// installed engines passed over for it (at most `MAX_PASSED_OVER`), for
+    /// `browser_task_status` (`null` before the first lifetime). Kinds and
+    /// versions, never a path. `fell_back` is true exactly when an engine was
+    /// passed over, which is exactly when the host held the chosen engine to
+    /// the protected-location rule (WPB-01a) and re-checked it before launch.
     /// It describes the latest lifetime that opened, which may since have
-    /// ended; a later open the host refuses does not replace it.
+    /// ended; a later open the host refuses does not replace it (WPB-01b: so
+    /// the audit chain gains no `engine_selected` event for a refused open).
     pub(crate) fn engine_status(&self) -> serde_json::Value {
         match &self.engine {
             Some(report) => serde_json::json!({
@@ -4220,6 +4242,37 @@ mod tests {
         ] {
             assert_eq!(failure_for(code), expected, "{code}");
         }
+    }
+
+    /// WPB-01b: a persistent profile made with another engine is refused
+    /// with a message that says why and what to do, under the host's own
+    /// closed code (the code the host derives from its typed reason).
+    #[test]
+    fn wpb01b_a_profile_engine_mismatch_is_explained() {
+        let code = orcel_browser_host::worker_host::error_code(
+            &orcel_browser_host::HostError::Unavailable(
+                orcel_browser_host::UnavailableReason::ProfileEngineMismatch,
+            ),
+        );
+        assert_eq!(code, PROFILE_ENGINE_MISMATCH);
+        let error = refused(&code);
+        assert_eq!(error.code, FailureCode::ProviderUnavailable);
+        assert!(error
+            .message
+            .starts_with(&format!("browser host refused: {code}: ")));
+        assert!(
+            error.message.contains("made with another browser engine")
+                && error
+                    .message
+                    .contains("never moves a profile to another engine")
+                && error.message.contains("use another profile"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            refused("unavailable:managedpolicy").message,
+            "browser host refused: unavailable:managedpolicy"
+        );
     }
 
     fn page(page_id: &str, generation: u64, origin: &str) -> PageRecord {
