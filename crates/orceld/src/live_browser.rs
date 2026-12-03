@@ -1259,6 +1259,8 @@ impl LiveBrowser {
     /// WPB-01a: the engine the session's latest lifetime ran on and every
     /// verified engine passed over for it, for `browser_task_status`
     /// (`null` before the first lifetime). Kinds and versions, never a path.
+    /// It describes the latest lifetime that opened, which may since have
+    /// ended; a later open the host refuses does not replace it.
     pub(crate) fn engine_status(&self) -> serde_json::Value {
         match &self.engine {
             Some(report) => serde_json::json!({

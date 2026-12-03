@@ -44,9 +44,14 @@ windows-sys = { version = "0.52", features = [
   "Win32_Foundation",
   "Win32_NetworkManagement_IpHelper",
   "Win32_Security",
+  # WPB-01a: owner and DACL reads for a fallback engine's location
+  # (no new crates).
+  "Win32_Security_Authorization",
   "Win32_Security_Cryptography",
   "Win32_Security_WinTrust",
   "Win32_Storage_FileSystem",
+  # WPB-01a: CoTaskMemFree for the Program Files known folders.
+  "Win32_System_Com",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_IO",
   "Win32_System_JobObjects",
