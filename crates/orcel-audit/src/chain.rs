@@ -83,9 +83,13 @@
 //! opportunistic lock on it, and so does renaming or deleting it; a program
 //! running as the same user can hold one without ever letting it go. Every
 //! such step is given up when it still waits at the deadline its operation
-//! took the chain's lock with, about [`LOCK_WAIT`] after the operation began
-//! to wait for the lock; a step that begins after that deadline still gets
-//! about 1 s ([`STEP_GRACE`]). For an append these steps are opening the
+//! had once it got this process's turn for the chain's lock (see [`Held`]):
+//! [`LOCK_WAIT`] after the operation began to wait or after a writer in this
+//! process last let go of the lock, whichever is later, and never later than
+//! the record's longest wait ([`LockWait`]); a step that begins after that
+//! deadline still gets about 1 s ([`STEP_GRACE`]). So a record can end about
+//! that much past its own bound: a [`LockWait::Brief`] record about 2 s
+//! after it began rather than 1 s. For an append these steps are opening the
 //! lock file, opening the chain file to read it or to write to it, and
 //! opening it and cutting a torn tail; a write and its flush are never given
 //! up, so [`ChainError::Busy`] means that nothing was appended. For
@@ -106,10 +110,11 @@
 //!
 //! A writer whose step waits like this keeps this process's turn until it
 //! gives up, by its own deadline (or about 1 s after a step that began
-//! later). The writers queued behind it began to wait after it took that
-//! deadline, so each still has its own whole wait, and gives up with
-//! [`ChainError::Busy`] only when that is over, about [`LOCK_WAIT`] after it
-//! began.
+//! later). Giving a step up is not letting go of the lock: it does not move
+//! the deadline of the writers queued behind it, so each still has its own
+//! whole wait and no more, and gives up with [`ChainError::Busy`] only when
+//! that is over, [`LOCK_WAIT`] after it began or after the last writer that
+//! did let go, whichever is later.
 //!
 //! Every [`ANCHOR_INTERVAL_EVENTS`] events the writer asks its
 //! [`Anchorer`] to hold `(log, file id, seq, digest)` and records the answer
@@ -179,7 +184,10 @@ pub enum LockWait {
     /// [`BRIEF_WAIT`] (1 s) from when it began: the dispatch record of
     /// something that takes authority away and runs whether or not it is
     /// recorded, so that a busy chain delays it by about a second at most.
-    /// It is still written first whenever the lock is free.
+    /// It is still written first whenever the lock is free. On Windows, a
+    /// step under the lock that waits on another program's opportunistic
+    /// lock still gets [`STEP_GRACE`] (1 s) when it begins near that bound,
+    /// so such a record can take about 2 s.
     Brief,
 }
 
@@ -365,9 +373,15 @@ impl From<ChainError> for io::Error {
 }
 
 /// Runs `work`, giving up what in it still waits on another program at
-/// `deadline`, or [`STEP_GRACE`] from now if that is later.
+/// `deadline`, or [`STEP_GRACE`] from now if that is later. A step that ends
+/// given up is counted for this thread, so that the lock it was done under
+/// is not taken for let go ([`Held`]).
 fn give_up_at<T>(deadline: Instant, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    orcel_platform::deadline::bounded(deadline.max(Instant::now() + STEP_GRACE), work)
+    let done = orcel_platform::deadline::bounded(deadline.max(Instant::now() + STEP_GRACE), work);
+    if done.as_ref().is_err_and(waited_too_long) {
+        note_given_up();
+    }
+    done
 }
 
 /// `error` of `what`; [`ChainError::Busy`] when it was given up at its
@@ -1161,16 +1175,52 @@ struct Held {
     path_turn: &'static PathTurn,
     _turn: Turn<'static>,
     /// What is done under the lock and can wait on another program is given
-    /// up at this deadline, the one the lock was taken with.
+    /// up at this deadline ([`give_up_at`]): the one [`Patience`] gave once
+    /// this writer had this process's turn, that is [`LOCK_WAIT`] after the
+    /// lock was last let go of in this process or after the record began,
+    /// whichever is later, and never later than the record's longest wait
+    /// ([`patience_ends`]). It stays where it is while the lock is held, as
+    /// nobody else in this process lets go of the lock meanwhile. It may be
+    /// near, or past, when the lock is had (a writer that got its turn near
+    /// its longest wait): each step still gets [`STEP_GRACE`].
     deadline: Instant,
+    /// The thread that took the lock, and how many steps it had given up
+    /// then ([`given_up_steps`]).
+    holder: std::thread::ThreadId,
+    given_up_before: u64,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        // The OS lock goes with `file`, just after this and before the turn
-        // is given back.
-        self.path_turn.passing().released = Some(Instant::now());
+        // A holder that gave up a step did not let go in time: that is not a
+        // release, so it gives the writers queued behind it no more time
+        // (giving up is not a release, see `patience_ends`). One dropped on
+        // another thread than it was taken on cannot be told, and is not
+        // counted as one either.
+        let gave_up = std::thread::current().id() != self.holder
+            || given_up_steps() != Some(self.given_up_before);
+        if !gave_up {
+            // The OS lock goes with `file`, just after this and before the
+            // turn is given back.
+            self.path_turn.passing().released = Some(Instant::now());
+        }
     }
+}
+
+thread_local! {
+    /// How many steps this thread gave up at their deadline.
+    static GIVEN_UP_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many steps this thread gave up at their deadline ([`give_up_at`],
+/// [`swap_by`]); `None` once its thread-locals are gone.
+fn given_up_steps() -> Option<u64> {
+    GIVEN_UP_STEPS.try_with(std::cell::Cell::get).ok()
+}
+
+/// Counts a step this thread gave up, for [`Held`]'s drop.
+fn note_given_up() {
+    let _ = GIVEN_UP_STEPS.try_with(|steps| steps.set(steps.get().wrapping_add(1)));
 }
 
 /// The chain's lock at `lock_path` ([`Held`]), giving up with
@@ -1210,6 +1260,8 @@ fn lock_until(lock_path: &Path, patience: Patience) -> Result<Held, ChainError> 
         path_turn,
         _turn: turn,
         deadline,
+        holder: std::thread::current().id(),
+        given_up_before: given_up_steps().unwrap_or_default(),
     })
 }
 
@@ -1703,11 +1755,14 @@ fn swap_by(
     match watched(deadline.max(Instant::now() + STEP_GRACE), || {
         place.swap(staged, old)
     }) {
-        Ok((Err(failed), true)) => Err(SwapError {
-            error: given_up(failed.error),
-            landed: failed.landed,
-            changed: failed.changed,
-        }),
+        Ok((Err(failed), true)) => {
+            note_given_up();
+            Err(SwapError {
+                error: given_up(failed.error),
+                landed: failed.landed,
+                changed: failed.changed,
+            })
+        }
         Ok((swapped, _)) => swapped,
         // Not tried: the old file is as it was.
         Err(error) => Err(SwapError {

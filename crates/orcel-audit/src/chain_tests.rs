@@ -4909,10 +4909,16 @@ mod oplocked {
     /// process's turn until it gives up, by its own deadline. A writer that
     /// queued behind it meanwhile keeps its own whole wait: it appends when
     /// the lock is let go before that wait is over, and otherwise gives up
-    /// with `Busy` about [`WAIT`] after it began, not before.
+    /// with `Busy` about [`WAIT`] after it began, not before. Giving up is
+    /// not letting go of the chain's lock, so it gets no more than that:
+    /// were it a release, the queued writer would wait [`WAIT`] from then,
+    /// about `2 * WAIT - QUEUED_AFTER` (18 s) in all.
     #[test]
     fn chain_oplock_stalling_a_writer_leaves_a_queued_writer_its_wait() -> TestResult {
         const QUEUED_AFTER: Duration = Duration::from_secs(2);
+        /// Well short of what a given-up writer taken for a release would
+        /// give the queued one, with room for a busy machine.
+        const NOT_EXTENDED: Duration = Duration::from_secs(15);
         for let_go in [true, false] {
             let dir = sandbox("oplock-queued")?;
             let path = dir.join("audit-chain.jsonl");
@@ -4954,7 +4960,10 @@ mod oplocked {
             } else {
                 assert_eq!(appended, Err(ChainError::Busy));
                 assert!(waited >= WAIT - Duration::from_millis(50), "{waited:?}");
-                assert!(waited < WAIT + LATE, "{waited:?}");
+                assert!(
+                    waited < NOT_EXTENDED,
+                    "{waited:?}: the give-up was a release"
+                );
             }
             let report = verify_file(&path).map_err(|e| e.to_string())?;
             assert_eq!(report.verdict, Verdict::Intact);
