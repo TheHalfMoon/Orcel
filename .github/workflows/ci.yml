@@ -395,7 +395,7 @@ jobs:
           if grep -q "unnamed-code" "$log"; then echo "::error::an approval code had no name" >&2; exit 1; fi
           for line in \
             "MAC-M2-01-EVIDENCE key source=getentropy bytes=32 nonzero=true mode=600 identity=macos-uid audit_session_bound=true session_owner=live" \
-            "MAC-M2-01-EVIDENCE no_follow key_link=refused store_link=refused status=refused revoke=refused grant=refused prompt_shown=false shared_store=refused target_unchanged=true" \
+            "MAC-M2-01-EVIDENCE no_follow key_link=refused store_link=refused status=refused revoke=voided grant=refused prompt_shown=false shared_store=refused target_unchanged=true" \
             "MAC-M2-01-EVIDENCE grant_without_strong broker=local_approval_broker strong=refused code=APPROVAL_(UNAVAILABLE|DENIED|REQUIRED) lease_recorded=false epoch_unchanged=true status=safe" \
             "MAC-M2-01-EVIDENCE grant_approved broker=scripted_approve asked=strong lease_recorded=true epoch_advanced=true check=active" \
             "MAC-M2-01-EVIDENCE grant_not_approved denied=refused unanswered=refused code=APPROVAL_DENIED lease_recorded=false" \

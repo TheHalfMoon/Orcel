@@ -137,8 +137,10 @@ fn mac_m2_01_key_and_identity_are_native() {
 }
 
 /// Any process of the same user can put a symbolic link at the key's or
-/// the store's name. Status, revoke and grant refuse it instead of reading
-/// through it, and a store others can read is refused too.
+/// the store's name. Status and grant refuse it instead of reading through
+/// it, and a store others can read is refused too. Revoke voids instead
+/// (#883 follow-up): it removes the store's name, a link there included,
+/// never what a link names, so the link's target is unchanged.
 #[test]
 fn mac_m2_01_state_files_are_never_read_through_a_link() {
     let real = layout("link-target");
@@ -159,7 +161,15 @@ fn mac_m2_01_state_files_are_never_read_through_a_link() {
     )
     .unwrap();
     assert!(status(&linked).is_err());
-    assert!(revoke_full_user(&linked).is_err());
+    assert_eq!(
+        revoke_full_user(&linked).unwrap(),
+        Some(full_control_store::INITIAL_AUTHORITY_EPOCH)
+    );
+    assert_eq!(
+        full_control_store::read_key(&full_control_store::authority_key_path(&real.root)).unwrap(),
+        key
+    );
+    assert_eq!(std::fs::read(store(&real)).unwrap(), real_store_bytes);
     let asked = std::rc::Rc::new(std::cell::Cell::new(false));
     let broker = ScriptedBroker {
         decision: orcel_approval::ApprovalDecision::Approved,
@@ -183,7 +193,12 @@ fn mac_m2_01_state_files_are_never_read_through_a_link() {
     let refused = full_control_store::load_store(&store(&linked_store), &own_key).unwrap_err();
     assert_eq!(refused.code, FailureCode::CapabilityDenied);
     assert!(status(&linked_store).is_err());
-    assert!(revoke_full_user(&linked_store).is_err());
+    assert_eq!(
+        revoke_full_user(&linked_store).unwrap(),
+        Some(full_control_store::INITIAL_AUTHORITY_EPOCH)
+    );
+    assert!(std::fs::symlink_metadata(store(&linked_store))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound));
     assert_eq!(std::fs::read(store(&real)).unwrap(), real_store_bytes);
 
     // A real store others can read is refused.
@@ -196,7 +211,7 @@ fn mac_m2_01_state_files_are_never_read_through_a_link() {
         FailureCode::CapabilityDenied
     );
     println!(
-        "MAC-M2-01-EVIDENCE no_follow key_link=refused store_link=refused status=refused revoke=refused grant=refused prompt_shown=false shared_store=refused target_unchanged=true"
+        "MAC-M2-01-EVIDENCE no_follow key_link=refused store_link=refused status=refused revoke=voided grant=refused prompt_shown=false shared_store=refused target_unchanged=true"
     );
     for layout in [real, linked, linked_store] {
         let _ = std::fs::remove_dir_all(&layout.root);

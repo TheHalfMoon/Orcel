@@ -484,7 +484,7 @@ fn protect_authority_dir(layout: &Layout) -> Result<(), LifecycleError> {
         .map_err(|error| LifecycleError::io("create full-control authority directory", error))?;
     full_control_store::check_real_folders(&layout.root, &authority_dir).map_err(policy_error)?;
     #[cfg(windows)]
-    crate::install::reject_links(&authority_dir, true)?;
+    crate::install::reject_links_in(&authority_dir, true, "the Full User authority folder")?;
     crate::host_platform().protect_tree(&authority_dir)
 }
 

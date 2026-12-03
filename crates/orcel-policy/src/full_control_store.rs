@@ -537,9 +537,10 @@ pub fn check_real_folders(root: &Path, dir: &Path) -> Result<(), PolicyError> {
 /// Removing a name never follows a link: a link at the store's name is
 /// removed itself, never what it names. The store's folder and every folder
 /// between it and `root` must be real folders ([`check_real_folders`]), so nothing
-/// outside the authority folder is changed. Both steps are tried; an error
-/// in either is returned, and a store that could not be removed keeps its
-/// lease (desktop control stays Safe while the refusal lasts).
+/// outside the authority folder is changed. If the record cannot be
+/// written, the store is left as it is and the error returned, so a store
+/// is never removed without a fresh record; a store that is not removed
+/// keeps its lease (desktop control stays Safe while the refusal lasts).
 ///
 /// The epoch starts again at [`INITIAL_AUTHORITY_EPOCH`]. A lease names the
 /// runtime session it was granted to (a fresh random id per session, whose
@@ -554,17 +555,23 @@ pub fn void_without_key(root: &Path, path: &Path) -> Result<(), PolicyError> {
     check_real_folders(root, parent)?;
     let record_path = void_record_path(path)?;
     let _lock = lock_store(path)?;
-    let recorded = files::write_private_atomic(&record_path, files::unique_token().as_bytes())
-        .map_err(|error| unavailable(format!("write full-control void record: {error}")));
-    let removed = match std::fs::remove_file(path) {
+    // The record first: a store removed without a fresh record would let a
+    // grant approved before the removal commit at the epoch there is again.
+    files::write_private_atomic(&record_path, files::unique_token().as_bytes()).map_err(
+        |error| {
+            unavailable(format!(
+                "write full-control void record: {error}; the store was left as it was"
+            ))
+        },
+    )?;
+    match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(unavailable(format!(
             "remove full-control authority state {}: {error}; a lease in it is not void",
             path.display()
         ))),
-    };
-    removed.and(recorded)
+    }
 }
 
 /// What a person's approval of a grant was given against: the store's
