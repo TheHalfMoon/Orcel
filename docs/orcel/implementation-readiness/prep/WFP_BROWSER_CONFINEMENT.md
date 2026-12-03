@@ -42,8 +42,9 @@ Related evidence:
   SID or per token (user and group SIDs). It has no per-process, per-job or
   per-process-tree condition.** So the boundary WFP can draw around a browser
   depends on what identifies the browser's processes:
-  - The **executable path** (`FWPM_CONDITION_ALE_APP_ID`), or a directory of
-    paths if a prefix match works, is usable with stock engines. It covers
+  - The **executable path** (`FWPM_CONDITION_ALE_APP_ID`) is usable with
+    stock engines, one filter set per executable (a directory prefix match
+    was accepted but matched nothing, row 23). It covers
     every process started from that path, and none started from any other
     path, including the browser's own children of other images (measured).
   - A **package SID** (`FWPM_CONDITION_ALE_PACKAGE_ID`) would follow the
@@ -165,7 +166,8 @@ Production keys (fixed, proposed here, never reused by the prototype):
   cannot override it. So a hard permit in a sublayer weighted above Orcel's
   can override Orcel's blocks, and so can a callout driver (VPN, antivirus
   and EDR products install them). Orcel's mitigations are in "Integrity of
-  the policy"; the prototype measures both directions (rows 25 and 26).
+  the policy". Measured: a lower-weight hard permit did not override Orcel's
+  hard blocks (row 25); a higher-weight one did (row 26).
 - **Orcel's blocks are hard and its sublayer weight is high**
   (`ORCEL_SUBLAYER_WEIGHT` = `0xF000` in the prototype). A third party can
   still register a higher weight, so weight alone is not a guarantee.
@@ -226,12 +228,13 @@ callouts override Orcel's hard blocks.
 ## Engine updates
 
 - **The filters must not need rewriting for every engine update,** or each
-  update would need a UAC prompt. Two ways:
-  - a stable engine path with an atomic swap: the new version is staged
-    beside the old one and swapped in by rename, so the filtered paths do
-    not change; or
-  - a directory prefix filter (row 23), if the engine accepts it, so any
-    image inside the directory is covered whatever its version folder.
+  update would need a UAC prompt. The approach is a stable engine path with
+  an atomic swap: the new version is staged beside the old one and swapped
+  in by rename, so the filtered paths do not change. (A directory prefix
+  filter would have avoided this, but it matched nothing in CI, row 23.)
+- **An update that adds or renames an executable** changes the filter set,
+  so it goes through the elevated installer. Until then the Authority's
+  listing-versus-filters check refuses leases, so the gap fails closed.
 - **A narrow updater** gets write access to the engine directory only. It
   installs only builds whose Authenticode signature names the expected
   publisher, and the Authority re-runs the integrity checks after every
@@ -264,9 +267,8 @@ callouts override Orcel's hard blocks.
     blocked (`scoped.child_same_image.*`). Chromium's own children
     (renderer, GPU, network, utility and crash handler) are the same image,
     so they are covered. Edge ships helper executables (for example its
-    identity and notification helpers); each must be covered, by a
-    directory prefix filter or by an enumerated filter set (see "Options
-    for the two measured gaps").
+    identity and notification helpers); each must be covered by the
+    enumerated filter set (see "Options for the two measured gaps").
   - **It does not distinguish lifetimes.** Every lifetime of the same path
     gets the same policy. That is acceptable only when the WFP policy is
     the same for all of them, which the broker design makes it.
@@ -447,17 +449,17 @@ and what still leaks.
 
 ### Children of other images (measured: `scoped.child_other_image.*` all allowed)
 
-**1. Directory-wide coverage, built so nothing can be missed (preferred).**
+**1. Directory-wide coverage, built so nothing can be missed (primary).**
 
-- First choice: one `FWP_MATCH_PREFIX` filter set on
-  `FWPM_CONDITION_ALE_APP_ID` for the engine directory. Row 23 tests
-  whether the engine accepts it and whether it covers two different
-  executables in the directory but not one outside.
-- If the prefix match is refused or does not cover them: the installer
-  enumerates every PE file in the engine directory (any extension, every
-  subfolder) and adds the full filter set for each. The Authority, before
-  each lease, compares the directory listing with the filter set; any PE
-  without filters refuses the lease.
+- The installer enumerates every PE file in the engine directory (any
+  extension, every subfolder) and adds the full filter set for each.
+- The Authority, before each lease, lists the directory and compares the
+  listing with the filter set. Any PE without its filters, or any filter
+  without its PE, refuses the lease.
+- Not used: a single `FWP_MATCH_PREFIX` filter on
+  `FWPM_CONDITION_ALE_APP_ID` for the directory. BFE accepted one in CI but
+  it blocked neither executable inside the directory (row 23), so it is not
+  feasible as tested.
 - Trade-off: it covers every image inside the directory, and only those.
   A child started from any other path is still unconfined; options 2 and 3
   reduce how that can happen and react when it does.
@@ -558,9 +560,11 @@ every listed key is printed.
 - **Status:** rows 1 to 17 were measured in CI run 47122572438, job
   144310194758 (Rust / windows-latest, elevated runner) on commit
   `94c39071`: all three tests passed and every listed key was printed.
-  Their blocks were soft then; this revision makes them hard, and the next
-  run repeats them. Rows 23 to 26 are added in this revision and are
-  measured by the next run on this PR. Rows 27 to 31 are planned.
+  Their blocks were soft then. CI run 47137279181, job 144362743184, on
+  commit `b1754219` repeated them with hard blocks (same outcomes, owner-kill
+  cleanup in 63 ms) and measured rows 23 to 26. That run failed only
+  because the prefix test then required a block; it now records the
+  verdict. Rows 27 to 31 are planned.
 
 | # | Property | Measured evidence | Verdict |
 |---|---|---|---|
@@ -586,10 +590,10 @@ every listed key is printed.
 | 20 | Attribution per lifetime | app ID is per path (rows 12-13) | Not feasible with WFP and stock engines; package SID blocked by PR #887; per-lifetime group SID not measured |
 | 21 | Real engine confined (gate before any production claim) | not in this prototype | Not measured; plan: run Chrome for Testing from a copied Orcel-owned folder under these filters and the engine policies, and repeat the SG-000108 endpoint and egress probes. No production text may claim OS enforcement of the broker's policy before this row passes |
 | 22 | Containment of a compromised browser process (tier B) | rows 9 and 13 | Not feasible with WFP alone (threat model, residuals) |
-| 23 | One prefix filter covers a directory | `prefix.filter_add`, `prefix.first_in_dir` = blocked, `prefix.second_in_dir` = blocked, `prefix.outside_dir` = allowed (required if the filter is accepted) | Next CI run on this PR |
-| 24 | Only the broker can listen on the broker port | `listen_guard.other_image` = blocked, `listen_guard.broker_image` = allowed, `listen_guard.other_image_other_port` = allowed (required) | Next CI run on this PR |
-| 25 | Hard blocks hold against a hard permit in a lower-weight sublayer | `arbitration.baseline` = blocked, `arbitration.lower_sublayer_hard_permit` = blocked (required) | Next CI run on this PR |
-| 26 | A hard permit in a higher-weight sublayer | `arbitration.higher_sublayer_hard_permit` (recorded) | Next CI run on this PR; expected to override, which is why "Integrity of the policy" probes behaviour |
+| 23 | One prefix filter covers a directory | `prefix.filter_add=ok`, `prefix.first_in_dir=allowed`, `prefix.second_in_dir=allowed`, `prefix.outside_dir=allowed` (now also `prefix.verdict`, recorded) | Not feasible as tested: accepted but matched nothing; the enumerated per-PE filters are the approach |
+| 24 | Only the broker can listen on the broker port | `listen_guard.other_before=allowed`, `listen_guard.other_image=blocked`, `listen_guard.broker_image=allowed`, `listen_guard.other_image_other_port=allowed` | Feasible |
+| 25 | Hard blocks hold against a hard permit in a lower-weight sublayer | `arbitration.baseline=blocked`, `arbitration.lower_sublayer_hard_permit=blocked` | Feasible |
+| 26 | A hard permit in a higher-weight sublayer (0xFFFF against Orcel's 0xF000) | `arbitration.higher_sublayer_hard_permit=allowed` | Overrides Orcel's blocks; mitigated by the pre-lease canary probe and the filter-change subscription ("Integrity of the policy"), not prevented |
 | 27 | No ICMP from the engine image | planned | Plan: a probe that sends an ICMP echo through the ICMP API (`IcmpSendEcho`) under the filters |
 | 28 | No LLMNR | planned | Plan: UDP 5355 is covered by the bind block; probe it explicitly, and record whether name resolution reaches LLMNR through the DNS Client service |
 | 29 | No mDNS | planned | Plan: UDP 5353, as row 28 |

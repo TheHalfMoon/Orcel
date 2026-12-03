@@ -134,7 +134,7 @@ jobs:
             scoped_after_close.tcp_loopback_other_v4 \
             owner_kill.owner_ready owner_kill.filters_before owner_kill.filters_left \
             owner_kill.provider owner_kill.cleanup_ms \
-            prefix.app_id_prefix prefix.filter_add prefix.first_in_dir prefix.second_in_dir prefix.outside_dir \
+            prefix.app_id_prefix prefix.filter_add prefix.first_in_dir prefix.second_in_dir prefix.outside_dir prefix.verdict \
             listen_guard.port listen_guard.other_before listen_guard.other_image \
             listen_guard.broker_image listen_guard.other_image_other_port \
             arbitration.baseline arbitration.lower_sublayer_hard_permit \

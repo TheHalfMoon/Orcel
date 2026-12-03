@@ -766,8 +766,9 @@ fn open_dynamic_with_sublayer(provider: GUID, sublayer: GUID, weight: u16) -> En
 
 /// Review item (i): can one `FWP_MATCH_PREFIX` filter on the app ID cover a
 /// whole directory? Two different executables inside the directory and one
-/// outside it are probed. If the engine refuses the filter, that refusal is
-/// the evidence and the test records it without failing.
+/// outside it are probed. Whether the engine refuses the filter, accepts it
+/// without effect, or applies it is recorded as `prefix.verdict`; the test
+/// fails only if the filter catches the executable outside the directory.
 #[test]
 fn wfp_app_id_prefix_covers_a_directory() {
     if !gate("wfp_app_id_prefix_covers_a_directory") {
@@ -800,6 +801,7 @@ fn wfp_app_id_prefix_covers_a_directory() {
             evidence("prefix.first_in_dir", "not-run");
             evidence("prefix.second_in_dir", "not-run");
             evidence("prefix.outside_dir", "not-run");
+            evidence("prefix.verdict", "refused");
         }
         Ok(()) => {
             evidence("prefix.filter_add", "ok");
@@ -810,8 +812,16 @@ fn wfp_app_id_prefix_covers_a_directory() {
             evidence("prefix.first_in_dir", value(&first, key));
             evidence("prefix.second_in_dir", value(&other, key));
             evidence("prefix.outside_dir", value(&outside, key));
-            need.equal("prefix.first_in_dir", value(&first, key), "blocked");
-            need.equal("prefix.second_in_dir", value(&other, key), "blocked");
+            // Whether the accepted filter covers the directory is the
+            // measurement, not a requirement (run 47137279181 measured it
+            // matching nothing). Only the no-disruption side is required: a
+            // prefix filter must never catch an executable outside it.
+            let verdict = match (value(&first, key), value(&other, key)) {
+                ("blocked", "blocked") => "effective",
+                ("allowed", "allowed") => "accepted-but-ineffective",
+                _ => "partial",
+            };
+            evidence("prefix.verdict", verdict);
             need.equal("prefix.outside_dir", value(&outside, key), "allowed");
         }
     }
