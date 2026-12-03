@@ -36,8 +36,9 @@ Two workflows replace one.
    token scope. It is only the trigger.
 2. **`.github/workflows/review-gate.yml`, "Review gate"**: `on: workflow_run` of "Review gate request", completed.
    GitHub runs a `workflow_run` workflow from the default branch, so this file and every script it reads are main's.
-   `permissions: {}` at the top; each job names its own. One run per head at a time (`concurrency` on the head SHA,
-   `cancel-in-progress: false`).
+   `permissions: {}` at the top; each job names its own. One run per head repository and head at a time
+   (`concurrency` on both, `cancel-in-progress: false`), so a fork's run for the same commit cannot displace a queued
+   run for this repository's pull request.
    - **`validate`** (`contents: read`, `pull-requests: read`, no write): checks out main at the run's commit
      (`persist-credentials: false`) and runs `.github/scripts/review-gate-decision.mjs` from it. That script refuses
      unless the triggering run is of `.github/workflows/review-gate-request.yml` (by path, since `workflows:` matches by
@@ -56,7 +57,9 @@ Two workflows replace one.
    - **`publish`** (`statuses: write`, no checkout, needs all three, runs when `always() && needs.validate.result ==
      'success'`): posts the context on the validated head, `success` only when the `checks` job's result is `success`,
      `failure` otherwise, with the failing step in the description and this run as the target URL. There is no fallback
-     to the event's head: the event's head is used only to group runs.
+     to the event's head: the event's head is used only to group runs. "Re-run failed jobs" reuses the validate job's
+     outputs, but the range step still refetches `refs/pull/<n>/head` and refuses a head that has moved, and only people
+     with write access can re-run a workflow.
 3. **`.github/workflows/review-gates.yml` is deleted**, so two producers never share the context.
 
 The shell and Python that were inline in the old workflow are now the two `ocr-delegation-evidence` scripts, unchanged in
@@ -71,7 +74,7 @@ substance, and run from main's checkout; the Python runs with `python3 -I -B` in
 | Stale evidence rejected | A request whose head is no longer the pull request's head is refused and nothing is posted (a newer request runs for the new head). A closed or merged pull request, one whose base is not main, a fork, or a run of another workflow file is refused the same way. The base must be the merge base and a main commit, and the ruleset's up-to-date rule still keeps a run against an older main from being enough. |
 | A pull request cannot change the mechanism that approves it | `workflow_run` runs main's `review-gate.yml`; the decision script, the range check and the OCR scripts are read from main's checkout. A pull request that edits or deletes `review-gate-request.yml` only changes the trigger: without a request no status is posted and the required context stays missing. Changes to either file take effect only after they are reviewed and merged. |
 | Fails closed when evidence is missing | Every refusal is a failing step, never a skipped job. A refusal in validate (missing payload fields, a failed API call, no pull request, an ambiguous one, a malformed commit id, another trigger file) posts nothing, so the context stays missing. After validation, a failed checkout or fetch, an OCR checksum mismatch, a preview that does not match the range, or a missing evidence file fails the checks job, and the published state is `failure`. If the gate does not run at all, the context stays missing and the ruleset blocks the merge. |
-| Untrusted code never runs with privileged credentials | The request job has no permission and runs no pull request code. The validate job's token is read-only and reaches only the lookup step; the checks job's token is read-only and kept by no checkout; both run only main's scripts and the checksum-pinned OCR binary, which reads the candidate's files as data. The jobs that can write a status check nothing out. |
+| Untrusted code never runs with privileged credentials | The request job has no permission and runs no pull request code. The validate job's token is read-only and reaches only the lookup step and the checkout action, which does not keep it; the checks job's token is read-only and kept by no checkout; both run only main's scripts and the checksum-pinned OCR binary, which reads the candidate's files as data. The jobs that can write a status check nothing out. |
 | The status's source is authenticated | The status is written with the workflow's own `GITHUB_TOKEN`, so GitHub records the GitHub Actions app as its creator, with this run as the target. **This holds as a process rule only until the source is enforced:** the ruleset does not check who posted the context. Owner follow-up 2 (`integration_id` 15368) narrows it to the GitHub Actions app but does not close it, because any workflow in this repository runs as that app; "Future work" records the fix. |
 | No unrestricted `pull_request_target` | No workflow uses it any more. The bootstrap policy 21136 allows it for `review-gates.yml` alone, which this change deletes; the policy is deleted after the merge (owner follow-up 1). |
 | No admin bypass, no fabricated checks | Nothing here edits a ruleset, a setting or a policy, and nothing posts a status except the pending and publish jobs, for a validated head, from the checks job's real result. |

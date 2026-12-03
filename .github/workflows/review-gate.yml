@@ -17,9 +17,10 @@ on:
 
 permissions: {}
 
-# One run at a time per head, never cancelled once started, so a verdict is always written.
+# One run at a time per head repository and head, never cancelled once started, so a verdict is
+# always written; a fork's run for the same commit is in its own group and cannot displace it.
 concurrency:
-  group: review-gate-${{ github.event.workflow_run.head_sha }}
+  group: review-gate-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_sha }}
   cancel-in-progress: false
 
 jobs:

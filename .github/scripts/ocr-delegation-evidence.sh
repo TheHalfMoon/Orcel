@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The OpenCodeReview delegation evidence of the trusted review gate
-# (.github/workflows/review-gate.yml, job decide). The gate runs it from main's
+# (.github/workflows/review-gate.yml, job checks). The gate runs it from main's
 # checkout, with the candidate's checkout as the working directory: OCR reads
 # the candidate's files as data, and nothing from the candidate is run.
 #

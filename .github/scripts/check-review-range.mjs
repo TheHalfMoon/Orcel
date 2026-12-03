@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Refuses a pull request whose exact diff cannot be reviewed as text. A step of
-// the trusted review gate's decide job (.github/workflows/review-gate.yml, which
+// the trusted review gate's checks job (.github/workflows/review-gate.yml, which
 // posts the required "Alibaba OCR Delegation" status) runs it from main's
 // checkout against a checkout of the exact base, with the exact head present as
 // Git data only: nothing here is read from or run for the candidate, and it

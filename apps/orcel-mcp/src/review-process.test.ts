@@ -109,7 +109,7 @@ test("the trusted gate runs main's version on workflow_run, with each job's perm
     code.startsWith(
       "name: Review gate\n\non:\n  workflow_run:\n    workflows: [\"Review gate request\"]\n    types: [completed]\n\n" +
         "permissions: {}\n\n" +
-        "concurrency:\n  group: review-gate-${{ github.event.workflow_run.head_sha }}\n  cancel-in-progress: false\n\njobs:\n"
+        "concurrency:\n  group: review-gate-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_sha }}\n  cancel-in-progress: false\n\njobs:\n"
     )
   );
   const jobs = lines.slice(lines.indexOf("jobs:") + 1);
@@ -158,12 +158,13 @@ test("the trusted gate runs main's version on workflow_run, with each job's perm
 });
 
 test("nothing is posted for a head the validate job did not validate", () => {
-  // The event's head appears only in the concurrency group: never as a status target, a
+  // The event's head and head repository appear only in the concurrency group: never as a status target, a
   // checkout ref, an artifact name or an environment value.
   const code = stripComments(gate);
   assert.equal(code.split("github.event.workflow_run.head_sha").length - 1, 1);
-  assert.ok(code.includes("  group: review-gate-${{ github.event.workflow_run.head_sha }}\n"));
-  assert.equal(/workflow_run\.(head_sha|head_commit|head_branch|pull_requests|head_repository)/.test(code.replace("  group: review-gate-${{ github.event.workflow_run.head_sha }}\n", "")), false);
+  assert.equal(code.split("github.event.workflow_run.head_repository").length - 1, 1);
+  assert.ok(code.includes("  group: review-gate-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_sha }}\n"));
+  assert.equal(/workflow_run\.(head_sha|head_commit|head_branch|pull_requests|head_repository)/.test(code.replace("  group: review-gate-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_sha }}\n", "")), false);
   // Both status posts take the head from validate's output, and both jobs need validate.
   for (const name of ["pending", "publish"]) {
     const job = jobOf(name);
