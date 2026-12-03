@@ -16,6 +16,7 @@ const MOVED = "c".repeat(40);
 
 const run = (overrides = {}) => ({
   event: "pull_request",
+  path: ".github/workflows/review-gate-request.yml",
   head_sha: HEAD,
   head_repository: { full_name: REPO },
   pull_requests: [{ number: 7 }],
@@ -74,7 +75,7 @@ test("a missing pull request or an empty or malformed payload is refused", () =>
   refused(decide({ run: run(), thisRepo: REPO, pulls: undefined }), /no pull request was found/);
   refused(decide({ run: run(), thisRepo: REPO, pulls: [null] }), /malformed/);
   refused(decide({ run: undefined, thisRepo: REPO, pulls: [pr()] }), /no workflow run/);
-  refused(decide({ run: {}, thisRepo: REPO, pulls: [pr()] }), /not for a pull request/);
+  refused(decide({ run: {}, thisRepo: REPO, pulls: [pr()] }), /not from/);
   refused(decide({ run: run({ head_sha: "HEAD" }), thisRepo: REPO, pulls: [pr()] }), /not a commit id/);
   refused(decide({ run: run(), thisRepo: "", pulls: [pr()] }), /repository's name/);
   refused(decide({ run: run(), thisRepo: REPO, pulls: [pr({ number: "7" })] }), /no number/);
@@ -83,6 +84,20 @@ test("a missing pull request or an empty or malformed payload is refused", () =>
   assert.deepEqual(candidateNumbers(run({ pull_requests: [] })), []);
   assert.deepEqual(candidateNumbers(run({ pull_requests: undefined })), []);
   assert.deepEqual(candidateNumbers(run({ pull_requests: [{ number: 3 }, { number: 3 }, { number: -1 }, null, { number: "4" }] })), [3]);
+});
+
+test("a run of another workflow file, even one with the request's name, is refused", () => {
+  for (const path of [
+    ".github/workflows/other.yml",
+    ".github/workflows/review-gate-request.yaml",
+    "./.github/workflows/review-gate-request.yml",
+    ".github/workflows/review-gate-request.yml ",
+    ".github/workflows/sub/review-gate-request.yml",
+    "",
+    undefined
+  ]) {
+    refused(decide({ run: run({ path }), thisRepo: REPO, pulls: [pr()] }), /not from \.github\/workflows\/review-gate-request\.yml/);
+  }
 });
 
 test("a run for another event than pull_request is refused", () => {

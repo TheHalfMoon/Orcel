@@ -6,7 +6,8 @@
 // change the decision that qualifies it
 // (docs/governance/2026-12-03-trusted-review-gate.md).
 //
-// It proceeds only for a pull_request run from this repository whose one pull
+// It proceeds only for a pull_request run of review-gate-request.yml (by path,
+// not only by name) from this repository whose one pull
 // request into main is open, still has the run's head as its head, and comes
 // from this repository. Anything else, missing or malformed, refuses.
 //
@@ -18,6 +19,7 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 export const BASE_REF = "main";
+export const REQUEST_PATH = ".github/workflows/review-gate-request.yml";
 const SHA = /^[0-9a-f]{40}$/;
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 // More candidates than this for one head is refused rather than paged through.
@@ -31,6 +33,8 @@ const isNumber = (value) => Number.isSafeInteger(value) && value > 0;
 export function checkRun(run, thisRepo) {
   if (typeof thisRepo !== "string" || !REPO.test(thisRepo)) return refuse("this repository's name is missing or malformed");
   if (!isObject(run)) return refuse("the event carries no workflow run");
+  // workflow_run matches the trigger by name, so a workflow of the same name elsewhere is refused.
+  if (run.path !== REQUEST_PATH) return refuse(`the request came from "${String(run.path)}", not from ${REQUEST_PATH}`);
   if (run.event !== "pull_request") return refuse(`the request ran for "${String(run.event)}", not for a pull request`);
   if (typeof run.head_sha !== "string" || !SHA.test(run.head_sha)) return refuse("the run's head is not a commit id");
   const headRepo = isObject(run.head_repository) ? run.head_repository.full_name : undefined;

@@ -4,8 +4,9 @@
 // (review-range.test.ts), and past Jev evidence stays as recorded.
 // Since 2026-12-03 (docs/governance/2026-12-03-trusted-review-gate.md) that
 // gate is the trusted workflow_run gate: review-gate-request.yml only triggers
-// it, and review-gate.yml, always main's version, checks the exact head and
-// posts the "Alibaba OCR Delegation" status. Its decision logic has its own
+// it, and review-gate.yml, always main's version, validates the pull request,
+// checks the exact head and posts the "Alibaba OCR Delegation" status, for a
+// validated head only. Its decision logic has its own
 // tests (.github/scripts/review-gate-decision.test.mjs, in Governance).
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -112,45 +113,86 @@ test("the trusted gate runs main's version on workflow_run, with each job's perm
     )
   );
   const jobs = lines.slice(lines.indexOf("jobs:") + 1);
-  assert.deepEqual(jobs.filter((line) => /^ {1,3}[^\s#]/.test(line)), ["  pending:", "  decide:", "  publish:"]);
+  assert.deepEqual(jobs.filter((line) => /^ {1,3}[^\s#]/.test(line)), ["  validate:", "  pending:", "  checks:", "  publish:"]);
   // Each job's keys, and its permissions exactly: only the publishing jobs can write a status,
-  // and they check out nothing.
+  // they check out nothing, and they run only after validate succeeded.
   const keys = (name: string): string[] => jobOf(name).split("\n").filter((line) => /^ {4}[^\s#]/.test(line)).map((line) => line.trim());
-  assert.deepEqual(keys("pending"), ["name: Review gate / pending", "runs-on: ubuntu-latest", "timeout-minutes: 5", "permissions:", "steps:"]);
-  assert.deepEqual(keys("decide"), ["name: Review gate / decide", "runs-on: ubuntu-latest", "timeout-minutes: 10", "permissions:", "outputs:", "env:", "steps:"]);
-  assert.deepEqual(keys("publish"), ["name: Review gate / publish", "needs: [pending, decide]", "if: always()", "runs-on: ubuntu-latest", "timeout-minutes: 5", "permissions:", "steps:"]);
+  assert.deepEqual(keys("validate"), ["name: Review gate / validate", "runs-on: ubuntu-latest", "timeout-minutes: 5", "permissions:", "outputs:", "steps:"]);
+  assert.deepEqual(keys("pending"), ["name: Review gate / pending", "needs: validate", "runs-on: ubuntu-latest", "timeout-minutes: 5", "permissions:", "steps:"]);
+  assert.deepEqual(keys("checks"), ["name: Review gate / checks", "needs: validate", "runs-on: ubuntu-latest", "timeout-minutes: 10", "permissions:", "outputs:", "env:", "steps:"]);
+  assert.deepEqual(keys("publish"), [
+    "name: Review gate / publish",
+    "needs: [validate, pending, checks]",
+    "if: always() && needs.validate.result == 'success'",
+    "runs-on: ubuntu-latest",
+    "timeout-minutes: 5",
+    "permissions:",
+    "steps:"
+  ]);
+  assert.ok(jobOf("validate").includes("    permissions:\n      contents: read\n      pull-requests: read\n    outputs:\n"));
   assert.ok(jobOf("pending").includes("    permissions:\n      statuses: write\n    steps:\n"));
-  assert.ok(jobOf("decide").includes("    permissions:\n      contents: read\n      pull-requests: read\n    outputs:\n"));
+  assert.ok(jobOf("checks").includes("    permissions:\n      contents: read\n    outputs:\n"));
   assert.ok(jobOf("publish").includes("    permissions:\n      statuses: write\n    steps:\n"));
-  assert.equal(gate.match(/permissions/g)?.length, 4);
+  assert.equal(gate.match(/permissions/g)?.length, 5);
+  assert.equal(gate.match(/statuses: write/g)?.length, 2);
   for (const name of ["pending", "publish"]) assert.equal(/\buses\s*:|checkout|\bnode\b|python|\bgit\b/.test(jobOf(name)), false, name);
   // The token reaches three steps only: the two status posts and the pull request lookup.
   assert.equal(code.match(/GH_TOKEN: \$\{\{ github\.token \}\}/g)?.length, 3);
   assert.equal(code.match(/github\s*\.\s*token/g)?.length, 3);
+  assert.equal(/github\.token/.test(jobOf("checks")), false);
   // secrets.X, secrets['X'], toJSON(secrets), github['token'].
   assert.equal(/secrets|github\s*\[|toJSON|GITHUB_TOKEN|id-token|write-all|read-all/i.test(gate), false);
   assert.equal(/continue-on-error|\|\|\s*(true|:)|set \+e|exit 0/.test(gate), false);
   assert.equal(/GITHUB_(ENV|PATH|OUTPUT)/.test(gate), false);
   assert.equal(/jev|typesafe/i.test(gate), false);
   assert.equal(existsSync(join(repo, ".github", "scripts", "jev-exact-diff.mjs")), false);
-  // Two conditions in the whole file, however their key is written: the evidence is uploaded,
-  // and the verdict is written, whatever happened.
-  assert.deepEqual(gate.match(/^[\s-]*["']?if["']?\s*:.*$/gm), ["        if: always()", "    if: always()"]);
+  // Two conditions in the whole file, however their key is written: the evidence is uploaded
+  // whatever happened, and the verdict is written whatever the checks did, for a validated head.
+  assert.deepEqual(gate.match(/^[\s-]*["']?if["']?\s*:.*$/gm), [
+    "        if: always()",
+    "    if: always() && needs.validate.result == 'success'"
+  ]);
   const uses = gate.match(/^.*\buses["']?\s*:.*$/gm) ?? [];
-  assert.equal(uses.length, 5);
+  assert.equal(uses.length, 7);
   for (const line of uses) assert.match(line, /uses: [\w./-]+@[0-9a-f]{40} # v\d+$/);
 });
 
-test("the decide job's steps keep their order, run main's scripts only, and read the head as data", () => {
-  const job = jobOf("decide");
-  const steps = stepsOf(job);
-  assert.deepEqual(
-    steps.map((step) => /^- id: (.*)$/m.exec(step)?.[1]),
-    ["node", "trusted", "find", "base", "range", "install", "candidate", "spec", "upload"]
-  );
-  const [node, trusted, find, base, range, install, candidate, spec, upload] = steps as [
-    string, string, string, string, string, string, string, string, string
-  ];
+test("nothing is posted for a head the validate job did not validate", () => {
+  // The event's head appears only in the concurrency group: never as a status target, a
+  // checkout ref, an artifact name or an environment value.
+  const code = stripComments(gate);
+  assert.equal(code.split("github.event.workflow_run.head_sha").length - 1, 1);
+  assert.ok(code.includes("  group: review-gate-${{ github.event.workflow_run.head_sha }}\n"));
+  assert.equal(/workflow_run\.(head_sha|head_commit|head_branch|pull_requests|head_repository)/.test(code.replace("  group: review-gate-${{ github.event.workflow_run.head_sha }}\n", "")), false);
+  // Both status posts take the head from validate's output, and both jobs need validate.
+  for (const name of ["pending", "publish"]) {
+    const job = jobOf(name);
+    assert.equal(job.match(/statuses\/\$HEAD_SHA/g)?.length, 1, name);
+    assert.ok(job.includes("          HEAD_SHA: ${{ needs.validate.outputs.head_sha }}\n"), name);
+    assert.equal(job.match(/HEAD_SHA:/g)?.length, 1, name);
+    assert.match(job, /^ {4}needs: (validate|\[validate, pending, checks\])$/m, name);
+  }
+  // pending runs only after validate succeeded (no condition of its own), and publish only
+  // when validate's result is success: a refusal there skips both, so nothing is posted.
+  assert.equal(/^ {4}if:/m.test(jobOf("pending")), false);
+  assert.match(jobOf("publish"), /^ {4}if: always\(\) && needs\.validate\.result == 'success'$/m);
+  // validate's outputs are its decision script's outputs and nothing else.
+  assert.ok(jobOf("validate").includes([
+    "    outputs:",
+    "      pr_number: ${{ steps.find.outputs.pr_number }}",
+    "      base_sha: ${{ steps.find.outputs.base_sha }}",
+    "      head_sha: ${{ steps.find.outputs.head_sha }}",
+    "    steps:"
+  ].join("\n")));
+  // Exactly two status posts in the whole file.
+  assert.equal(code.match(/gh api --method POST/g)?.length, 2);
+  assert.equal(code.match(/repos\/\$REPO\/statuses\//g)?.length, 2);
+});
+
+test("the validate job finds the pull request with main's script and nothing else", () => {
+  const steps = stepsOf(jobOf("validate"));
+  assert.deepEqual(steps.map((step) => /^- id: (.*)$/m.exec(step)?.[1]), ["node", "trusted", "find"]);
+  const [node, trusted, find] = steps as [string, string, string];
   assert.equal(node, whole("id: node", "uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4", "with:", '  node-version: "24"'));
   assert.equal(trusted, whole("id: trusted", checkout, "with:", "  persist-credentials: false", "  ref: ${{ github.sha }}", "  path: trusted"));
   assert.equal(find, whole(
@@ -164,13 +206,27 @@ test("the decide job's steps keep their order, run main's scripts only, and read
     '  test "$GITHUB_REF" = "refs/heads/main"',
     "  node trusted/.github/scripts/review-gate-decision.mjs"
   ));
+});
+
+test("the checks job's steps keep their order, run main's scripts only, and read the head as data", () => {
+  const job = jobOf("checks");
+  const steps = stepsOf(job);
+  assert.deepEqual(
+    steps.map((step) => /^- id: (.*)$/m.exec(step)?.[1]),
+    ["node", "trusted", "base", "range", "install", "candidate", "spec", "upload"]
+  );
+  const [node, trusted, base, range, install, candidate, spec, upload] = steps as [
+    string, string, string, string, string, string, string, string
+  ];
+  assert.equal(node, whole("id: node", "uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4", "with:", '  node-version: "24"'));
+  assert.equal(trusted, whole("id: trusted", checkout, "with:", "  persist-credentials: false", "  ref: ${{ github.sha }}", "  path: trusted"));
   assert.equal(base, whole(
     "id: base",
     checkout,
     "with:",
     "  fetch-depth: 0",
     "  persist-credentials: false",
-    "  ref: ${{ steps.find.outputs.base_sha }}",
+    "  ref: ${{ needs.validate.outputs.base_sha }}",
     "  path: review-range-base"
   ));
   assert.equal(range, whole(
@@ -178,9 +234,9 @@ test("the decide job's steps keep their order, run main's scripts only, and read
     "name: Refuse a diff that cannot be reviewed as text",
     "working-directory: review-range-base",
     "env:",
-    "  BASE_SHA: ${{ steps.find.outputs.base_sha }}",
-    "  HEAD_SHA: ${{ steps.find.outputs.head_sha }}",
-    "  PR_NUMBER: ${{ steps.find.outputs.pr_number }}",
+    "  BASE_SHA: ${{ needs.validate.outputs.base_sha }}",
+    "  HEAD_SHA: ${{ needs.validate.outputs.head_sha }}",
+    "  PR_NUMBER: ${{ needs.validate.outputs.pr_number }}",
     "  MAIN_SHA: ${{ github.sha }}",
     "shell: bash",
     "run: |",
@@ -209,7 +265,7 @@ test("the decide job's steps keep their order, run main's scripts only, and read
     "with:",
     "  fetch-depth: 0",
     "  persist-credentials: false",
-    "  ref: ${{ steps.find.outputs.head_sha }}",
+    "  ref: ${{ needs.validate.outputs.head_sha }}",
     "  path: candidate"
   ));
   assert.equal(spec, whole(
@@ -217,8 +273,8 @@ test("the decide job's steps keep their order, run main's scripts only, and read
     "name: Generate deterministic delegation spec",
     "working-directory: candidate",
     "env:",
-    "  BASE_SHA: ${{ steps.find.outputs.base_sha }}",
-    "  HEAD_SHA: ${{ steps.find.outputs.head_sha }}",
+    "  BASE_SHA: ${{ needs.validate.outputs.base_sha }}",
+    "  HEAD_SHA: ${{ needs.validate.outputs.head_sha }}",
     "  TRUSTED: ${{ github.workspace }}/trusted",
     "shell: bash",
     'run: bash "$TRUSTED/.github/scripts/ocr-delegation-evidence.sh"'
@@ -228,7 +284,7 @@ test("the decide job's steps keep their order, run main's scripts only, and read
     "uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4",
     "if: always()",
     "with:",
-    "  name: ocr-delegation-${{ github.event.workflow_run.head_sha }}",
+    "  name: ocr-delegation-${{ needs.validate.outputs.head_sha }}",
     "  path: |",
     "    /tmp/orcel-ocr-output/ocr-preview.json",
     "    /tmp/orcel-ocr-output/ocr-rules.json",
@@ -236,6 +292,25 @@ test("the decide job's steps keep their order, run main's scripts only, and read
     "  if-no-files-found: error",
     "  retention-days: 14"
   ));
+  // The job's outputs: only the label of the first step that did not succeed, for the
+  // verdict's description. The verdict itself reads the job's result, never this.
+  assert.ok(job.includes([
+    "    outputs:",
+    "      failed_check: ${{ " + [
+      "steps.node.outcome != 'success' && 'setup'",
+      "steps.trusted.outcome != 'success' && 'main checkout'",
+      "steps.base.outcome != 'success' && 'base checkout'",
+      "steps.range.outcome != 'success' && 'range check'",
+      "steps.install.outcome != 'success' && 'OCR install'",
+      "steps.candidate.outcome != 'success' && 'candidate checkout'",
+      "steps.spec.outcome != 'success' && '.opencodereview or OCR evidence'",
+      "steps.upload.outcome != 'success' && 'evidence upload'",
+      "''"
+    ].join(" || ") + " }}",
+    "    env:",
+    ""
+  ].join("\n")));
+  assert.equal(stripComments(gate).match(/failed_check/g)?.length, 2);
   // The job's own environment: nothing there steers node, git or bash.
   assert.ok(job.includes([
     "    env:",
@@ -247,10 +322,10 @@ test("the decide job's steps keep their order, run main's scripts only, and read
     ""
   ].join("\n")));
   assert.equal(gate.match(/OCR_SHA256/g)?.length, 2);
-  // The candidate's head is used only as a checkout ref and an environment value.
-  assert.equal(job.match(/steps\.find\.outputs\.head_sha/g)?.length, 4);
+  // The candidate's head is used only as a checkout ref, an artifact name and environment values.
+  assert.equal(job.match(/needs\.validate\.outputs\.head_sha/g)?.length, 4);
 
-  // The shared scripts the decide job runs, from main's checkout.
+  // The shared scripts the checks job runs, from main's checkout.
   const sh = read(".github/scripts/ocr-delegation-evidence.sh");
   assert.match(sh, /^set -euo pipefail$/m);
   assert.match(sh, /^test "\$\(git rev-parse HEAD\)" = "\$HEAD_SHA"$/m);
@@ -262,17 +337,18 @@ test("the decide job's steps keep their order, run main's scripts only, and read
   assert.ok(py.includes('if preview.get("from") != base or preview.get("to") != head or preview.get("merge_base") != base:'));
 });
 
-test("the verdict is success only when decide succeeded, on the exact head, with the required context", () => {
-  const [pending] = stepsOf(jobOf("pending"));
+test("the verdict is success only when the checks succeeded, on the validated head, with the required context", () => {
+  const [pending, ...pendingMore] = stepsOf(jobOf("pending"));
   const [publish, ...more] = stepsOf(jobOf("publish"));
+  assert.equal(pendingMore.length, 0);
   assert.equal(more.length, 0);
   const target = "  TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}";
   assert.equal(pending, whole(
-    "name: Post a pending status on the requested head",
+    "name: Post a pending status on the validated head",
     "env:",
     "  GH_TOKEN: ${{ github.token }}",
     "  REPO: ${{ github.repository }}",
-    "  HEAD_SHA: ${{ github.event.workflow_run.head_sha }}",
+    "  HEAD_SHA: ${{ needs.validate.outputs.head_sha }}",
     target,
     "shell: bash",
     "run: |",
@@ -285,13 +361,13 @@ test("the verdict is success only when decide succeeded, on the exact head, with
     '    -f target_url="$TARGET_URL" > /dev/null'
   ));
   assert.equal(publish, whole(
-    "name: Post the verdict on the exact head",
+    "name: Post the verdict on the validated head",
     "env:",
     "  GH_TOKEN: ${{ github.token }}",
     "  REPO: ${{ github.repository }}",
-    "  RESULT: ${{ needs.decide.result }}",
-    "  FAILED_CHECK: ${{ needs.decide.outputs.failed_check }}",
-    "  HEAD_SHA: ${{ needs.decide.outputs.head_sha || github.event.workflow_run.head_sha }}",
+    "  RESULT: ${{ needs.checks.result }}",
+    "  FAILED_CHECK: ${{ needs.checks.outputs.failed_check }}",
+    "  HEAD_SHA: ${{ needs.validate.outputs.head_sha }}",
     target,
     "shell: bash",
     "run: |",
@@ -310,8 +386,6 @@ test("the verdict is success only when decide succeeded, on the exact head, with
     '    -f description="${description:0:140}" \\',
     '    -f target_url="$TARGET_URL" > /dev/null'
   ));
-  // The decide job's head output is its validated head and nothing else.
-  assert.ok(jobOf("decide").includes("      head_sha: ${{ steps.find.outputs.head_sha }}\n"));
 });
 
 test("no open grain requires Jev, and each requires the retained items", () => {
