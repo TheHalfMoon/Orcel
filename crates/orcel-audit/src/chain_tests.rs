@@ -5,8 +5,9 @@
 use crate::anchor::{AnchorOutcome, Anchorer, UNANCHORED_NOTE};
 use crate::chain::forced::{self, Collisions, Fault};
 use crate::chain::{
-    chain_error_in, move_aside, waiting_for_turn, ChainError, ChainErrorText, ChainLink,
-    ChainWriter, EventDraft, FairTurn, ASIDE_ATTEMPTS, MAX_EVENT_BYTES,
+    chain_error_in, move_aside, patience_ends, waiting_for_turn, ChainError, ChainErrorText,
+    ChainLink, ChainWriter, EventDraft, FairTurn, LockWait, ASIDE_ATTEMPTS, BRIEF_WAIT, LOCK_WAIT,
+    LOCK_WAIT_MOST, MAX_EVENT_BYTES,
 };
 use crate::verify::{verify_file, verify_with_anchors, Verdict};
 use crate::{AuditLogger, ORCELD_LOG};
@@ -4966,4 +4967,182 @@ mod oplocked {
         }
         Ok(())
     }
+}
+
+/// A writer waiting for the chain's lock gives up `LOCK_WAIT` after it began
+/// or after a writer in this process last let go of the lock, whichever is
+/// later, and never after more than its longest wait: `LOCK_WAIT_MOST` for an
+/// ordinary append, `LOCK_WAIT` from when it began for one that takes
+/// authority away. A line that keeps moving is waited for, a holder that does
+/// not let go is not.
+#[test]
+fn chain_a_writer_waits_while_the_line_moves_but_not_past_the_most() {
+    let started = std::time::Instant::now();
+    let second = std::time::Duration::from_secs(1);
+    let most = LOCK_WAIT_MOST;
+    // Nobody let go since it began: the holder may be stuck.
+    assert_eq!(patience_ends(started, None, most), started + LOCK_WAIT);
+    assert_eq!(
+        patience_ends(started, started.checked_sub(second), most),
+        started + LOCK_WAIT
+    );
+    // The line moved: it waits again from then.
+    assert_eq!(
+        patience_ends(started, Some(started + 7 * second), most),
+        started + 7 * second + LOCK_WAIT
+    );
+    // But never longer than the most.
+    let late = started + LOCK_WAIT_MOST - second;
+    assert_eq!(
+        patience_ends(started, Some(late), most),
+        started + LOCK_WAIT_MOST
+    );
+    // A record that takes authority away waits LOCK_WAIT from when it began,
+    // however the line moves.
+    assert_eq!(
+        patience_ends(started, Some(started + 7 * second), LOCK_WAIT),
+        started + LOCK_WAIT
+    );
+    // Its dispatch record waits about a second at most.
+    assert_eq!(
+        patience_ends(started, Some(started + second / 2), BRIEF_WAIT),
+        started + BRIEF_WAIT
+    );
+    assert!(BRIEF_WAIT <= second);
+}
+
+/// Many writers of one chain in this process, lined up for its lock on a
+/// slow disk (each line takes a second to write here, an injected delay),
+/// all append and none gets `Busy`, although the last waits behind the others
+/// for longer than `LOCK_WAIT`: the line keeps moving. A record that takes
+/// authority away (a revoke), lined up last, does not wait for the line: it
+/// gives up with `Busy` about `LOCK_WAIT` after it began, so the revoke that
+/// runs whether or not it is recorded runs then. (A holder that stops
+/// letting go still makes ordinary writers `Busy`, see
+/// `chain_threads_sharing_a_writer_give_up_busy_after_about_10_s` and
+/// `chain_a_writer_in_another_process_gives_up_busy`.)
+#[test]
+fn chain_a_line_of_writers_on_a_slow_disk_never_gets_busy() -> TestResult {
+    const WRITERS: u64 = 12;
+    const SLOW: std::time::Duration = std::time::Duration::from_secs(1);
+    let dir = sandbox("slow-line")?;
+    let path = dir.join("audit-chain.jsonl");
+    write(&path, 3)?;
+    let lock_path = dir.join("audit-chain.jsonl.lock");
+    // All line up behind a holder first, so the order of the line is known:
+    // each takes the lock once to see whether an opening is due (quick), and
+    // all of those come before any slow write.
+    let ready = crate::prepare_reset(&path, ORCELD_LOG).map_err(|e| e.to_string())?;
+    let mut threads = Vec::new();
+    for n in 0..=WRITERS {
+        // The last one in line is the revoke.
+        let wait = if n == WRITERS {
+            LockWait::Prompt
+        } else {
+            LockWait::Patient
+        };
+        let writer = ChainWriter::open(&path, ORCELD_LOG).map_err(|e| e.to_string())?;
+        threads.push(std::thread::spawn(move || {
+            let _slow = Fault::run("writing", || {
+                std::thread::sleep(SLOW);
+                Ok(())
+            });
+            let result = writer.append_waiting(draft(100 + n), wait);
+            (std::time::Instant::now(), result.map(drop))
+        }));
+        let queued = usize::try_from(n + 1).map_err(|e| e.to_string())?;
+        until("in line", || waiting_for_turn(&lock_path) == queued)?;
+    }
+    let started = std::time::Instant::now();
+    drop(ready);
+    let mut results: Vec<_> = threads
+        .into_iter()
+        .map(|thread| {
+            thread
+                .join()
+                .map(|(done, result)| (done.duration_since(started), result))
+                .map_err(|_| "panicked".to_owned())
+        })
+        .collect::<Result<_, _>>()?;
+    let appended = events(&path);
+    let verdict = verify_file(&path).map_err(|e| e.to_string());
+    let _ = std::fs::remove_dir_all(&dir);
+    let (revoke_took, revoke) = results.pop().ok_or("no revoke")?;
+    assert!(
+        results.iter().all(|(_, result)| result.is_ok()),
+        "{results:?}"
+    );
+    // The last ordinary writer waited behind WRITERS - 1 slow writes, longer
+    // than LOCK_WAIT, so a deadline from when it began would have made it
+    // Busy.
+    let behind = SLOW * u32::try_from(WRITERS - 1).map_err(|e| e.to_string())?;
+    assert!(behind > LOCK_WAIT);
+    let slowest = results
+        .iter()
+        .map(|(took, _)| *took)
+        .max()
+        .unwrap_or_default();
+    assert!(slowest >= behind, "{slowest:?}");
+    // The revoke waited behind all WRITERS slow writes, so it could not
+    // have had the lock within LOCK_WAIT: it gave up then, long before the
+    // line was done.
+    assert!(matches!(revoke, Err(ChainError::Busy)), "{revoke:?}");
+    assert!(
+        revoke_took < LOCK_WAIT + std::time::Duration::from_secs(5),
+        "the revoke waited {revoke_took:?}"
+    );
+    let ids = appended?
+        .into_iter()
+        .filter_map(|event| event.request_id)
+        .filter(|id| id.len() == 5 && id.starts_with("r-1"))
+        .count();
+    assert_eq!(ids, usize::try_from(WRITERS).map_err(|e| e.to_string())?);
+    assert_eq!(verdict?.verdict, Verdict::Intact);
+    Ok(())
+}
+
+/// A record that takes authority away waits `LOCK_WAIT` for the chain's lock
+/// over all its attempts together, not once per attempt. Its first attempt
+/// (the opening check) waits 5 s behind a held reset; its second waits behind
+/// another holder that keeps the lock 7 s. Each wait alone is under
+/// `LOCK_WAIT`, but the record gives up with `Busy` about `LOCK_WAIT` after it
+/// began, before that holder lets go.
+#[test]
+fn chain_a_prompt_record_waits_lock_wait_over_all_its_attempts() -> TestResult {
+    const FIRST: std::time::Duration = std::time::Duration::from_secs(5);
+    const SECOND: std::time::Duration = std::time::Duration::from_secs(7);
+    let dir = sandbox("prompt-record")?;
+    let path = dir.join("audit-chain.jsonl");
+    write(&path, 3)?;
+    let lock_path = dir.join("audit-chain.jsonl.lock");
+    let ready = crate::prepare_reset(&path, ORCELD_LOG).map_err(|e| e.to_string())?;
+    let revoke = {
+        let writer = ChainWriter::open(&path, ORCELD_LOG).map_err(|e| e.to_string())?;
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let result = writer.append_waiting(draft(100), LockWait::Prompt);
+            (started.elapsed(), result.map(drop))
+        })
+    };
+    until("in line", || waiting_for_turn(&lock_path) == 1)?;
+    let holder = {
+        let given = path.clone();
+        std::thread::spawn(move || -> TestResult {
+            let ready = crate::prepare_reset(&given, ORCELD_LOG).map_err(|e| e.to_string())?;
+            std::thread::sleep(SECOND);
+            drop(ready);
+            Ok(())
+        })
+    };
+    until("both in line", || waiting_for_turn(&lock_path) == 2)?;
+    std::thread::sleep(FIRST);
+    drop(ready);
+    let (took, result) = revoke.join().map_err(|_| "the revoke panicked")?;
+    let held = holder.join().map_err(|_| "the holder panicked")?;
+    let _ = std::fs::remove_dir_all(&dir);
+    held?;
+    assert!(matches!(result, Err(ChainError::Busy)), "{result:?}");
+    assert!(took >= LOCK_WAIT, "{took:?}");
+    assert!(took < FIRST + SECOND, "it waited {took:?}, per attempt");
+    Ok(())
 }

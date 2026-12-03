@@ -10,6 +10,7 @@
 use super::*;
 use crate::confinement::{PolicyHive, PolicyKeyState, RegistryPolicySource};
 use crate::discovery::{discover_engine, Engine, SearchConfig};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -159,6 +160,29 @@ fn job_pids(worker: &BrowserWorker) -> Vec<u32> {
         .iter()
         .map(|process| process.pid)
         .collect()
+}
+
+/// A job member's process type (`--utility-sub-type=` or `--type=`), else
+/// its image file name (the worker or the browser's main process).
+fn member_kind(process: &JobProcess) -> String {
+    process
+        .argv
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--utility-sub-type="))
+        .or_else(|| {
+            process
+                .argv
+                .iter()
+                .find_map(|arg| arg.strip_prefix("--type="))
+        })
+        .map(str::to_owned)
+        .or_else(|| {
+            process
+                .image
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "unknown".into())
 }
 
 /// #324: a socket as the OS connection tables report it.
@@ -313,6 +337,244 @@ fn endpoints_over(duration: Duration, pids: impl Fn() -> Vec<u32>) -> Vec<Endpoi
     all.into_iter().collect()
 }
 
+/// How often, and when, one non-loopback endpoint was seen.
+struct Sighting {
+    polls: u32,
+    first: Duration,
+    last: Duration,
+    notes: BTreeSet<String>,
+}
+
+/// A process's creation time (a FILETIME), if it can be opened.
+fn creation_time(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    // SAFETY: query-only open; closed below.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle == 0 {
+        return None;
+    }
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut creation, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: valid handle and out-pointers.
+    let ok = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+    // SAFETY: opened above.
+    unsafe { CloseHandle(handle) };
+    (ok != 0)
+        .then(|| (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+}
+
+/// Whether `pid` is, right now, a member of `job` and the same process whose
+/// creation time was recorded when it was seen in the job (a reused pid
+/// would differ).
+fn holder_check(job: HANDLE, pid: u32, recorded: Option<u64>) -> String {
+    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+    // SAFETY: query-only open; closed below.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle == 0 {
+        return format!(
+            "holder could not be opened after the table read: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let mut in_job = 0;
+    // SAFETY: valid process and job handles and an out-pointer.
+    let checked = unsafe { IsProcessInJob(handle, job, &mut in_job) } != 0;
+    // SAFETY: opened above.
+    unsafe { CloseHandle(handle) };
+    let membership = if checked {
+        format!("in our job: {}", in_job != 0)
+    } else {
+        "job membership unreadable".to_owned()
+    };
+    let identity = match (recorded, creation_time(pid)) {
+        (Some(before), Some(now)) => format!("same process as recorded: {}", before == now),
+        _ => "creation time unreadable".to_owned(),
+    };
+    format!("{membership}, {identity}")
+}
+
+/// Every UDP endpoint (IPv4 and IPv6) with its socket creation time (a
+/// FILETIME) and the name of the module that created it, or why that is
+/// not known. Module names only, never paths.
+fn udp_owner_modules() -> BTreeMap<(SocketAddr, u32), (i64, String)> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedUdpTable, GetOwnerModuleFromUdp6Entry, GetOwnerModuleFromUdpEntry,
+        MIB_UDP6ROW_OWNER_MODULE, MIB_UDP6TABLE_OWNER_MODULE, MIB_UDPROW_OWNER_MODULE,
+        MIB_UDPTABLE_OWNER_MODULE, TCPIP_OWNER_MODULE_BASIC_INFO, TCPIP_OWNER_MODULE_INFO_BASIC,
+        UDP_TABLE_OWNER_MODULE,
+    };
+    const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    fn table(family: u32) -> Vec<u64> {
+        let mut size = 0u32;
+        for _ in 0..8 {
+            let mut buffer = vec![0u64; (size as usize).div_ceil(8) + 512];
+            size = (buffer.len() * 8) as u32;
+            // SAFETY: `buffer` is writable (and 8-aligned) for `size` bytes.
+            let status = unsafe {
+                GetExtendedUdpTable(
+                    buffer.as_mut_ptr().cast(),
+                    &mut size,
+                    0,
+                    family,
+                    UDP_TABLE_OWNER_MODULE,
+                    0,
+                )
+            };
+            if status == 0 {
+                return buffer;
+            }
+        }
+        Vec::new()
+    }
+    /// The module name from a GetOwnerModuleFrom*Entry call.
+    fn module(call: impl Fn(*mut std::ffi::c_void, *mut u32) -> u32) -> String {
+        let mut size = 0u32;
+        let mut status = call(std::ptr::null_mut(), &mut size);
+        let mut buffer = Vec::<u64>::new();
+        if status == ERROR_INSUFFICIENT_BUFFER && size <= 1 << 16 {
+            buffer = vec![0u64; (size as usize).div_ceil(8) + 1];
+            status = call(buffer.as_mut_ptr().cast(), &mut size);
+        }
+        if status != 0 || buffer.is_empty() {
+            return format!("unknown (error {status})");
+        }
+        // SAFETY: on success the buffer starts with the basic info, whose
+        // strings point into the same buffer.
+        let info = unsafe { &*(buffer.as_ptr() as *const TCPIP_OWNER_MODULE_BASIC_INFO) };
+        if info.pModuleName.is_null() {
+            return "unknown (no name)".to_owned();
+        }
+        let mut len = 0usize;
+        // SAFETY: a NUL-terminated string inside `buffer`.
+        while unsafe { *info.pModuleName.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: `len` characters were just read.
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(info.pModuleName, len) })
+    }
+    let port = |raw: u32| u16::from_be((raw & 0xffff) as u16);
+    let mut rows = BTreeMap::new();
+    let v4 = table(AF_INET);
+    if !v4.is_empty() {
+        let head = v4.as_ptr() as *const MIB_UDPTABLE_OWNER_MODULE;
+        // SAFETY: a successful call wrote the table header.
+        let count = unsafe { (*head).dwNumEntries } as usize;
+        // SAFETY: the rows follow the header inside the buffer the call filled.
+        let first = unsafe { std::ptr::addr_of!((*head).table) } as *const MIB_UDPROW_OWNER_MODULE;
+        for index in 0..count {
+            // SAFETY: `index` is below the count the OS wrote.
+            let row = unsafe { &*first.add(index) };
+            let local = SocketAddr::new(
+                Ipv4Addr::from(u32::from_be(row.dwLocalAddr)).into(),
+                port(row.dwLocalPort),
+            );
+            let name = module(|buffer, size| {
+                // SAFETY: a row from the table, and the caller's buffer and size.
+                unsafe {
+                    GetOwnerModuleFromUdpEntry(row, TCPIP_OWNER_MODULE_INFO_BASIC, buffer, size)
+                }
+            });
+            rows.insert((local, row.dwOwningPid), (row.liCreateTimestamp, name));
+        }
+    }
+    let v6 = table(AF_INET6);
+    if !v6.is_empty() {
+        let head = v6.as_ptr() as *const MIB_UDP6TABLE_OWNER_MODULE;
+        // SAFETY: a successful call wrote the table header.
+        let count = unsafe { (*head).dwNumEntries } as usize;
+        // SAFETY: the rows follow the header inside the buffer the call filled.
+        let first = unsafe { std::ptr::addr_of!((*head).table) } as *const MIB_UDP6ROW_OWNER_MODULE;
+        for index in 0..count {
+            // SAFETY: `index` is below the count the OS wrote.
+            let row = unsafe { &*first.add(index) };
+            let local = SocketAddr::new(
+                std::net::Ipv6Addr::from(row.ucLocalAddr).into(),
+                port(row.dwLocalPort),
+            );
+            let name = module(|buffer, size| {
+                // SAFETY: a row from the table, and the caller's buffer and size.
+                unsafe {
+                    GetOwnerModuleFromUdp6Entry(row, TCPIP_OWNER_MODULE_INFO_BASIC, buffer, size)
+                }
+            });
+            rows.insert((local, row.dwOwningPid), (row.liCreateTimestamp, name));
+        }
+    }
+    rows
+}
+
+#[test]
+fn a_job_list_larger_than_the_buffer_is_read_in_full() {
+    use std::os::windows::io::AsRawHandle;
+    // Suspended processes never run; the job's kill-on-close ends them.
+    const CREATE_SUSPENDED: u32 = 0x4;
+    /// Ends a suspended child on every path, a panic included.
+    struct Suspended(std::process::Child);
+    impl Drop for Suspended {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let job = crate::supervise::platform::Job::create().expect("job");
+    // This test binary, started suspended: it never runs a line.
+    let image = std::env::current_exe().expect("test binary");
+    let mut children = Vec::new();
+    for _ in 0..3 {
+        // Each child is guarded, then assigned, before the next starts.
+        let child = Suspended(
+            std::process::Command::new(&image)
+                .arg("--list")
+                .creation_flags(CREATE_SUSPENDED)
+                .spawn()
+                .expect("spawn a suspended process"),
+        );
+        job.assign(child.0.as_raw_handle() as HANDLE)
+            .expect("assign to the job");
+        children.push(child);
+    }
+    let mut expected: Vec<u32> = children.iter().map(|child| child.0.id()).collect();
+    expected.sort_unstable();
+    // Room for one id: the OS reports the list does not fit, and the
+    // snapshot grows until it holds every member.
+    let mut listed =
+        crate::worker_process::job_member_ids_from(job.handle(), 1).expect("the full list");
+    listed.sort_unstable();
+    job.terminate();
+    drop(children);
+    assert_eq!(listed, expected);
+}
+
+#[test]
+fn the_endpoint_evidence_reads_a_socket_and_its_holder() {
+    // The evidence helpers only run when the endpoint test fails, so they
+    // are checked here on a loopback socket this test owns.
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("loopback UDP socket");
+    let local = socket.local_addr().expect("local address");
+    let pid = std::process::id();
+    let started = creation_time(pid).expect("this process's creation time");
+    let rows = udp_owner_modules();
+    let (socket_created, module) = rows.get(&(local, pid)).expect("the socket's row");
+    assert!(
+        *socket_created as u64 >= started,
+        "socket created before its process"
+    );
+    assert!(
+        !module.is_empty() && !module.contains('\\'),
+        "a module name, not a path: {module}"
+    );
+    // This process is in no job of ours: a fresh job says so.
+    let job = crate::supervise::platform::Job::create().expect("job");
+    let note = holder_check(job.handle(), pid, Some(started));
+    assert_eq!(note, "in our job: false, same process as recorded: true");
+}
+
 #[test]
 #[ignore = "requires the built browser worker and Edge; run by npm run browser-launcher:native"]
 fn a_confined_lifetime_holds_no_network_endpoint_but_loopback() {
@@ -327,11 +589,86 @@ fn a_confined_lifetime_holds_no_network_endpoint_but_loopback() {
     worker
         .navigate("https://fixture.test/reports")
         .expect("the fixture is reachable through the admitted path");
-    let seen = endpoints_over(Duration::from_secs(90), || job_pids(&worker));
-    println!("SG108-EVIDENCE confined idle endpoints over 90 s: {seen:?}");
+    // Poll for 90 s; every non-loopback endpoint any job member holds in
+    // any poll fails the test. Each one is reported with evidence: which
+    // member held it (process type or image name only;
+    // other arguments hold the profile path), whether that pid was still
+    // the same job member right after the socket table was read, the
+    // socket's creation time and owning module, and when it was seen.
+    let job = worker.process.job_handle();
+    let start = Instant::now();
+    let mut kinds = BTreeMap::<u32, String>::new();
+    let mut created = BTreeMap::<u32, Option<u64>>::new();
+    let mut sightings = BTreeMap::<Endpoint, Sighting>::new();
+    let mut polls = 0u32;
+    while start.elapsed() < Duration::from_secs(90) {
+        let processes = worker.job_processes().expect("job snapshot");
+        for process in &processes {
+            kinds
+                .entry(process.pid)
+                .or_insert_with(|| member_kind(process));
+            created
+                .entry(process.pid)
+                .or_insert_with(|| creation_time(process.pid));
+        }
+        let pids: Vec<u32> = processes.iter().map(|process| process.pid).collect();
+        let found = non_loopback_endpoints(&pids);
+        polls += 1;
+        if !found.is_empty() {
+            let at = start.elapsed();
+            let modules = udp_owner_modules();
+            for endpoint in found {
+                let recorded = created.get(&endpoint.pid).copied().flatten();
+                let mut note = holder_check(job, endpoint.pid, recorded);
+                if endpoint.kind == "udp" {
+                    match modules.get(&(endpoint.local, endpoint.pid)) {
+                        Some((socket_created, module)) => {
+                            let after = match recorded {
+                                Some(process) => format!(
+                                    "{:.1} s after its process started",
+                                    (*socket_created as f64 - process as f64) / 1e7
+                                ),
+                                None => format!("at FILETIME {socket_created}"),
+                            };
+                            note.push_str(&format!("; socket created {after}; module {module}"));
+                        }
+                        None => note.push_str("; not in the owner-module table"),
+                    }
+                }
+                let sighting = sightings.entry(endpoint).or_insert(Sighting {
+                    polls: 0,
+                    first: at,
+                    last: at,
+                    notes: BTreeSet::new(),
+                });
+                sighting.polls += 1;
+                sighting.last = at;
+                sighting.notes.insert(note);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let seen: Vec<Endpoint> = sightings.keys().cloned().collect();
+    let evidence: Vec<String> = sightings
+        .iter()
+        .map(|(endpoint, sighting)| {
+            let kind = kinds.get(&endpoint.pid).map_or("unknown", String::as_str);
+            format!(
+                "{} {} pid {} ({kind}): in {} of {polls} polls, first at {:.1} s, last at {:.1} s; {:?}",
+                endpoint.kind,
+                endpoint.local,
+                endpoint.pid,
+                sighting.polls,
+                sighting.first.as_secs_f64(),
+                sighting.last.as_secs_f64(),
+                sighting.notes
+            )
+        })
+        .collect();
+    println!("SG108-EVIDENCE confined idle endpoints over 90 s: {seen:?} {evidence:?}");
     assert!(
         seen.is_empty(),
-        "the idle confined lifetime holds a network endpoint: {seen:?}"
+        "the idle confined lifetime holds a network endpoint: {seen:?} {evidence:?}"
     );
     worker
         .ping("after-endpoints")

@@ -413,8 +413,16 @@ First try to keep the trail:
    and the message names it with what to do, as above. Find and stop that program, then run the step
    again. The chain's lock stays held while the Orcel Authority box is
    open (up to about 7 minutes), so an Orcel client still running waits about 10 seconds and then refuses
-   with busy. That wait is bounded within one process too, so under heavy contention a writer queued behind
-   others in the same orceld can also get busy. The lock belongs to the chain's path, so a writer refuses a
+   with busy. Within one orceld, writers line up for the lock in order. One record may take the lock two
+   or three times (a check, the record itself, an anchor when one is due), and its wait bound covers all of
+   them together, from when the record began. An ordinary dispatch's record waits as long as the writers
+   ahead of it keep finishing, up to 60 seconds in all on a slow disk or a long line, and is refused with
+   busy after about 10 seconds in which none finished; the dispatch is then refused. A revoke (a lease, a
+   workspace's trust, the emergency revoke) or a task stop runs whether or not its record could be
+   written. Its dispatch record is still written first whenever the lock is free, but waits about 1
+   second at most, however the line moves; its outcome record waits about 10 seconds at most. When the
+   dispatch record could not be written, the plain audit log gets a `DISPATCHED_UNRECORDED` line, synced
+   to disk, and the chain is tried once more for about a second. The lock belongs to the chain's path, so a writer refuses a
    chain file that has a name in another folder (a hard link made outside Orcel, which would have a lock of
    its own): every record is refused until that name is deleted (`fsutil hardlink list` shows the names). A
    writer also refuses the chain's short 8.3 name when it starts. Names beside the chain, such as a kept
