@@ -343,9 +343,7 @@ fn mac_m2_01_a_restart_voids_the_lease_as_on_windows() {
     let now = orcel_approval::now_ms();
     let lease = grant(&layout, &key, &identity, &first, now);
     // An approval a person gave before the restart, at this epoch.
-    let approved_at = full_control_store::load_store(&store(&layout), &key)
-        .unwrap()
-        .authority_epoch;
+    let approved_at = full_control_store::approval_basis(&store(&layout), &key).unwrap();
     // The restart: a new runtime session invalidates the lease in force.
     let second = session(&layout);
     assert_ne!(second.session_id, first.session_id);
@@ -354,10 +352,10 @@ fn mac_m2_01_a_restart_voids_the_lease_as_on_windows() {
     assert!(after.authority_epoch > lease.authority_epoch);
     assert!(check(&layout, &key, &identity, &first.session_id, now + 1).is_err());
     // The approval from before the restart grants nothing now.
-    let stale = full_control_store::grant_local_at_epoch(
+    let stale = full_control_store::grant_local_approved(
         &store(&layout),
         &key,
-        approved_at,
+        &approved_at,
         AuthorityMode::FullUser,
         LEASE_MS,
         identity.windows_user_sid.clone(),
@@ -442,6 +440,145 @@ fn mac_m2_01_a_key_refused_as_not_private_keeps_safe_but_sessions_open() {
         }
         assert_eq!(full_control_store::read_key(&key_path).unwrap(), key);
         assert!(full_check(&layout, &identity, &next.session_id, now + 1).is_err());
+        assert!(full_check(&layout, &identity, &first.session_id, now + 1).is_err());
     }
     let _ = std::fs::remove_dir_all(&layout.root);
+}
+
+/// #883 follow-up: a key or store refused as not private voids every lease
+/// by removing the store, so a lease of an older session that still runs
+/// (here this process's own) is not honoured again once the file is mode
+/// 600: after a session start, after a grant whose approval is denied once
+/// it reset the folder, and after a revoke made while the key is refused. A
+/// grant approved before a void is refused though the epoch it saw comes
+/// round again. A linked authority folder is never followed: the session
+/// still opens, Safe, and nothing under the link changes.
+#[test]
+fn mac_m2_01_a_refusal_voids_every_lease_so_a_repair_revives_none() {
+    let layout = layout("void");
+    let older = session(&layout);
+    let key = key(&layout);
+    let identity = identity();
+    let now = orcel_approval::now_ms();
+    let key_path = full_control_store::authority_key_path(&layout.root);
+    let store_path = store(&layout);
+    let set_mode = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let gone = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+
+    // A session start that meets a key, then a store, others can read.
+    for refused in [&key_path, &store_path] {
+        grant(&layout, &key, &identity, &older, now);
+        full_check(&layout, &identity, &older.session_id, now + 1).unwrap();
+        set_mode(refused, 0o644);
+        let newer = session(&layout);
+        assert!(gone(&store_path));
+        if *refused == key_path {
+            set_mode(&key_path, 0o600);
+        }
+        assert_eq!(full_control_store::read_key(&key_path).unwrap(), key);
+        assert!(full_check(&layout, &identity, &older.session_id, now + 1).is_err());
+        assert!(full_check(&layout, &identity, &newer.session_id, now + 1).is_err());
+    }
+
+    // A grant whose approval is denied after it reset the folder.
+    grant(&layout, &key, &identity, &older, now);
+    set_mode(&key_path, 0o644);
+    let asked = std::rc::Rc::new(std::cell::Cell::new(false));
+    let broker = ScriptedBroker {
+        decision: orcel_approval::ApprovalDecision::Denied,
+        asked: asked.clone(),
+    };
+    let denied = grant_after_repair(
+        &layout,
+        "default",
+        30,
+        older.clone(),
+        identity.clone(),
+        move || Ok::<_, orcel_approval::ApprovalError>(broker),
+    )
+    .unwrap_err();
+    assert!(asked.get());
+    assert!(
+        denied.message.contains("(APPROVAL_DENIED)"),
+        "{}",
+        denied.message
+    );
+    assert_eq!(full_control_store::read_key(&key_path).unwrap(), key);
+    assert!(full_check(&layout, &identity, &older.session_id, now + 1).is_err());
+
+    // A revoke while the key is refused.
+    grant(&layout, &key, &identity, &older, now);
+    set_mode(&key_path, 0o644);
+    assert_eq!(
+        revoke_full_user(&layout).unwrap(),
+        Some(full_control_store::INITIAL_AUTHORITY_EPOCH)
+    );
+    assert!(gone(&store_path));
+    set_mode(&key_path, 0o600);
+    assert!(full_check(&layout, &identity, &older.session_id, now + 1).is_err());
+
+    // A grant approved before a void, at the epoch there is again after it.
+    let approved = full_control_store::approval_basis(&store_path, &key).unwrap();
+    assert_eq!(
+        approved.authority_epoch,
+        full_control_store::INITIAL_AUTHORITY_EPOCH
+    );
+    set_mode(&key_path, 0o644);
+    revoke_full_user(&layout).unwrap();
+    set_mode(&key_path, 0o600);
+    let stale = full_control_store::grant_local_approved(
+        &store_path,
+        &key,
+        &approved,
+        AuthorityMode::FullUser,
+        LEASE_MS,
+        identity.windows_user_sid.clone(),
+        identity.logon_session_id,
+        older.session_id.clone(),
+        now,
+    )
+    .unwrap_err();
+    assert_eq!(stale.code, FailureCode::CapabilityDenied);
+    assert!(full_check(&layout, &identity, &older.session_id, now + 1).is_err());
+
+    // A linked authority folder.
+    let linked = self::layout("void-link");
+    let elsewhere = linked.root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    set_mode(&elsewhere, 0o700);
+    let linked_dir = full_control_store::authority_dir(&linked.root);
+    std::fs::create_dir_all(linked_dir.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &linked_dir).unwrap();
+    let elsewhere_key = elsewhere.join("authority.key");
+    let elsewhere_key_value = full_control_store::ensure_key(&elsewhere_key).unwrap();
+    let elsewhere_store = elsewhere.join("full_control.json");
+    full_control_store::grant_local(
+        &elsewhere_store,
+        &elsewhere_key_value,
+        AuthorityMode::FullUser,
+        LEASE_MS,
+        identity.windows_user_sid.clone(),
+        identity.logon_session_id,
+        older.session_id.clone(),
+        now,
+    )
+    .unwrap();
+    let before = std::fs::read(&elsewhere_store).unwrap();
+    set_mode(&elsewhere_key, 0o644);
+    open_runtime_session(&linked, current_owner().expect("this process's identity")).unwrap();
+    assert!(revoke_full_user(&linked).is_err());
+    assert!(protect_authority_dir(&linked).is_err());
+    assert_eq!(std::fs::read(&elsewhere_store).unwrap(), before);
+    assert!(gone(&elsewhere.join("full_control.json.void")));
+    println!(
+        "MAC-M2-01-EVIDENCE void_on_refusal session_start=store_removed older_session_refused=true denied_grant_after_repair=no_lease revoke_while_refused=store_removed approval_before_void_refused=true linked_folder=refused target_unchanged=true"
+    );
+    for layout in [layout, linked] {
+        let _ = std::fs::remove_dir_all(&layout.root);
+    }
 }

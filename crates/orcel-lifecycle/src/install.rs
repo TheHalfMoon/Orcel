@@ -664,7 +664,7 @@ fn gone_on_unix(path: &Path, error: &std::io::Error) -> bool {
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
-fn reject_links(dir: &Path, is_root: bool) -> Result<(), LifecycleError> {
+pub(crate) fn reject_links(dir: &Path, is_root: bool) -> Result<(), LifecycleError> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if !is_root && gone_on_unix(dir, &error) => return Ok(()),
