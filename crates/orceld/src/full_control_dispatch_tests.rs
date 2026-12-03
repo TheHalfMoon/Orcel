@@ -1332,6 +1332,26 @@ fn fc_dispatch_bounded_execution_uses_the_in_process_adapter_only_without_the_se
         .collect();
     assert_eq!(native.len(), 1, "one in-process adapter, on one route");
     assert!(gate < in_process && in_process < native[0] && native[0] < leased);
+    // SG-000036: the element and its pattern are resolved and bound into the
+    // digest before the person is asked; the deprecated route runs in the
+    // computer host only behind the Full User gate every other desktop
+    // element action passes.
+    let resolve = body
+        .find("resolve_execute_target(workspace, &binding)?")
+        .expect("the element resolution");
+    let digest = body
+        .find("execute_approval_digest(&workspace.id, POLICY_REVISION, &binding, &target)")
+        .expect("the digest binds the element");
+    let prompt = body.find(".request_token(&prompt)").expect("the prompt");
+    assert!(resolve < digest && digest < prompt && prompt < gate);
+    let in_process_route = &body[in_process..leased];
+    let full_user = in_process_route
+        .find("require_full_user_desktop(request)?")
+        .expect("the Full User gate on the deprecated route");
+    let in_process_host = in_process_route
+        .find("computer_host()?")
+        .expect("the computer host on the deprecated route");
+    assert!(full_user < in_process_host);
     let leased_route = &body[leased..];
     let require = leased_route
         .find("desktop_host_job::require_for(&lease_id)?")

@@ -38,7 +38,8 @@ use orcel_provider_uia::{
     capture_approval_digest, coordinate_derivation_digest, execute_approval_digest,
     invoke_approval_digest, scroll_approval_digest, select_approval_digest, toggle_approval_digest,
     value_approval_digest, visual_proposal_digest, ComputerHostAdapter, DesktopInputAction,
-    DesktopWindowAction, NativeAdapter, UiaRegistry, VisualRegion, CAPTURE_SCOPE_TARGET_WINDOW,
+    DesktopWindowAction, ExecuteTarget, NativeAdapter, UiaRegistry, VisualRegion,
+    CAPTURE_SCOPE_TARGET_WINDOW,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -1510,6 +1511,56 @@ fn select_with_approval(
     )
 }
 
+/// SG-000036: resolves, before the approval, the element a granted lease's
+/// click acts on and the UIA pattern it is carried out with (read only).
+/// The computer host does it where one is configured (the same host the
+/// click later runs in); otherwise the in-process adapter refuses as
+/// unavailable, so nothing is asked of the person for a click that cannot
+/// run. An element without an activation pattern is refused here and never
+/// becomes a coordinate click.
+fn resolve_execute_target(
+    workspace: &Workspace,
+    binding: &orcel_provider_uia::ExecuteBinding,
+) -> Result<ExecuteTarget, ProviderError> {
+    let now = orcel_approval::now_ms();
+    let resolved = if computer_host_selected() {
+        let adapter = computer_host()?;
+        locked_registry()?.resolve_input_target(
+            adapter,
+            &binding.lease_id,
+            &workspace.id,
+            POLICY_REVISION,
+            now,
+        )
+    } else {
+        locked_registry()?.resolve_input_target(
+            &NativeAdapter::new(),
+            &binding.lease_id,
+            &workspace.id,
+            POLICY_REVISION,
+            now,
+        )
+    };
+    resolved.map_err(|error| ProviderError::new(error.code, error.message))
+}
+
+/// The element's name as the approval prompt shows it: bounded, with
+/// control characters replaced, so a long or crafted name cannot reshape
+/// the prompt. The digest binds the full name.
+fn prompt_element_name(name: &str) -> String {
+    const MAX: usize = 120;
+    let shown: String = name
+        .chars()
+        .take(MAX)
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    if name.chars().count() > MAX {
+        format!("{shown}...")
+    } else {
+        shown
+    }
+}
+
 fn execute_with_approval(
     workspace: &Workspace,
     approval: &impl ApprovalBroker,
@@ -1553,20 +1604,27 @@ fn execute_with_approval(
             )
             .map_err(|error| ProviderError::new(error.code, error.message))?
     };
-    let digest = execute_approval_digest(&workspace.id, POLICY_REVISION, &binding);
+    // The click is a UIA pattern on the element under the coordinates,
+    // resolved now and bound into the approval: the person approves that
+    // element and that pattern, never a bare coordinate.
+    let target = resolve_execute_target(workspace, &binding)?;
+    let digest = execute_approval_digest(&workspace.id, POLICY_REVISION, &binding, &target);
     let prompt = ApprovalPrompt::new(
         workspace.id.clone(),
         POLICY_REVISION,
         "execute bounded click",
         coord_id.clone(),
         format!(
-            "coord={} derivation_generation={} window={} coordinates={},{} operation={} lease={} interruption_epoch={} action=execute",
+            "coord={} derivation_generation={} window={} coordinates={},{} operation={} element={:?} control_type={} pattern={} lease={} interruption_epoch={} action=execute",
             binding.coord_id,
             binding.derivation_generation,
             binding.window_id,
             binding.x,
             binding.y,
             binding.operation,
+            prompt_element_name(&target.name),
+            prompt_element_name(&target.control_type),
+            target.pattern.pattern_name(),
             binding.lease_id,
             binding.interruption_epoch,
         ),
@@ -1597,10 +1655,10 @@ fn execute_with_approval(
             // SG132_SLICE7.md: with the authority service installed this is
             // a lease-gated desktop action (service lease, `Authorize`, the
             // lease's host in its Job Object, the host generation on every
-            // message); the in-process adapter runs only where no service is
-            // installed (deprecated, unchanged).
+            // message); without it the deprecated route runs.
             // The service's audit digest covers the resolved click the
-            // person approved, not only the coordinate identity.
+            // person approved (element and pattern included), not only the
+            // coordinate identity.
             let resolved = json!({
                 "process_id": binding.process_id,
                 "window_id": binding.window_id,
@@ -1609,20 +1667,41 @@ fn execute_with_approval(
                 "x": binding.x,
                 "y": binding.y,
                 "operation": binding.operation,
+                "pattern": target.pattern.pattern_name(),
+                "element_control_type": target.control_type,
                 "input_lease_id": binding.lease_id,
                 "approval_digest": approved_digest,
             });
             let route = crate::authority_link::bounded_execution_gate(request, &resolved)?;
             let evidence = match route {
                 BoundedExecution::InProcess => {
-                    let adapter = NativeAdapter::new();
-                    locked_registry()?.execute_input(
-                        &adapter,
-                        &binding.lease_id,
-                        &workspace.id,
-                        POLICY_REVISION,
-                        orcel_approval::now_ms(),
-                    )
+                    // Deprecated route (no service installed). The click runs
+                    // in the computer host, as every other desktop element
+                    // action does, behind the same Full User gate they pass
+                    // (`require_full_user_desktop`, the deprecated store),
+                    // and keeps its own SG-000036 lease and approval. Without
+                    // a configured host the in-process adapter refuses as
+                    // unavailable.
+                    if computer_host_selected() {
+                        require_full_user_desktop(request)?;
+                        let adapter = computer_host()?;
+                        locked_registry()?.execute_input(
+                            adapter,
+                            &binding.lease_id,
+                            &workspace.id,
+                            POLICY_REVISION,
+                            orcel_approval::now_ms(),
+                        )
+                    } else {
+                        let adapter = NativeAdapter::new();
+                        locked_registry()?.execute_input(
+                            &adapter,
+                            &binding.lease_id,
+                            &workspace.id,
+                            POLICY_REVISION,
+                            orcel_approval::now_ms(),
+                        )
+                    }
                 }
                 BoundedExecution::Leased(lease_id) => {
                     if !computer_host_selected() {

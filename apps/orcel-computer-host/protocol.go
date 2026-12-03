@@ -406,14 +406,38 @@ func validateRequest(req hostRequest) *hostError {
 		default:
 			return &hostError{Code: "invalid_request", Message: "unknown window action"}
 		}
+	case "observe_window":
+		// SG-000036: x and y make observe_window a point read of the bound
+		// window, which answers with exactly one element and nothing else.
+		if (req.X == nil) != (req.Y == nil) {
+			return &hostError{Code: "invalid_request", Message: "a point read needs both window-relative x and y"}
+		}
+		if req.X != nil && (req.ElementRuntimeID != "" || req.RefTree) {
+			return &hostError{Code: "invalid_request", Message: "a point read takes no subtree root and no ref tree"}
+		}
 	case "semantic_action":
 		switch req.SemanticAction {
-		case "invoke", "set_value", "select", "toggle", "scroll":
+		case "invoke", "set_value", "select", "toggle", "scroll", "expand_collapse":
 		default:
 			return &hostError{Code: "invalid_request", Message: "unknown semantic action"}
 		}
 		if req.ElementRuntimeID == "" {
 			return &hostError{Code: "invalid_request", Message: "exact element runtime id is required"}
+		}
+		// SG-000036 bounded execution: x and y bind the action to the
+		// element at that window-relative point. Only an activation pattern
+		// is point-bound, and expand_collapse exists only point-bound.
+		if (req.X == nil) != (req.Y == nil) {
+			return &hostError{Code: "invalid_request", Message: "a point-bound semantic action needs both window-relative x and y"}
+		}
+		if req.X != nil {
+			switch req.SemanticAction {
+			case "invoke", "toggle", "select", "expand_collapse":
+			default:
+				return &hostError{Code: "invalid_request", Message: "only an activation pattern is point-bound"}
+			}
+		} else if req.SemanticAction == "expand_collapse" {
+			return &hostError{Code: "invalid_request", Message: "expand_collapse is served only point-bound"}
 		}
 		if req.SemanticAction == "scroll" && (req.ScrollX < -maxScrollTicks || req.ScrollX > maxScrollTicks || req.ScrollY < -maxScrollTicks || req.ScrollY > maxScrollTicks) {
 			return &hostError{Code: "invalid_request", Message: "semantic scroll exceeds the bounded limit"}

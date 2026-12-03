@@ -26,8 +26,8 @@
 // is refused. Both only narrow what orceld already approved.
 
 use crate::{
-    CapturedImage, CompactRef, CompactRefTree, NativeElement, NativeProcess, NativeWindow,
-    SignatureState, UiaAdapter, UiaError,
+    CapturedImage, CompactRef, CompactRefTree, ExecuteTarget, NativeElement, NativeProcess,
+    NativeWindow, SignatureState, UiaAdapter, UiaError,
 };
 use orcel_contracts::FailureCode;
 use serde::{Deserialize, Serialize};
@@ -692,6 +692,19 @@ fn decode_base64(input: &str, max_bytes: usize) -> Result<Vec<u8>, UiaError> {
         }
     }
     Ok(out)
+}
+
+/// SG-000036: a lease's window-relative coordinates as the host's signed
+/// point. Coordinates come from a bounded capture frame, so a value beyond
+/// `i32` is refused rather than wrapped.
+fn window_point(x: u64, y: u64) -> Result<(i32, i32), UiaError> {
+    match (i32::try_from(x), i32::try_from(y)) {
+        (Ok(x), Ok(y)) => Ok((x, y)),
+        _ => Err(UiaError::new(
+            FailureCode::InvalidRequest,
+            "bounded execution coordinates are out of range",
+        )),
+    }
 }
 
 fn convert_element(element: HostElement) -> NativeElement {
@@ -2160,6 +2173,88 @@ mod platform {
                 }
             };
             self.semantic_action(hwnd, runtime_id, "scroll", None, scroll_x, scroll_y)
+        }
+
+        /// SG-000036: the one element at a window-relative point of the
+        /// bound window, read only. The Windows host hit-tests the point,
+        /// refuses an element of another window or process, and answers
+        /// with exactly one element and no children; anything else is
+        /// refused, never trusted. The native macOS and Linux host does not
+        /// serve it.
+        fn element_at_point(&self, hwnd: u64, x: u64, y: u64) -> Result<NativeElement, UiaError> {
+            if self.is_native()? {
+                return Err(UiaError::new(
+                    FailureCode::CapabilityDenied,
+                    "bounded execution is served only by the Windows computer host",
+                ));
+            }
+            let (x, y) = window_point(x, y)?;
+            let binding = self.exact_binding(hwnd)?;
+            let mut request = HostRequest::new("observe_window");
+            request.bind_window(hwnd, binding);
+            request.x = Some(x);
+            request.y = Some(y);
+            let response = self.checked_host(request)?;
+            let mut elements = response.elements.into_iter();
+            match (elements.next(), elements.next()) {
+                (Some(element), None) if element.children.is_empty() => {
+                    Ok(convert_element(element))
+                }
+                _ => Err(UiaError::new(
+                    FailureCode::ProviderUnavailable,
+                    "computer host did not answer a point read with exactly one element",
+                )),
+            }
+        }
+
+        /// SG-000036: the bounded click, as the approved UIA pattern on the
+        /// approved element. The host checks the window binding, then that
+        /// the element at the point is the approved element (same runtime
+        /// id, found inside the bound window, same control type, automation
+        /// id and name), and only then calls exactly the approved pattern.
+        /// No pointer input is ever sent, and there is no coordinate
+        /// fallback. Windows host only.
+        fn execute_click(
+            &self,
+            hwnd: u64,
+            x: u64,
+            y: u64,
+            target: &ExecuteTarget,
+        ) -> Result<(), UiaError> {
+            if self.is_native()? {
+                return Err(UiaError::new(
+                    FailureCode::CapabilityDenied,
+                    "bounded execution is served only by the Windows computer host",
+                ));
+            }
+            let (x, y) = window_point(x, y)?;
+            let binding = self.exact_binding(hwnd)?;
+            let mut request = HostRequest::new("semantic_action");
+            request.bind_window(hwnd, binding);
+            request.element_runtime_id = Some(&target.runtime_id);
+            request.semantic_action = Some(target.pattern.host_action());
+            request.x = Some(x);
+            request.y = Some(y);
+            request.expected_element = Some(HostExpectedElement {
+                control_type: &target.control_type,
+                automation_id: &target.automation_id,
+                name: &target.name,
+            });
+            let response = self.checked_host(request);
+            self.forget_snapshot(hwnd);
+            let action = response?.action.ok_or_else(|| {
+                UiaError::new(
+                    FailureCode::ProviderUnavailable,
+                    "computer host omitted semantic action outcome",
+                )
+            })?;
+            if action.state != "completed" {
+                return Err(UiaError::new(
+                    FailureCode::PostconditionFailed,
+                    "computer host did not complete the bounded click",
+                ));
+            }
+            Ok(())
         }
 
         fn capture_window(&self, hwnd: u64) -> Result<CapturedImage, UiaError> {
@@ -4145,5 +4240,185 @@ mod tests {
             )
             .is_err());
         assert_eq!(semantic_ops(&frames).len(), 1);
+    }
+
+    /// SG-000036: a Windows host scripted for point reads and bounded
+    /// clicks. `point_reply` is the element list a point read answers with.
+    fn sg000036_windows_host(
+        point_reply: Value,
+    ) -> (Result<ComputerHostAdapter, UiaError>, Frames) {
+        let reply = |frame: &Value, body: Value| {
+            let mut reply = json!({
+                "id": frame["id"],
+                "ok": true,
+                "protocol": "orcel-computer-host/2",
+                "host": "orcel-windows-computer-host",
+            });
+            if let (Some(reply), Some(body)) = (reply.as_object_mut(), body.as_object()) {
+                reply.extend(body.clone());
+            }
+            reply.to_string()
+        };
+        scripted("windows", move |frame| match frame["op"].as_str() {
+            Some("hello") => Some(reply(
+                frame,
+                json!({
+                    "platform": "windows",
+                    "backend": "uia",
+                    "capabilities": {
+                        "list_windows": {"support": "delivered"},
+                        "observe_window": {"support": "delivered"},
+                        "semantic_action": {"support": "delivered", "delivery": "background"}
+                    }
+                }),
+            )),
+            Some("list_windows") => Some(reply(
+                frame,
+                json!({"windows": [window_fact(11, "Editor")]}),
+            )),
+            Some("observe_window") => Some(reply(frame, json!({"elements": point_reply.clone()}))),
+            Some("semantic_action") => Some(reply(
+                frame,
+                json!({"action": {"state": "completed", "action": "semantic_invoke"}}),
+            )),
+            _ => Some(reply(frame, json!({}))),
+        })
+    }
+
+    fn sg000036_target() -> ExecuteTarget {
+        ExecuteTarget {
+            runtime_id: "42.7.1".to_owned(),
+            control_type: "Button".to_owned(),
+            automation_id: "ok".to_owned(),
+            name: "OK".to_owned(),
+            pattern: crate::ActivationPattern::Invoke,
+        }
+    }
+
+    #[test]
+    fn sg000036_a_point_read_is_one_bound_frame_with_the_point_only() {
+        let (adapter, frames) = sg000036_windows_host(json!([element(
+            "42.7.1",
+            "Button",
+            "OK",
+            None,
+            false,
+            Vec::new()
+        )]));
+        let adapter = adapter.unwrap();
+        adapter.list_processes().unwrap();
+        let element = adapter.element_at_point(11, 30, 40).unwrap();
+        assert_eq!(element.runtime_id, "42.7.1");
+        let frames = frames.lock().unwrap();
+        let observe = frames
+            .iter()
+            .find(|frame| frame["op"] == "observe_window")
+            .unwrap();
+        assert_eq!(
+            observe
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            ["id", "op", "protocol", "window", "x", "y"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        );
+        assert_eq!(
+            (observe["x"].as_i64(), observe["y"].as_i64()),
+            (Some(30), Some(40))
+        );
+        assert_eq!(observe["window"]["id"], 11);
+    }
+
+    #[test]
+    fn sg000036_a_point_read_must_answer_exactly_one_childless_element() {
+        let button = element("42.7.1", "Button", "OK", None, false, Vec::new());
+        for reply in [
+            json!([]),
+            json!([button.clone(), button.clone()]),
+            json!([element(
+                "42.7",
+                "Pane",
+                "",
+                None,
+                false,
+                vec![button.clone()]
+            )]),
+        ] {
+            let (adapter, _) = sg000036_windows_host(reply);
+            let adapter = adapter.unwrap();
+            adapter.list_processes().unwrap();
+            let error = adapter.element_at_point(11, 30, 40).unwrap_err();
+            assert_eq!(error.code, FailureCode::ProviderUnavailable, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn sg000036_a_bounded_click_names_the_pattern_element_and_point() {
+        let (adapter, frames) = sg000036_windows_host(json!([]));
+        let adapter = adapter.unwrap();
+        adapter.list_processes().unwrap();
+        adapter
+            .execute_click(11, 30, 40, &sg000036_target())
+            .unwrap();
+        let sent = semantic_ops(&frames);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["semantic_action"], "invoke");
+        assert_eq!(sent[0]["element_runtime_id"], "42.7.1");
+        assert_eq!(
+            (sent[0]["x"].as_i64(), sent[0]["y"].as_i64()),
+            (Some(30), Some(40))
+        );
+        assert_eq!(sent[0]["expected_element"]["control_type"], "Button");
+        assert_eq!(sent[0]["expected_element"]["automation_id"], "ok");
+        assert_eq!(sent[0]["expected_element"]["name"], "OK");
+        assert_eq!(sent[0]["window"]["kind"], "hwnd");
+        // Never pointer input.
+        assert!(!ops(&frames).iter().any(|op| op.starts_with("input_")));
+    }
+
+    #[test]
+    fn sg000036_refused_without_a_frame_off_windows_or_unbound() {
+        let (adapter, frames) = scripted("linux", linux_desktop);
+        let adapter = adapter.unwrap();
+        adapter.list_processes().unwrap();
+        assert_eq!(
+            adapter.element_at_point(11, 1, 1).unwrap_err().code,
+            FailureCode::CapabilityDenied
+        );
+        assert_eq!(
+            adapter
+                .execute_click(11, 1, 1, &sg000036_target())
+                .unwrap_err()
+                .code,
+            FailureCode::CapabilityDenied
+        );
+        assert!(semantic_ops(&frames).is_empty());
+        assert!(!ops(&frames).contains(&"observe_window".to_owned()));
+
+        // A Windows window that was never listed has no binding: stale.
+        let (adapter, frames) = sg000036_windows_host(json!([]));
+        let adapter = adapter.unwrap();
+        assert_eq!(
+            adapter
+                .execute_click(11, 1, 1, &sg000036_target())
+                .unwrap_err()
+                .code,
+            FailureCode::TargetStale
+        );
+        assert!(semantic_ops(&frames).is_empty());
+        // Coordinates beyond the host's signed range are refused, not wrapped.
+        adapter.list_processes().unwrap();
+        assert_eq!(
+            adapter
+                .execute_click(11, u64::from(u32::MAX), 1, &sg000036_target())
+                .unwrap_err()
+                .code,
+            FailureCode::InvalidRequest
+        );
+        assert!(semantic_ops(&frames).is_empty());
     }
 }

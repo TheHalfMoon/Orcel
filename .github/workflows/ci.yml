@@ -230,13 +230,16 @@ jobs:
           # gofmt reports every file on Windows, where checkout converts to
           # CRLF; formatting is checked on the other two runners.
           if [ "$RUNNER_OS" != "Windows" ]; then
-            unformatted="$(gofmt -l third_party semantic_supervisor.go semantic_supervisor_test.go native_semantic_windows.go native_semantic_windows_test.go)"
+            unformatted="$(gofmt -l third_party semantic_supervisor.go semantic_supervisor_test.go native_semantic_windows.go native_semantic_windows_test.go native_point_windows.go semantic_hold.go bounded_execution_test.go)"
             if [ -n "$unformatted" ]; then echo "gofmt: $unformatted"; exit 1; fi
           fi
           go vet ./...
           go test -count=1 -v -skip 'TestSG95' ./... 2>&1 | tee "$RUNNER_TEMP/go-host.log"
           grep -q "^ok .*third_party/hcu/semantic" "$RUNNER_TEMP/go-host.log"
           grep -q -- "--- PASS: TestStaleSnapshotTargetIsRefusedBeforeDispatch" "$RUNNER_TEMP/go-host.log"
+          # SG-000036: the point read and point-bound semantic action shapes.
+          grep -q -- "--- PASS: TestPointReadNeedsBothCoordinatesAndNothingElse" "$RUNNER_TEMP/go-host.log"
+          grep -q -- "--- PASS: TestOnlyActivationPatternsArePointBound" "$RUNNER_TEMP/go-host.log"
           if [ "$RUNNER_OS" = "Windows" ]; then
             grep -q -- "--- PASS: TestW201RefTreeAgainstDisposableWindow" "$RUNNER_TEMP/go-host.log"
           fi
@@ -254,6 +257,31 @@ jobs:
           ORCEL_COMPUTER_HOST_BIN="$bin" cargo test -p orcel-provider-uia --lib -- --exact \
             computer_host::tests::configured_host_handshake_is_exact --nocapture 2>&1 | tee "$RUNNER_TEMP/handshake.log"
           grep -q "test result: ok. 1 passed" "$RUNNER_TEMP/handshake.log"
+      # SG-000036: the bounded click (`uia.input/execute`) end to end through
+      # the kernel registry, the adapter and the freshly built Go host,
+      # against a disposable Windows Forms window the test starts on this
+      # disposable runner. ORCEL_UIA_EXECUTE_LIVE makes the test fail rather
+      # than skip; each evidence line must appear, so a filter that matched
+      # nothing or a step that silently skipped fails the job.
+      - name: Bounded UIA click against the live Go host (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          ORCEL_UIA_EXECUTE_LIVE: "1"
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/orcel-host/orcel-computer-host.exe"
+          if [ ! -x "$bin" ]; then (cd apps/orcel-computer-host && go build -trimpath -o "$bin" .); fi
+          ORCEL_COMPUTER_HOST_BIN="$bin" cargo test -p orcel-provider-uia --test uia_execute_live -- --nocapture 2>&1 | tee "$RUNNER_TEMP/uia-execute.log"
+          for evidence in \
+            "SG36-LIVE text-field-click refused CapabilityDenied" \
+            "SG36-LIVE invoke-changed-state clicks=1 pattern=Invoke" \
+            "SG36-LIVE value-set Edit=after sg36" \
+            "SG36-LIVE stale-target refused TargetStale" \
+            "SG36-LIVE replaced-target fresh-lease clicks=2"; do
+            grep -qF -- "$evidence" "$RUNNER_TEMP/uia-execute.log" || { echo "missing evidence: $evidence"; exit 1; }
+          done
+          grep -q "test result: ok. 1 passed" "$RUNNER_TEMP/uia-execute.log"
       # XP-13b: the Linux Safe tier's cgroup path. Under a unit with
       # Delegate=yes the provider's unix tests must put the child in its own
       # cgroup (they fail instead of skipping when ORCEL_REQUIRE_SAFE_CGROUP
