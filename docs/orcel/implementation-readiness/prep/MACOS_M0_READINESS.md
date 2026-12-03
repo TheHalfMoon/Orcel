@@ -56,7 +56,7 @@ macOS is much further along than "second platform" suggests, but it is not a pro
 
 **Native-tested column:** "CI" means the hosted `macos-latest` runner (arm64, macOS 26.6.2 per `docs/orcel/RELEASE_READINESS.md:24`; the label is not pinned, so the image can move). "HW" means the founder's MacBook Pro Mac14,7 (Apple M2, macOS 26.6.2, `SECURITY_INTEGRATION.md:77`). "none" means no native run.
 
-**Security-reviewed column:** every merged slice in this repository went through per-PR independent review gates (`review-gates.yml`), but **no macOS-specific release security review exists**: `docs/security/RELEASE_SECURITY_REVIEW.md:9` describes exact-head CI "on Windows and Ubuntu". So "per-PR" below means the slice's PR passed the repository's review gates (the specific review record per PR was not re-read for this packet: UNVERIFIED), and "release: none" applies to every row.
+**Security-reviewed column:** every merged slice in this repository went through per-PR independent review gates (`review-gates.yml` at the time of this audit; since 2026-12-03 the trusted `review-gate.yml`, `docs/governance/2026-12-03-trusted-review-gate.md`), but **no macOS-specific release security review exists**: `docs/security/RELEASE_SECURITY_REVIEW.md:9` describes exact-head CI "on Windows and Ubuntu". So "per-PR" below means the slice's PR passed the repository's review gates (the specific review record per PR was not re-read for this packet: UNVERIFIED), and "release: none" applies to every row.
 
 | # | Capability | Windows status | macOS status | Implemented (macOS) | Native-tested (where) | Security-reviewed | Parity | Known limitations (macOS) | Remaining blockers |
 |---|---|---|---|---|---|---|---|---|---|
