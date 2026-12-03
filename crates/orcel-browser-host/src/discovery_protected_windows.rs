@@ -6,10 +6,13 @@
 //! - the path is an absolute local drive-letter path below Program Files or
 //!   Program Files (x86), as the shell resolves those known folders from the
 //!   machine's settings (never this process's environment);
-//! - the engine file, and every folder above it up to the volume root, is
-//!   not a reparse point, is owned by SYSTEM, Administrators or
-//!   TrustedInstaller, and grants nobody else a right that changes it (on
-//!   the file) or that deletes, renames or re-points an entry (on a folder).
+//! - the engine file (and, checked the same way, its main library), and
+//!   every folder above it up to the volume root, is not a reparse point,
+//!   is owned by SYSTEM, Administrators or TrustedInstaller, and grants
+//!   nobody else a right that changes it: any write right on the file and
+//!   on every folder up to and including the Program Files root, and above
+//!   that root any right that deletes, renames or re-points an entry
+//!   (`super::folder_forbidden_rights`).
 //!
 //! Any failure to read fails closed (not protected). Nothing here changes a
 //! permission; it only reads them.
@@ -20,7 +23,8 @@
 //! `crates/orcel-authority/src/win/acl.rs`), copied here because this crate
 //! does not depend on the authority.
 
-use super::{rights_allow_change, Path, PathBuf, CONTENT_CHANGE_RIGHTS, ENTRY_CHANGE_RIGHTS};
+use super::{folder_forbidden_rights, rights_allow_change, Path, PathBuf, CONTENT_CHANGE_RIGHTS};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::{
@@ -39,11 +43,10 @@ use windows_sys::Win32::UI::Shell::{
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+/// A conditional allow (for example one that applies only to packaged
+/// apps). Its header, mask and SID are laid out as a plain allow's.
+const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u8 = 9;
 const INHERIT_ONLY_ACE: u8 = 0x08;
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(Some(0)).collect()
-}
 
 /// # Safety
 /// `ptr` points to a NUL-terminated UTF-16 string.
@@ -82,7 +85,10 @@ pub(super) fn protected_roots() -> Vec<PathBuf> {
 /// or `None` when they cannot be read or hold an ACE type this check does
 /// not evaluate.
 fn read_security(path: &Path) -> Option<(String, Vec<(String, u32)>)> {
-    let wide_path = wide(&path.to_string_lossy());
+    let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    if wide_path[..wide_path.len() - 1].contains(&0) {
+        return None;
+    }
     let mut owner: *mut std::ffi::c_void = std::ptr::null_mut();
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -132,9 +138,11 @@ unsafe fn sid_to_string(sid: *mut std::ffi::c_void) -> Option<String> {
     Some(out)
 }
 
-/// The allow ACEs that apply to the object itself. A null DACL (everyone,
-/// full access) and any ACE type other than plain allow and deny give
-/// `None` (deny ACEs only take access away).
+/// The allow ACEs that apply to the object itself. A conditional allow is
+/// counted as an unconditional one, which can only overstate what its
+/// holder may do. A null DACL (everyone, full access) and any other ACE
+/// type than allow, conditional allow and deny give `None` (deny ACEs only
+/// take access away).
 ///
 /// # Safety
 /// `dacl` is null or points to a valid ACL for the duration of the call.
@@ -160,7 +168,7 @@ unsafe fn effective_allow_aces(dacl: *mut ACL) -> Option<Vec<(String, u32)>> {
         }
         let header = &*(ace as *const ACE_HEADER);
         match header.AceType {
-            ACCESS_ALLOWED_ACE_TYPE => {}
+            ACCESS_ALLOWED_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_ACE_TYPE => {}
             ACCESS_DENIED_ACE_TYPE => continue,
             _ => return None,
         }
@@ -189,16 +197,21 @@ fn object_protected(path: &Path, forbidden: u32) -> bool {
     }
 }
 
-/// The engine file (every right that changes it) and each folder above it
-/// up to the volume root (the rights that delete, rename or re-point an
-/// entry).
-pub(super) fn location_admin_only(path: &Path) -> bool {
+/// `path` (every right that changes it) and each folder above it up to the
+/// volume root (`folder_forbidden_rights` for a location below `root`).
+pub(super) fn location_admin_only(path: &Path, root: &Path) -> bool {
+    let Some(root) = root.to_str() else {
+        return false;
+    };
     if !object_protected(path, CONTENT_CHANGE_RIGHTS) {
         return false;
     }
     let mut current = path.parent();
     while let Some(parent) = current {
-        if parent.as_os_str().is_empty() || !object_protected(parent, ENTRY_CHANGE_RIGHTS) {
+        let Some(folder) = parent.to_str() else {
+            return false;
+        };
+        if folder.is_empty() || !object_protected(parent, folder_forbidden_rights(folder, root)) {
             return false;
         }
         current = parent.parent();

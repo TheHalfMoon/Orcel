@@ -144,12 +144,23 @@ impl Engine {
             return Ok(());
         }
         let fresh = verify_candidate(&self.path)?;
+        self.matches_fresh(&fresh, protected_location)
+    }
+
+    /// `reverify`'s judgement of a fresh verification of the same file: the
+    /// same kind and version and, for an engine chosen by falling back
+    /// (WPB-01a), still in a protected location (`protected`).
+    fn matches_fresh(
+        &self,
+        fresh: &Engine,
+        protected: impl Fn(&Engine) -> bool,
+    ) -> Result<(), HostError> {
         if fresh.kind != self.kind || fresh.version != self.version {
             return Err(HostError::Unavailable(UnavailableReason::UnsupportedEngine));
         }
         // WPB-01a: an engine chosen by falling back must still stand in a
         // protected location now, just before it runs.
-        if self.fallback && !protected_location(&fresh) {
+        if self.fallback && !protected(fresh) {
             return Err(HostError::Unavailable(UnavailableReason::UnsupportedEngine));
         }
         Ok(())
@@ -423,9 +434,14 @@ fn chosen(engine: Engine, passed_over: Vec<PassedOver>) -> EngineChoice {
 /// before launch.
 ///
 /// - Windows: below Program Files or Program Files (x86), resolved as known
-///   folders (never from the environment), and the engine file and every
-///   folder above it is owned by SYSTEM, Administrators or TrustedInstaller
-///   and lets nobody else change it (`protected_windows`).
+///   folders (never from the environment). The engine file, its main
+///   library in the folder named for its version (`engine_library`), and
+///   every folder above them are owned by SYSTEM, Administrators or
+///   TrustedInstaller, and nobody else may change them: no write right at
+///   all on the files and on every folder up to and including the
+///   Program Files root, and no right that deletes, renames or re-points an
+///   entry above it (`folder_forbidden_rights`, `protected_windows`). A path
+///   that is not valid Unicode is never protected.
 /// - Linux: publisher verification passed, which requires the vendor
 ///   package and a root-owned install tree that neither group nor others
 ///   can write (`install_tree_trusted`).
@@ -433,11 +449,37 @@ fn chosen(engine: Engine, passed_over: Vec<PassedOver>) -> EngineChoice {
 ///   replaced without elevation, so there is no fallback there.
 #[cfg(windows)]
 fn protected_location(engine: &Engine) -> bool {
-    let text = engine.path.to_string_lossy();
-    protected_windows::protected_roots()
-        .iter()
-        .any(|root| windows_path_below(&text, &root.to_string_lossy()))
-        && protected_windows::location_admin_only(&engine.path)
+    let Some(text) = engine.path.to_str() else {
+        return false;
+    };
+    let Some(library) = engine_library(&engine.path, engine.kind, &engine.version) else {
+        return false;
+    };
+    protected_windows::protected_roots().iter().any(|root| {
+        root.to_str()
+            .is_some_and(|root_text| windows_path_below(text, root_text))
+            && protected_windows::location_admin_only(&engine.path, root)
+            && protected_windows::location_admin_only(&library, root)
+    })
+}
+
+/// The engine's main library, which the executable loads from the folder
+/// beside it named for its version: `<version>\msedge.dll` for Edge,
+/// `<version>\chrome.dll` for Chrome and Chromium. `None` for a version that
+/// is not dotted digits (no empty part).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn engine_library(engine: &Path, kind: EngineKind, version: &str) -> Option<PathBuf> {
+    let dotted = version
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    if !dotted {
+        return None;
+    }
+    let name = match kind {
+        EngineKind::Edge => "msedge.dll",
+        EngineKind::Chromium => "chrome.dll",
+    };
+    Some(engine.parent()?.join(version).join(name))
 }
 
 /// As the Windows rule, for Linux: see above.
@@ -458,8 +500,7 @@ fn protected_location(_engine: &Engine) -> bool {
 /// name, never is.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn windows_path_below(path: &str, root: &str) -> bool {
-    let normal = |text: &str| text.replace('/', "\\").to_lowercase();
-    let (path, root) = (normal(path), normal(root));
+    let (path, root) = (windows_normal(path), windows_normal(root));
     let root = root.trim_end_matches('\\');
     let bytes = path.as_bytes();
     if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || &bytes[1..3] != b":\\" {
@@ -476,6 +517,29 @@ fn windows_path_below(path: &str, root: &str) -> bool {
         && path
             .strip_prefix(root)
             .is_some_and(|rest| rest.len() > 1 && rest.starts_with('\\'))
+}
+
+/// A Windows path as Windows compares it: lower case, `/` as `\`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_normal(text: &str) -> String {
+    text.replace('/', "\\").to_lowercase()
+}
+
+/// The rights nobody but SYSTEM, Administrators or TrustedInstaller may
+/// hold on `folder`, a folder above a protected engine below `root`: every
+/// write right on each folder from the engine's own up to and including
+/// `root` (nobody else may add a file or folder there), and above `root`
+/// only the rights that delete, rename or re-point an entry (a volume root
+/// lets users create folders, which cannot change an existing path).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn folder_forbidden_rights(folder: &str, root: &str) -> u32 {
+    let trimmed = |text: &str| windows_normal(text).trim_end_matches('\\').to_owned();
+    let is_root = !trimmed(root).is_empty() && trimmed(folder) == trimmed(root);
+    if is_root || windows_path_below(folder, root) {
+        CONTENT_CHANGE_RIGHTS
+    } else {
+        ENTRY_CHANGE_RIGHTS
+    }
 }
 
 /// SYSTEM, Administrators and TrustedInstaller: the accounts that may own
@@ -500,7 +564,8 @@ const ENTRY_CHANGE_RIGHTS: u32 = 0x0000_0040 // FILE_DELETE_CHILD
     | 0x0008_0000 // WRITE_OWNER
     | 0x1000_0000 // GENERIC_ALL
     | 0x4000_0000; // GENERIC_WRITE
-/// On the engine file itself: every right that changes it.
+/// On the engine file itself, and on each folder from the engine's own up
+/// to the protected root: every right that changes it or adds to it.
 #[cfg_attr(not(windows), allow(dead_code))]
 const CONTENT_CHANGE_RIGHTS: u32 = ENTRY_CHANGE_RIGHTS
     | 0x0000_0002 // FILE_WRITE_DATA
@@ -2141,23 +2206,163 @@ mod tests {
     fn wpb01a_program_files_is_protected_and_a_temporary_file_is_not() {
         let roots = protected_windows::protected_roots();
         assert!(!roots.is_empty());
+        let mut installed = 0;
         for root in &roots {
             assert!(root.is_dir(), "{}", root.display());
             assert!(
-                protected_windows::location_admin_only(root),
+                protected_windows::location_admin_only(root, root),
                 "{}",
                 root.display()
             );
+            // An engine installed for the machine (CI runners have Edge) is
+            // in a protected location, its library included.
+            for engine in [
+                root.join(r"Microsoft\Edge\Application\msedge.exe"),
+                root.join(r"Google\Chrome\Application\chrome.exe"),
+            ] {
+                if !engine.is_file() {
+                    continue;
+                }
+                installed += 1;
+                assert!(
+                    protected_windows::location_admin_only(&engine, root),
+                    "{}",
+                    engine.display()
+                );
+                let verified = verify_candidate(&engine).expect("an installed engine verifies");
+                assert!(protected_location(&verified), "{}", engine.display());
+            }
         }
+        eprintln!("WPB01A-EVIDENCE installed engines checked as protected: {installed}");
         let dir = std::env::temp_dir().join(format!("orcel-host-protected-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("chrome.exe");
         fs::write(&file, b"fake").unwrap();
-        assert!(!protected_windows::location_admin_only(&file));
+        assert!(!protected_windows::location_admin_only(&file, &roots[0]));
         // Not below Program Files, whatever its permissions.
         let engine = Engine::for_tests_at(file, EngineKind::Chromium, "158.0.8127.89");
         assert!(!protected_location(&engine));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wpb01a_folders_up_to_the_protected_root_allow_no_writes_at_all() {
+        let root = r"C:\Program Files (x86)";
+        for folder in [
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\157.0.4341.60",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application",
+            r"C:\Program Files (x86)\Microsoft",
+            r"C:\Program Files (x86)",
+            r"c:\program files (x86)\",
+            r"C:/Program Files (x86)/Microsoft",
+        ] {
+            assert_eq!(
+                folder_forbidden_rights(folder, root),
+                CONTENT_CHANGE_RIGHTS,
+                "{folder}"
+            );
+        }
+        for folder in [r"C:\", "C:", r"C:\Program Files", ""] {
+            assert_eq!(
+                folder_forbidden_rights(folder, root),
+                ENTRY_CHANGE_RIGHTS,
+                "{folder}"
+            );
+        }
+        // Adding a file is a write right below and at the root, not above it.
+        let add_file = [("S-1-5-32-545".to_owned(), 0x0000_0002)];
+        let system = PRIVILEGED_SIDS[0];
+        assert!(rights_allow_change(
+            system,
+            &add_file,
+            folder_forbidden_rights(r"C:\Program Files (x86)\Microsoft\Edge\Application", root)
+        ));
+        assert!(rights_allow_change(
+            system,
+            &add_file,
+            folder_forbidden_rights(root, root)
+        ));
+        assert!(!rights_allow_change(
+            system,
+            &add_file,
+            folder_forbidden_rights(r"C:\", root)
+        ));
+        // FILE_WRITE_EA and FILE_WRITE_ATTRIBUTES count on those folders too.
+        for mask in [0x0000_0004, 0x0000_0010, 0x0000_0100] {
+            assert_ne!(CONTENT_CHANGE_RIGHTS & mask, 0);
+            assert_eq!(ENTRY_CHANGE_RIGHTS & mask, 0);
+        }
+    }
+
+    #[test]
+    fn wpb01a_the_engine_library_is_named_for_its_version() {
+        let exe = Path::new(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe");
+        assert_eq!(
+            engine_library(exe, EngineKind::Edge, "157.0.4341.60"),
+            Some(
+                exe.parent()
+                    .unwrap()
+                    .join("157.0.4341.60")
+                    .join("msedge.dll")
+            )
+        );
+        let exe = Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe");
+        assert_eq!(
+            engine_library(exe, EngineKind::Chromium, "158.0.8127.89"),
+            Some(
+                exe.parent()
+                    .unwrap()
+                    .join("158.0.8127.89")
+                    .join("chrome.dll")
+            )
+        );
+        for version in [
+            "", ".", "..", "158..1", ".158", r"158\..", "158.0/x", "a.b.c",
+        ] {
+            assert_eq!(
+                engine_library(exe, EngineKind::Chromium, version),
+                None,
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn wpb01a_reverify_requires_a_fallback_engine_to_stay_protected() {
+        let engine = |version: &str, fallback| {
+            let mut engine =
+                Engine::for_tests_at(PathBuf::from("chrome"), EngineKind::Chromium, version);
+            engine.fallback = fallback;
+            engine
+        };
+        let fresh = engine("158.0.8127.89", false);
+        let refused = |result: Result<(), HostError>| {
+            matches!(
+                result,
+                Err(HostError::Unavailable(UnavailableReason::UnsupportedEngine))
+            )
+        };
+        // A fallback engine: still protected passes, no longer protected is
+        // refused.
+        assert!(engine("158.0.8127.89", true)
+            .matches_fresh(&fresh, |_| true)
+            .is_ok());
+        assert!(refused(
+            engine("158.0.8127.89", true).matches_fresh(&fresh, |_| false)
+        ));
+        // The first verified engine: its location is not part of the check,
+        // as before.
+        assert!(engine("158.0.8127.89", false)
+            .matches_fresh(&fresh, |_| false)
+            .is_ok());
+        // Another version is refused either way.
+        let updated = engine("158.0.8127.90", false);
+        assert!(refused(
+            engine("158.0.8127.89", false).matches_fresh(&updated, |_| true)
+        ));
+        assert!(refused(
+            engine("158.0.8127.89", true).matches_fresh(&updated, |_| true)
+        ));
     }
 }
