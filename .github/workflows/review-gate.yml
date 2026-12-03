@@ -9,7 +9,14 @@ name: Review gate
 # requires): pending first, then success only when the checks job succeeded,
 # failure otherwise. No step runs anything from the candidate; its head is Git
 # data and OCR's input.
+# The publish job also publishes the same verdict as the check run
+# "Orcel review gate", written with an installation token of the dedicated
+# "Orcel Review Authority" GitHub App, whose key lives only in the
+# `review-authority` environment (deployment branch rule: main only). Until the
+# founder has created that App and environment the two steps are skipped and
+# the commit status above stays the gate.
 # docs/governance/2026-12-03-trusted-review-gate.md
+# docs/governance/2026-12-04-review-authority-app.md
 on:
   workflow_run:
     workflows: ["Review gate request"]
@@ -172,15 +179,25 @@ jobs:
           retention-days: 14
 
   # Only for a validated head. The verdict depends on the checks job's result alone, never on
-  # an artifact.
+  # an artifact, a cache or a checkout: this job downloads nothing and runs only the pinned
+  # token action and gh.
   publish:
     name: Review gate / publish
     needs: [validate, pending, checks]
     if: always() && needs.validate.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # The only job in any workflow that names this environment. Its deployment branch rule
+    # admits main alone, and workflow_run runs with main as its ref.
+    environment: review-authority
     permissions:
       statuses: write
+    env:
+      # Only a boolean; the key itself reaches the token step alone.
+      AUTHORITY_CONFIGURED: ${{ vars.REVIEW_AUTHORITY_CLIENT_ID != '' && secrets.REVIEW_AUTHORITY_PRIVATE_KEY != '' }}
+      # The repository variable the founder sets to true at step C: from then on a missing
+      # client ID or key fails this job loudly instead of skipping the check run.
+      AUTHORITY_REQUIRED: ${{ vars.REVIEW_GATE_APP_REQUIRED == 'true' }}
     steps:
       - name: Post the verdict on the validated head
         env:
@@ -206,3 +223,50 @@ jobs:
             -f context="Alibaba OCR Delegation" \
             -f description="${description:0:140}" \
             -f target_url="$TARGET_URL" > /dev/null
+      - name: Refuse to finish without the review authority once it is required
+        if: env.AUTHORITY_REQUIRED == 'true' && env.AUTHORITY_CONFIGURED != 'true'
+        shell: bash
+        run: |
+          echo "::error::The review authority is required but its client ID or key is missing from the review-authority environment"
+          exit 1
+      # The review authority App's token: this repository only, checks: write only, revoked when
+      # the job ends. Skipped until the App's client ID and key are in the environment.
+      - id: authority
+        name: Mint the review authority token
+        if: env.AUTHORITY_CONFIGURED == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.REVIEW_AUTHORITY_CLIENT_ID }}
+          private-key: ${{ secrets.REVIEW_AUTHORITY_PRIVATE_KEY }}
+          permission-checks: write
+      - name: Publish the verdict as the review authority's check run on the validated head
+        if: env.AUTHORITY_CONFIGURED == 'true'
+        env:
+          GH_TOKEN: ${{ steps.authority.outputs.token }}
+          REPO: ${{ github.repository }}
+          RESULT: ${{ needs.checks.result }}
+          FAILED_CHECK: ${{ needs.checks.outputs.failed_check }}
+          HEAD_SHA: ${{ needs.validate.outputs.head_sha }}
+          TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test -n "$GH_TOKEN"
+          if [ "$RESULT" = "success" ]; then
+            conclusion=success
+            title="Exact head passed"
+            summary="Pull request, range check, .opencodereview and OCR evidence passed for $HEAD_SHA."
+          else
+            conclusion=failure
+            title="Refused ($RESULT)"
+            summary="Refused at: ${FAILED_CHECK:-a step that did not finish}."
+          fi
+          gh api --method POST "repos/$REPO/check-runs" \
+            -f name="Orcel review gate" \
+            -f head_sha="$HEAD_SHA" \
+            -f status=completed \
+            -f conclusion="$conclusion" \
+            -f details_url="$TARGET_URL" \
+            -f "output[title]=$title" \
+            -f "output[summary]=$summary" > /dev/null

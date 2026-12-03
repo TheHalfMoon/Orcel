@@ -159,6 +159,10 @@ to the app that posts it, not to a workflow, so a same-named Actions job in the 
 range check in Alibaba OCR Delegation relies on the up-to-date rule: it does not read a moved main again. Since
 2026-12-03 that context is a commit status posted by the trusted review gate (`.github/workflows/review-gate.yml`, run
 from main on `workflow_run`), not a `pull_request_target` job (`docs/governance/2026-12-03-trusted-review-gate.md`).
+The planned replacement is the check run `Orcel review gate`, published by that gate with the token of a dedicated App
+that only main can use, and required with that App's `integration_id`
+(`docs/governance/2026-12-04-review-authority-app.md`); until the founder has made that ruleset change, this paragraph
+stands as written.
 
 **What nothing in the ruleset enforces**, so it holds only if people and sessions do it and record it:
 - the independent code review, and its record;

@@ -8,6 +8,11 @@
 // checks the exact head and posts the "Alibaba OCR Delegation" status, for a
 // validated head only. Its decision logic has its own
 // tests (.github/scripts/review-gate-decision.test.mjs, in Governance).
+// Since 2026-12-04 (docs/governance/2026-12-04-review-authority-app.md) the
+// publish job, and no other job in any workflow, enters the review-authority
+// environment and also publishes the verdict as the check run "Orcel review
+// gate" with the Orcel Review Authority App's token, once the founder has set
+// the App up; the commit status stays until the follow-up removes it.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
@@ -31,6 +36,9 @@ const specs = readdirSync(join(repo, ".specgrain", "specs"))
   .map((name) => JSON.parse(read(`.specgrain/specs/${name}`)) as Spec);
 
 const CONTEXT = "Alibaba OCR Delegation";
+const AUTHORITY_CHECK = "Orcel review gate";
+const AUTHORITY_ENV = "review-authority";
+const TOKEN_ACTION = "uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0";
 const workflows = readdirSync(join(repo, ".github", "workflows")).sort();
 const request = read(".github/workflows/review-gate-request.yml");
 const gate = read(".github/workflows/review-gate.yml");
@@ -66,8 +74,10 @@ test("no workflow uses pull_request_target, and one workflow alone posts the req
     assert.equal(/\bworkflow_run\b/.test(code), name === "review-gate.yml", name);
     // No job and no other step carries the required context's name.
     assert.equal(code.includes(CONTEXT), name === "review-gate.yml", name);
+    assert.equal(code.includes(AUTHORITY_CHECK), name === "review-gate.yml", name);
   }
   assert.equal(stripComments(gate).split(CONTEXT).length - 1, 2);
+  assert.equal(stripComments(gate).split(AUTHORITY_CHECK).length - 1, 1);
   assert.equal(/name: ["']?Alibaba OCR Delegation/.test(gate), false);
 });
 
@@ -126,35 +136,59 @@ test("the trusted gate runs main's version on workflow_run, with each job's perm
     "if: always() && needs.validate.result == 'success'",
     "runs-on: ubuntu-latest",
     "timeout-minutes: 5",
+    `environment: ${AUTHORITY_ENV}`,
     "permissions:",
+    "env:",
     "steps:"
   ]);
   assert.ok(jobOf("validate").includes("    permissions:\n      contents: read\n      pull-requests: read\n    outputs:\n"));
   assert.ok(jobOf("pending").includes("    permissions:\n      statuses: write\n    steps:\n"));
   assert.ok(jobOf("checks").includes("    permissions:\n      contents: read\n    outputs:\n"));
-  assert.ok(jobOf("publish").includes("    permissions:\n      statuses: write\n    steps:\n"));
+  assert.ok(jobOf("publish").includes([
+    "    environment: review-authority",
+    "    permissions:",
+    "      statuses: write",
+    "    env:",
+    "      AUTHORITY_CONFIGURED: ${{ vars.REVIEW_AUTHORITY_CLIENT_ID != '' && secrets.REVIEW_AUTHORITY_PRIVATE_KEY != '' }}",
+    "      AUTHORITY_REQUIRED: ${{ vars.REVIEW_GATE_APP_REQUIRED == 'true' }}",
+    "    steps:",
+    ""
+  ].join("\n")));
   assert.equal(gate.match(/permissions/g)?.length, 5);
   assert.equal(gate.match(/statuses: write/g)?.length, 2);
-  for (const name of ["pending", "publish"]) assert.equal(/\buses\s*:|checkout|\bnode\b|python|\bgit\b/.test(jobOf(name)), false, name);
+  for (const name of ["pending", "publish"]) {
+    // The publish job's one action is the pinned token action; neither job checks anything out.
+    const job = jobOf(name).replace(`        ${TOKEN_ACTION}\n`, "");
+    assert.equal(/\buses\s*:|checkout|\bnode\b|python|\bgit\b|cache|artifact/.test(job), false, name);
+  }
+  assert.equal(jobOf("publish").split(TOKEN_ACTION).length - 1, 1);
   // The token reaches three steps only: the two status posts and the pull request lookup.
   assert.equal(code.match(/GH_TOKEN: \$\{\{ github\.token \}\}/g)?.length, 3);
   assert.equal(code.match(/github\s*\.\s*token/g)?.length, 3);
   assert.equal(/github\.token/.test(jobOf("checks")), false);
-  // secrets.X, secrets['X'], toJSON(secrets), github['token'].
-  assert.equal(/secrets|github\s*\[|toJSON|GITHUB_TOKEN|id-token|write-all|read-all/i.test(gate), false);
+  // secrets.X, secrets['X'], toJSON(secrets), github['token']: the one secret is the App's key,
+  // named twice in the publish job (the boolean and the token step) and nowhere else.
+  assert.equal(gate.match(/secrets/gi)?.length, 2);
+  assert.equal(jobOf("publish").match(/\$\{\{[^}]*secrets\.REVIEW_AUTHORITY_PRIVATE_KEY[^}]*\}\}/g)?.length, 2);
+  assert.equal(/github\s*\[|toJSON|GITHUB_TOKEN|id-token|write-all|read-all/i.test(gate), false);
   assert.equal(/continue-on-error|\|\|\s*(true|:)|set \+e|exit 0/.test(gate), false);
   assert.equal(/GITHUB_(ENV|PATH|OUTPUT)/.test(gate), false);
   assert.equal(/jev|typesafe/i.test(gate), false);
   assert.equal(existsSync(join(repo, ".github", "scripts", "jev-exact-diff.mjs")), false);
-  // Two conditions in the whole file, however their key is written: the evidence is uploaded
-  // whatever happened, and the verdict is written whatever the checks did, for a validated head.
+  // Five conditions in the whole file, however their key is written: the evidence is uploaded
+  // whatever happened, the verdict is written whatever the checks did, for a validated head, a
+  // required but unconfigured authority fails the job, and the review authority's two steps run
+  // once its client ID and key are in the environment.
   assert.deepEqual(gate.match(/^[\s-]*["']?if["']?\s*:.*$/gm), [
     "        if: always()",
-    "    if: always() && needs.validate.result == 'success'"
+    "    if: always() && needs.validate.result == 'success'",
+    "        if: env.AUTHORITY_REQUIRED == 'true' && env.AUTHORITY_CONFIGURED != 'true'",
+    "        if: env.AUTHORITY_CONFIGURED == 'true'",
+    "        if: env.AUTHORITY_CONFIGURED == 'true'"
   ]);
   const uses = gate.match(/^.*\buses["']?\s*:.*$/gm) ?? [];
-  assert.equal(uses.length, 7);
-  for (const line of uses) assert.match(line, /uses: [\w./-]+@[0-9a-f]{40} # v\d+$/);
+  assert.equal(uses.length, 8);
+  for (const line of uses) assert.match(line, /uses: [\w./-]+@[0-9a-f]{40} # v\d+(\.\d+){0,2}$/);
 });
 
 test("nothing is posted for a head the validate job did not validate", () => {
@@ -170,7 +204,10 @@ test("nothing is posted for a head the validate job did not validate", () => {
     const job = jobOf(name);
     assert.equal(job.match(/statuses\/\$HEAD_SHA/g)?.length, 1, name);
     assert.ok(job.includes("          HEAD_SHA: ${{ needs.validate.outputs.head_sha }}\n"), name);
-    assert.equal(job.match(/HEAD_SHA:/g)?.length, 1, name);
+    // Every HEAD_SHA in the job is validate's.
+    const posts = name === "publish" ? 2 : 1;
+    assert.equal(job.match(/HEAD_SHA:/g)?.length, posts, name);
+    assert.equal(job.match(/HEAD_SHA: \$\{\{ needs\.validate\.outputs\.head_sha \}\}\n/g)?.length, posts, name);
     assert.match(job, /^ {4}needs: (validate|\[validate, pending, checks\])$/m, name);
   }
   // pending runs only after validate succeeded (no condition of its own), and publish only
@@ -185,9 +222,11 @@ test("nothing is posted for a head the validate job did not validate", () => {
     "      head_sha: ${{ steps.find.outputs.head_sha }}",
     "    steps:"
   ].join("\n")));
-  // Exactly two status posts in the whole file.
-  assert.equal(code.match(/gh api --method POST/g)?.length, 2);
+  // Exactly two status posts and one check run in the whole file; the check run names validate's head.
+  assert.equal(code.match(/gh api --method POST/g)?.length, 3);
   assert.equal(code.match(/repos\/\$REPO\/statuses\//g)?.length, 2);
+  assert.equal(code.match(/repos\/\$REPO\/check-runs/g)?.length, 1);
+  assert.equal(code.match(/head_sha="\$HEAD_SHA"/g)?.length, 1);
 });
 
 test("the validate job finds the pull request with main's script and nothing else", () => {
@@ -311,7 +350,7 @@ test("the checks job's steps keep their order, run main's scripts only, and read
     "    env:",
     ""
   ].join("\n")));
-  assert.equal(stripComments(gate).match(/failed_check/g)?.length, 2);
+  assert.equal(stripComments(gate).match(/failed_check/g)?.length, 3);
   // The job's own environment: nothing there steers node, git or bash.
   assert.ok(job.includes([
     "    env:",
@@ -340,7 +379,7 @@ test("the checks job's steps keep their order, run main's scripts only, and read
 
 test("the verdict is success only when the checks succeeded, on the validated head, with the required context", () => {
   const [pending, ...pendingMore] = stepsOf(jobOf("pending"));
-  const [publish, ...more] = stepsOf(jobOf("publish"));
+  const [publish, required, token, authority, ...more] = stepsOf(jobOf("publish"));
   assert.equal(pendingMore.length, 0);
   assert.equal(more.length, 0);
   const target = "  TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}";
@@ -387,6 +426,100 @@ test("the verdict is success only when the checks succeeded, on the validated he
     '    -f description="${description:0:140}" \\',
     '    -f target_url="$TARGET_URL" > /dev/null'
   ));
+  // Once the founder sets REVIEW_GATE_APP_REQUIRED (step C), a missing client ID or key fails the
+  // job instead of skipping the check run.
+  assert.equal(required, whole(
+    "name: Refuse to finish without the review authority once it is required",
+    "if: env.AUTHORITY_REQUIRED == 'true' && env.AUTHORITY_CONFIGURED != 'true'",
+    "shell: bash",
+    "run: |",
+    '  echo "::error::The review authority is required but its client ID or key is missing from the review-authority environment"',
+    "  exit 1"
+  ));
+  assert.equal(stripComments(gate).match(/REVIEW_GATE_APP_REQUIRED/g)?.length, 1);
+  // The review authority: a token for this repository with checks: write alone, then one
+  // completed check run on validate's head whose conclusion is the checks job's result.
+  assert.equal(token, whole(
+    "id: authority",
+    "name: Mint the review authority token",
+    "if: env.AUTHORITY_CONFIGURED == 'true'",
+    TOKEN_ACTION,
+    "with:",
+    "  client-id: ${{ vars.REVIEW_AUTHORITY_CLIENT_ID }}",
+    "  private-key: ${{ secrets.REVIEW_AUTHORITY_PRIVATE_KEY }}",
+    "  permission-checks: write"
+  ));
+  assert.equal(authority, whole(
+    "name: Publish the verdict as the review authority's check run on the validated head",
+    "if: env.AUTHORITY_CONFIGURED == 'true'",
+    "env:",
+    "  GH_TOKEN: ${{ steps.authority.outputs.token }}",
+    "  REPO: ${{ github.repository }}",
+    "  RESULT: ${{ needs.checks.result }}",
+    "  FAILED_CHECK: ${{ needs.checks.outputs.failed_check }}",
+    "  HEAD_SHA: ${{ needs.validate.outputs.head_sha }}",
+    target,
+    "shell: bash",
+    "run: |",
+    "  set -euo pipefail",
+    '  [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]',
+    '  test -n "$GH_TOKEN"',
+    '  if [ "$RESULT" = "success" ]; then',
+    "    conclusion=success",
+    '    title="Exact head passed"',
+    '    summary="Pull request, range check, .opencodereview and OCR evidence passed for $HEAD_SHA."',
+    "  else",
+    "    conclusion=failure",
+    '    title="Refused ($RESULT)"',
+    '    summary="Refused at: ${FAILED_CHECK:-a step that did not finish}."',
+    "  fi",
+    '  gh api --method POST "repos/$REPO/check-runs" \\',
+    `    -f name="${AUTHORITY_CHECK}" \\`,
+    '    -f head_sha="$HEAD_SHA" \\',
+    "    -f status=completed \\",
+    '    -f conclusion="$conclusion" \\',
+    '    -f details_url="$TARGET_URL" \\',
+    '    -f "output[title]=$title" \\',
+    '    -f "output[summary]=$summary" > /dev/null'
+  ));
+  assert.equal(stripComments(gate).match(/steps\.authority\.outputs\.token/g)?.length, 1);
+});
+
+// The negative control, static half. GitHub enforces the rest: the environment's deployment
+// branch rule admits main alone, so a job that names it from a pull request (ref
+// refs/pull/<n>/merge) or another branch does not start, and the ruleset accepts the check
+// only from the App's integration_id (docs/governance/2026-12-04-review-authority-app.md,
+// with the manual qualification after setup).
+test("only the review gate's publish job enters the review-authority environment or reads a secret", () => {
+  const environments: string[] = [];
+  for (const name of workflows) {
+    const code = stripComments(read(`.github/workflows/${name}`));
+    // The environment, its variables and its key are named in review-gate.yml alone.
+    assert.equal(/review-authority|REVIEW_AUTHORITY|REVIEW_GATE_APP_REQUIRED/i.test(code), name === "review-gate.yml", name);
+    // The secrets context (secrets.X, secrets['X'], toJSON(secrets)), not the word in a command.
+    assert.equal(/\bsecrets\s*(\.|\[|\))/.test(code), name === "review-gate.yml", name);
+    assert.equal(/\bvars\s*\./.test(code), name === "review-gate.yml", name);
+    assert.equal(/create-github-app-token/.test(code), name === "review-gate.yml", name);
+    for (const line of code.split("\n")) {
+      if (/^\s*["']?environment["']?\s*:/.test(line)) environments.push(`${name}: ${line.trim()}`);
+    }
+    // No environment is chosen by an expression.
+    assert.equal(/environment["']?\s*:\s*["']?\$\{\{/.test(code), false, name);
+  }
+  assert.deepEqual(environments, [
+    "pages.yml: environment:",
+    "release.yml: environment: release",
+    `review-gate.yml: environment: ${AUTHORITY_ENV}`
+  ]);
+  assert.ok(read(".github/workflows/pages.yml").includes("    environment:\n      name: github-pages\n"));
+  for (const job of ["validate", "pending", "checks"]) {
+    assert.equal(/review-authority|REVIEW_AUTHORITY|secrets|vars\.|environment/i.test(jobOf(job)), false, job);
+  }
+  // The publish job reads no artifact or cache and decides from needs.checks.result alone.
+  const publish = jobOf("publish");
+  assert.equal(/download-artifact|actions\/cache|restore-keys|cache:/.test(publish), false);
+  assert.equal(publish.match(/RESULT: \$\{\{ needs\.checks\.result \}\}/g)?.length, 2);
+  assert.equal(/needs\.[\w-]+\.outputs\.(?!head_sha|failed_check)/.test(publish), false);
 });
 
 test("no open grain requires Jev, and each requires the retained items", () => {
