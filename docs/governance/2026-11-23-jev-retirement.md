@@ -4,6 +4,11 @@ Status: **DECIDED (founder), effective 2026-11-23.** Relayed to the engineering 
 which confirmed it. The founder's words, as relayed, are the three sentences quoted here; everything else in this file is
 the recording session's account and can be corrected by the founder.
 
+> **2026-12-03:** `.github/workflows/review-gates.yml` and its `pull_request_target` trigger, described below, are replaced
+> by the trusted review gate (`review-gate-request.yml` and `review-gate.yml`), which posts the same required context
+> "Alibaba OCR Delegation" from main's workflow and runs the same checks. See
+> `docs/governance/2026-12-03-trusted-review-gate.md`. The account below is left as it was recorded.
+
 > Jev is retired. D1 is optional. Real tests, independent review, and security enforcement remain mandatory.
 
 ## What changes

@@ -363,7 +363,8 @@ fn release_evidence_mechanisms_exist() {
     for workflow in [
         ".github/workflows/ci.yml",
         ".github/workflows/release.yml",
-        ".github/workflows/review-gates.yml",
+        ".github/workflows/review-gate-request.yml",
+        ".github/workflows/review-gate.yml",
     ] {
         assert!(
             workspace_root().join(workflow).is_file(),
