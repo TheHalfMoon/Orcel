@@ -106,9 +106,10 @@ The test `ob05_no_secret_reaches_the_chain_or_the_receipt` writes an action on a
 
 ## 7. The verifier
 
-`orceld audit-verify [--chain <path>] [--receipts] [--receipt <sha256>] [--evidence <dir>]`
+`orceld audit-verify [--chain <path>] [--log <path>] [--receipts] [--receipt <sha256>] [--evidence <dir>]`
 
-- Without the new flags it is unchanged.
+- Without the new flags it is unchanged, except for the `plain_log` section below, which every run adds.
+- **`plain_log`** (since the follow-up to the take-away change, #890) reports the plain audit log's `DISPATCHED_UNRECORDED` lines: a revoke or a task stop that ran although its dispatch record could not be written to the chain. The plain log is the one beside the chain (`audit.jsonl` beside `audit-chain.jsonl`), or the one `--log <path>` names. It is opened as itself (a link or reparse point is refused, never followed), only a regular file is read, at most its newest 256 MiB and 64 KiB of a line. The section gives `status` (`checked`, `missing`, `not_checked` or `unreadable`), the count `dispatched_unrecorded`, the newest 100 `entries` (time, request id, session, workspace, capability and operation, each cleaned and bounded; never the target or the caller), `malformed_lines` and how many of them name `DISPATCHED_UNRECORDED`. Such lines are a finding of their own, never a break in the chain: the chain's `verdict` is unchanged. When there are any, a one-line notice goes to stderr. The plain log is not tamper-evident, so the count is a lower bound.
 - **`--receipts`** adds a `receipts` section to the report. For every intent and receipt in the chain file, it checks:
   - the digest recomputes from the fields, and a receipt's `result`, `effect` and `needs_person` follow from its `outcome` and `failure_code` (section 3);
   - each receipt follows an intent with the same session, seq and action, and names that intent's digest and its chain place (seq and event digest); a receipt that names no place fails;
@@ -126,7 +127,8 @@ The test `ob05_no_secret_reaches_the_chain_or_the_receipt` writes an action on a
   - the chain's own code when it is broken or missing (4 or 5): nothing in it can be trusted;
   - 9 (`EXIT_RECEIPTS_BROKEN`) when a receipt, intent or evidence file does not verify, or `--receipt` named one that is not there. This applies also over a chain whose verdict is a torn tail, recovered, truncated or reset by the owner (3, 6, 7, 8);
   - the chain's own code when it is otherwise not intact;
-  - 10 (`EXIT_RECEIPTS_UNRECORDED`) when the chain is intact and every receipt verifies, but some intent has no receipt.
+  - 10 (`EXIT_RECEIPTS_UNRECORDED`) when the chain is intact and every receipt verifies, but some intent has no receipt;
+  - 11 (`EXIT_DISPATCHED_UNRECORDED`) when everything above is clean (the code would be 0) but the plain log has `DISPATCHED_UNRECORDED` lines, or malformed lines that name it. A missing, unnamed or unreadable plain log leaves the code as it was.
 - **What a writer of the state folder can still do.** The chain's digests can be recomputed by anyone who can write orceld's state folder. Only the authority service's held anchor fixes a prefix of the chain.
   - Events after the last held anchor (up to 31), and every event when the service is not installed, can be rewritten or appended consistently.
   - A forged receipt appended after its session's end is found (nothing of a session may follow its end), and so is any append that breaks a session's numbering, links or result words.

@@ -416,7 +416,14 @@ First try to keep the trail:
    written. Its dispatch record is still written first whenever the lock is free, but waits about 1
    second at most, however the line moves; its outcome record waits about 10 seconds at most. When the
    dispatch record could not be written, the plain audit log gets a `DISPATCHED_UNRECORDED` line, synced
-   to disk, and the chain is tried once more for about a second. The lock belongs to the chain's path, so a writer refuses a
+   to disk, and the chain is tried once more for about a second. `orceld audit-verify` lists these lines
+   under `plain_log` (time, request id, session, workspace, capability and operation; never the target or
+   the caller) and prints a one-line notice on stderr. They are not a break in the chain: its `verdict`
+   stays what it is, and the exit code is 11 only where it would otherwise be 0. Every such line stays in
+   the plain log, so every later run exits 11 too; read the list and check that each revoke or stop took
+   effect. The plain log is found beside the chain (`audit.jsonl` beside `audit-chain.jsonl`) or named with
+   `--log <path>`; a missing or unreadable one is reported under `plain_log.status` and leaves the exit code
+   as it was. The plain log is not tamper-evident, so the count is a lower bound. The lock belongs to the chain's path, so a writer refuses a
    chain file that has a name in another folder (a hard link made outside Orcel, which would have a lock of
    its own): every record is refused until that name is deleted (`fsutil hardlink list` shows the names). A
    writer also refuses the chain's short 8.3 name when it starts. Names beside the chain, such as a kept
@@ -439,7 +446,8 @@ First try to keep the trail:
      name stays, as another file's first record may give it.
 
    Start a client again only when `orceld audit-verify`, with the authority service running, exits 0 (or 8,
-   after a reset).
+   after a reset; or 11, when the chain is intact and the plain log only has `DISPATCHED_UNRECORDED`
+   lines, listed under `plain_log`).
 
 Only when the file the service holds anchors of is gone for good, reset the anchor:
 
