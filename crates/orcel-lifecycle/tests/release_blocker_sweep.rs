@@ -2791,6 +2791,68 @@ fn the_app_api_client_crate_reaches_no_release_binary() {
     );
 }
 
+/// WFP feasibility prototype (WFP_BROWSER_CONFINEMENT.md): `crates/orcel-wfp`
+/// never reaches a release binary. It is a root workspace member only so the
+/// elevated Windows CI step can build its tests. No other manifest may depend
+/// on it, no lock file package may list it, its `wfp-prototype` feature is
+/// never a default, and only its own files, `ci.yml` and documentation name
+/// that feature.
+#[test]
+fn the_wfp_prototype_crate_reaches_no_release_binary() {
+    const CRATE: &str = "orcel-wfp";
+    const OWN_DIR: &str = "crates/orcel-wfp/";
+    let root = repo_root();
+    let mut hits = Vec::new();
+    for manifest in ["Cargo.toml", "Cargo.lock"] {
+        let text = fs::read_to_string(root.join(manifest))
+            .unwrap()
+            .replace("\r\n", "\n");
+        if manifest == "Cargo.toml" {
+            for line in text.lines().filter(|line| line.contains(CRATE)) {
+                if line.trim() != "\"crates/orcel-wfp\"," {
+                    hits.push(format!("{manifest}: {}", line.trim()));
+                }
+            }
+        } else {
+            for block in text.split("\n[[package]]\n") {
+                let own = block.starts_with(&format!("name = \"{CRATE}\"\n"));
+                if !own && block.contains(&format!(" \"{CRATE}")) {
+                    hits.push(format!(
+                        "{manifest}: {}",
+                        block.lines().next().unwrap_or_default()
+                    ));
+                }
+            }
+        }
+    }
+    for (relative, text) in text_files(&root) {
+        if relative.starts_with(OWN_DIR) || relative == "Cargo.toml" {
+            continue;
+        }
+        if relative.ends_with("Cargo.toml") && text.contains(CRATE) {
+            hits.push(format!("{relative}: names {CRATE}"));
+        }
+        let documentation = relative.ends_with(".md");
+        if text.contains("wfp-prototype")
+            && !documentation
+            && relative != ".github/workflows/ci.yml"
+        {
+            hits.push(format!("{relative}: names the wfp-prototype feature"));
+        }
+    }
+    let own = fs::read_to_string(root.join("crates/orcel-wfp/Cargo.toml")).unwrap();
+    assert!(
+        !own.lines()
+            .any(|line| line.trim_start().starts_with("default")),
+        "orcel-wfp must have no default features"
+    );
+    assert!(
+        hits.is_empty(),
+        "orcel-wfp must stay out of every release build:\n{}",
+        hits.join("\n")
+    );
+}
+
 /// SG-000119 A2 (founder decision 6, development builds only): the Control Room shell is never
 /// published. Exactly one job, `control-room-shell` in `ci.yml`, builds it, and it uploads
 /// nothing; no other job names `src-tauri` or the shell binary; only that job and the headless
