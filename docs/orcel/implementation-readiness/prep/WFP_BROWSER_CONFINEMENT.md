@@ -34,10 +34,11 @@ Related evidence:
   says what it means for each tier.
 - **What WFP enforces, measured:** filters at the ALE layers, conditioned on
   the executable's app ID, refuse the engine image's own TCP connections
-  (IPv4 and IPv6), UDP binds (so UDP sends, QUIC and direct DNS), listens
-  and inbound accepts, except one permitted loopback port, and they leave
-  every other program alone. The prototype holds each of these facts in a CI
-  test on an elevated runner.
+  (IPv4 and IPv6), UDP binds (so UDP sends, QUIC and direct DNS) and
+  listens, except one permitted loopback port, and they leave every other
+  program alone. The prototype holds each of these facts in a CI test on an
+  elevated runner. Inbound-accept filters are added too, but they are not
+  separately measured (row 10).
 - **WFP attributes traffic per executable path, per package (AppContainer)
   SID or per token (user and group SIDs). It has no per-process, per-job or
   per-process-tree condition.** So the boundary WFP can draw around a browser
@@ -171,8 +172,10 @@ Production keys (fixed, proposed here, never reused by the prototype):
 - **Orcel's blocks are hard and its sublayer weight is high**
   (`ORCEL_SUBLAYER_WEIGHT` = `0xF000` in the prototype). A third party can
   still register a higher weight, so weight alone is not a guarantee.
-- Orcel adds no filter without an app-ID condition, so no other program's
-  traffic matches any Orcel filter.
+- Every Orcel filter but one has an app-ID condition naming an Orcel-owned
+  path, so no other program's traffic matches it. The one exception is the
+  broker-port listen guard: it matches every program except the broker, but
+  only a listen on that one loopback port (row 24).
 
 ## Sessions, persistence, crash and restart
 
@@ -214,8 +217,11 @@ Authority:
    directory (so the same filters cover it) tries a non-loopback TCP
    connect, a UDP bind and a raw DNS query. All three must fail with the WFP
    refusal; any success, or a different error, refuses the lease. This
-   catches overrides that a content comparison cannot see, such as a
-   higher-weight third-party permit or a callout.
+   catches an override that a content comparison cannot see (a
+   higher-weight third-party permit or a callout) only when it affects the
+   canary's own destinations and operations. An override scoped to other
+   destinations, ports or images passes the probe unseen, which is why the
+   change subscription below is also needed.
 3. **Subscribes to filter changes** (`FwpmFilterSubscribeChanges0`) for the
    lifetime of every lease. A change to Orcel's filters, or a new filter at
    the same layers in a higher-weight sublayer, revokes the active leases
@@ -353,9 +359,10 @@ All blocks are hard (`FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT`).
   connect binds implicitly, and the permitted loopback connect needs that
   bind. A bound TCP socket can do nothing without a connect or a listen,
   and both are blocked.
-- **The D-1 endpoint form cannot occur for a confined image.** A UDP socket
-  that only calls `connect()` still binds, and the bind is refused at
-  resource assignment.
+- **The D-1 endpoint form should not occur for a confined image.** By
+  documented Windows behaviour a UDP socket that only calls `connect()` is
+  bound implicitly, and that bind would be refused at resource assignment.
+  Not measured: the probes measured explicit binds only.
 
 ## Protocol-specific behaviour
 
@@ -412,8 +419,11 @@ All blocks are hard (`FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT`).
 
 ## No disruption to unrelated applications
 
-- Every Orcel filter carries an app-ID condition for an Orcel-owned path.
-  No filter is global.
+- Every Orcel filter but one carries an app-ID condition for an
+  Orcel-owned path. The exception is the broker-port listen guard, which
+  applies to every program except the broker, and only to a listen on the
+  broker's loopback port; no other program's use of any other port is
+  affected (`listen_guard.other_image_other_port=allowed`).
 - The prototype checks this directly: with the filters in place, the same
   test binary at its own path (`unscoped_sibling.*`) and the test process
   itself (`unscoped_parent.*`) keep loopback, UDP binds, listening and
@@ -564,7 +574,10 @@ every listed key is printed.
   commit `b1754219` repeated them with hard blocks (same outcomes, owner-kill
   cleanup in 63 ms) and measured rows 23 to 26. That run failed only
   because the prefix test then required a block; it now records the
-  verdict. Rows 27 to 31 are planned.
+  verdict. CI run 47145797726, job 144393338589, on commit `b7f9b085`: the
+  five WFP tests and `probe_entry` passed, every listed key was printed, and
+  every outcome matched the previous run's (owner-kill cleanup in 68 ms,
+  `prefix.verdict=accepted-but-ineffective`). Rows 27 to 31 are planned.
 
 | # | Property | Measured evidence | Verdict |
 |---|---|---|---|
@@ -583,7 +596,7 @@ every listed key is printed.
 | 13 | Other-image child confined | `scoped.child_other_image.*` all `allowed` | Not feasible with path-based filters (options above) |
 | 14 | No disruption to an unscoped sibling | `unscoped_sibling.*` all `allowed`; `unscoped_parent.tcp_external_v4=allowed` | Feasible |
 | 15 | Session close removes every object | `session_close.filters_left=0`, `session_close.provider=removed`, `session_close.sublayer=removed`; `scoped_after_close.*` all `allowed` | Feasible |
-| 16 | Owner killed: dynamic objects removed | `owner_kill.owner_ready=9`, `owner_kill.filters_before=9`, `owner_kill.filters_left=0`, `owner_kill.provider=removed`, `owner_kill.cleanup_ms=43` | Feasible |
+| 16 | Owner killed: dynamic objects removed | `owner_kill.owner_ready=9`, `owner_kill.filters_before=9`, `owner_kill.filters_left=0`, `owner_kill.provider=removed`, `owner_kill.cleanup_ms` = 43 (run 47122572438), 63 (run 47137279181), 68 (run 47145797726 on `b7f9b085`) | Feasible |
 | 17 | Established connection after a block is added | `established_connect_before_filters=allowed`, `established_after_block=error-10053` | Feasible on loopback: measured as aborted with 10053; a remote flow is not measured |
 | 18 | Policy survives an Authority crash and reboot | not in this prototype | Not measured; feasible by design (persistent flags); plan: an elevated CI test that adds persistent objects, enumerates them from a new process, then deletes them |
 | 19 | Policy owned by the Authority / installer, not the user; the Authority can read it | not in this prototype (it passes a null security descriptor) | Not measured; plan: install objects with a descriptor granting the service SID enum and read, then measure that the virtual account can enumerate and read them and cannot add or delete |

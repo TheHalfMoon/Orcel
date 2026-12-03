@@ -26,7 +26,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -676,6 +676,17 @@ fn wfp_confines_only_the_scoped_executable() {
     need.finish();
 }
 
+/// Ends the child if the test panics before it does, so a failed run never
+/// leaves an owner (and its dynamic filters) behind.
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn wfp_dynamic_filters_vanish_when_the_owner_is_killed() {
     if !gate("wfp_dynamic_filters_vanish_when_the_owner_is_killed") {
@@ -697,11 +708,13 @@ fn wfp_dynamic_filters_vanish_when_the_owner_is_killed() {
         (OWNER_APP, lab.scoped.display().to_string()),
         (PERMITTED_PORT, "1".to_string()),
     ];
-    let mut owner = probe_command(&lab.unscoped, "owner", &owner_env)
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn the owner");
-    let mut owner_out = BufReader::new(owner.stdout.take().expect("owner stdout"));
+    let mut owner = KillOnDrop(
+        probe_command(&lab.unscoped, "owner", &owner_env)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn the owner"),
+    );
+    let mut owner_out = BufReader::new(owner.0.stdout.take().expect("owner stdout"));
     let ready = read_until(&mut owner_out, "owner_ready");
     evidence("owner_kill.owner_ready", &ready);
 
@@ -712,8 +725,8 @@ fn wfp_dynamic_filters_vanish_when_the_owner_is_killed() {
     evidence("owner_kill.filters_before", before);
     need.equal("owner_kill.filters_before", &before.to_string(), &ready);
 
-    owner.kill().expect("terminate the owner");
-    let _ = owner.wait();
+    owner.0.kill().expect("terminate the owner");
+    let _ = owner.0.wait();
     let killed_at = Instant::now();
     let mut left = before;
     let mut provider_left = true;
