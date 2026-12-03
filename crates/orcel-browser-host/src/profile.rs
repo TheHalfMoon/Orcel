@@ -106,10 +106,7 @@ pub fn mark_profile(dir: &Path, engine_fingerprint: &str) -> Result<AutomationPr
     )
 ))]
 pub fn marked_engine(dir: &Path) -> Option<String> {
-    let raw = fs::read(dir.join(MARKER_FILE)).ok()?;
-    if raw.len() > 4096 {
-        return None;
-    }
+    let raw = read_marker(dir)?;
     let marker: serde_json::Value = serde_json::from_slice(&raw).ok()?;
     if marker.get("schema").and_then(|v| v.as_str()) != Some(MARKER_SCHEMA) {
         return None;
@@ -123,8 +120,7 @@ pub fn marked_engine(dir: &Path) -> Option<String> {
 /// Adopt an existing directory only if it carries our marker for this
 /// engine. Anything else is refused, never repaired.
 pub fn adopt_profile(dir: &Path, engine_fingerprint: &str) -> Result<AutomationProfile, HostError> {
-    let raw = fs::read(dir.join(MARKER_FILE))
-        .map_err(|_| HostError::Unavailable(UnavailableReason::LaunchFailed))?;
+    let raw = read_marker(dir).ok_or(HostError::Unavailable(UnavailableReason::LaunchFailed))?;
     let marker: serde_json::Value = serde_json::from_slice(&raw)
         .map_err(|_| HostError::Unavailable(UnavailableReason::LaunchFailed))?;
     if marker.get("schema").and_then(|v| v.as_str()) != Some(MARKER_SCHEMA) {
@@ -144,6 +140,47 @@ pub fn adopt_profile(dir: &Path, engine_fingerprint: &str) -> Result<AutomationP
         dir: dir.to_path_buf(),
         identity: identity.to_owned(),
     })
+}
+
+/// The most bytes a profile marker may hold. Orcel's own marker is a small
+/// JSON object; anything larger is not Orcel's.
+const MARKER_MAX_BYTES: u64 = 4096;
+
+/// WPB-01b review: the bytes of `dir`'s marker file, read only from a
+/// regular file that is not a link or another reparse point, and never more
+/// than `MARKER_MAX_BYTES` (a larger file is not read to its end). Anything
+/// else is `None`, which callers treat as "not Orcel's marker".
+fn read_marker(dir: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let path = dir.join(MARKER_FILE);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() || is_reparse_point(&meta) {
+        return None;
+    }
+    let file = fs::File::open(&path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut raw = Vec::new();
+    file.take(MARKER_MAX_BYTES + 1).read_to_end(&mut raw).ok()?;
+    if raw.len() as u64 > MARKER_MAX_BYTES {
+        return None;
+    }
+    Some(raw)
+}
+
+/// Whether `meta` (from `symlink_metadata`) is a Windows reparse point.
+#[cfg(windows)]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Elsewhere a link is already not a regular file to `symlink_metadata`.
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
 }
 
 fn profile_identity(engine_fingerprint: &str, dir: &Path) -> String {
@@ -230,6 +267,62 @@ mod tests {
         assert_eq!(marked_engine(&data), None, "not Orcel's marker schema");
         fs::write(data.join(MARKER_FILE), b"not json").unwrap();
         assert_eq!(marked_engine(&data), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// WPB-01b review: a marker larger than `MARKER_MAX_BYTES` is not
+    /// Orcel's, even when it is otherwise a valid marker for the directory.
+    #[test]
+    fn wpb01b_an_oversized_marker_is_neither_read_nor_adopted() {
+        let root = temp_root("wpb01b-oversized");
+        let data = root.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let fingerprint = "Edge:C:/edge/msedge.exe";
+        mark_profile(&data, fingerprint).unwrap();
+        assert!(adopt_profile(&data, fingerprint).is_ok());
+        let marker_file = data.join(MARKER_FILE);
+        let mut marker: serde_json::Value =
+            serde_json::from_slice(&fs::read(&marker_file).unwrap()).unwrap();
+        marker["pad"] = serde_json::json!(" ".repeat(MARKER_MAX_BYTES as usize));
+        fs::write(&marker_file, serde_json::to_vec(&marker).unwrap()).unwrap();
+        assert!(fs::metadata(&marker_file).unwrap().len() > MARKER_MAX_BYTES);
+        assert_eq!(marked_engine(&data), None);
+        assert!(matches!(
+            adopt_profile(&data, fingerprint),
+            Err(HostError::Unavailable(UnavailableReason::LaunchFailed))
+        ));
+        // A marker that is not a regular file (here a directory) is neither.
+        fs::remove_file(&marker_file).unwrap();
+        fs::create_dir_all(&marker_file).unwrap();
+        assert_eq!(marked_engine(&data), None);
+        assert!(adopt_profile(&data, fingerprint).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// WPB-01b review: a marker that is a symbolic link is not followed,
+    /// even to a valid marker for the directory.
+    #[cfg(unix)]
+    #[test]
+    fn wpb01b_a_symlinked_marker_is_neither_read_nor_adopted() {
+        let root = temp_root("wpb01b-symlink");
+        let data = root.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let fingerprint = "Chromium:/opt/chrome/chrome";
+        mark_profile(&data, fingerprint).unwrap();
+        let marker_file = data.join(MARKER_FILE);
+        let elsewhere = root.join("marker-elsewhere.json");
+        fs::rename(&marker_file, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &marker_file).unwrap();
+        assert_eq!(marked_engine(&data), None);
+        assert!(matches!(
+            adopt_profile(&data, fingerprint),
+            Err(HostError::Unavailable(UnavailableReason::LaunchFailed))
+        ));
+        // The same marker as a regular file is Orcel's.
+        fs::remove_file(&marker_file).unwrap();
+        fs::rename(&elsewhere, &marker_file).unwrap();
+        assert_eq!(marked_engine(&data).as_deref(), Some(fingerprint));
+        assert!(adopt_profile(&data, fingerprint).is_ok());
         let _ = fs::remove_dir_all(&root);
     }
 

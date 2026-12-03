@@ -1010,33 +1010,42 @@ impl<W> BrokerSession<W> {
     /// the audit chain (`engine_selected`: the engine, its version, whether
     /// selection fell back and the engines passed over, never a path),
     /// once per change. `engine` is the worker's `engine_status`; `null`
-    /// (no lifetime yet) writes nothing.
+    /// (no lifetime yet) writes nothing. An engine is remembered as chained
+    /// only once the chain took it, so a write the chain refused is tried
+    /// again after the next action.
     pub(crate) fn note_engine(&mut self, engine: Value) {
         if engine.is_null() || engine == self.engine_chained {
             return;
         }
-        self.chain_session_event(json!({
+        let written = self.chain_session_event(json!({
             "source": SOURCE_SESSION,
             "event": "engine_selected",
             "session_id": self.id,
             "engine": engine,
         }));
-        self.engine_chained = engine;
+        if written {
+            self.engine_chained = engine;
+        }
     }
 
-    /// SG-000135 OB-05: the session's start or end, chained (best effort:
-    /// a chain that refuses it refuses the next action's intent anyway).
-    fn chain_session_event(&self, detail: Value) {
-        if let Some(chain) = &self.audit {
-            let _ = chain.append(orcel_audit::EventDraft {
-                principal_id: Some(self.client.clone()),
-                capability: Some("browser.session".to_owned()),
-                operation: detail["event"].as_str().map(str::to_owned),
-                ..orcel_audit::EventDraft::new(
-                    orcel_contracts::event::AuditEventKind::Dispatch,
-                    detail,
-                )
-            });
+    /// SG-000135 OB-05: a session event (its start or end, or WPB-01b its
+    /// engine), chained (best effort: a chain that refuses it refuses the
+    /// next action's intent anyway). Whether nothing is left to write: the
+    /// chain took the event, or no chain is configured.
+    fn chain_session_event(&self, detail: Value) -> bool {
+        match &self.audit {
+            Some(chain) => chain
+                .append(orcel_audit::EventDraft {
+                    principal_id: Some(self.client.clone()),
+                    capability: Some("browser.session".to_owned()),
+                    operation: detail["event"].as_str().map(str::to_owned),
+                    ..orcel_audit::EventDraft::new(
+                        orcel_contracts::event::AuditEventKind::Dispatch,
+                        detail,
+                    )
+                })
+                .is_ok(),
+            None => true,
         }
     }
 }
@@ -3229,6 +3238,53 @@ mod tests {
         assert!(!serde_json::to_string(&chained)
             .map_err(|e| e.to_string())?
             .contains(":\\"));
+        let report = crate::browser_receipts::verify_receipts(&chain_path, None, None, None)?;
+        assert!(!report.broken, "{}", report.value);
+        Ok(())
+    }
+
+    /// WPB-01b review: an engine whose `engine_selected` write the chain
+    /// refused is not remembered as chained, so it is written on the next
+    /// try once the chain takes writes again.
+    #[test]
+    fn wpb01b_a_refused_engine_write_is_retried() -> Result<(), String> {
+        let mut scene = Scene::new("wpb01b-engine-retry");
+        let (mut broker, chain_path, _store) = chained(&scene, INSTANCE, "engine-retry")?;
+        let id = scene
+            .create(&mut broker, "client-a", "1")
+            .map_err(|e| e.message)?;
+        let session = broker.session("client-a", &id).map_err(|e| e.message)?;
+        let edge = json!({
+            "engine": "edge",
+            "version": "157.0.4341.60",
+            "fell_back": false,
+            "passed_over": [],
+        });
+        // The chain stops taking writes (its holder refused this file).
+        let working = session.audit.clone();
+        std::fs::write(scene.root.join("elsewhere.jsonl"), "not a chain\n")
+            .map_err(|e| e.to_string())?;
+        session.audit = Some(std::sync::Arc::new(
+            orcel_audit::ChainWriter::open(
+                scene.root.join("elsewhere.jsonl"),
+                orcel_audit::ORCELD_LOG,
+            )
+            .map_err(|e| e.to_string())?,
+        ));
+        session.note_engine(edge.clone());
+        assert_eq!(session.engine_chained, Value::Null, "not taken, not kept");
+        // The chain takes writes again: the same engine is chained now.
+        session.audit = working;
+        session.note_engine(edge.clone());
+        assert_eq!(session.engine_chained, edge);
+        session.note_engine(edge.clone());
+        let chained: Vec<Value> = events(&chain_path)?
+            .into_iter()
+            .map(|event| event.detail)
+            .filter(|detail| detail["event"] == "engine_selected")
+            .collect();
+        assert_eq!(chained.len(), 1, "{chained:?}");
+        assert_eq!(chained[0]["engine"], edge);
         let report = crate::browser_receipts::verify_receipts(&chain_path, None, None, None)?;
         assert!(!report.broken, "{}", report.value);
         Ok(())

@@ -220,8 +220,14 @@ impl Engine {
     /// engine does for any profile) keeps the profile usable; another
     /// engine, or the same family at another path, is still refused.
     pub fn profile_family(&self) -> String {
-        format!("{:?}:{}", self.kind, self.path.to_string_lossy())
+        profile_family_of(self.kind, &self.path)
     }
+}
+
+/// [`Engine::profile_family`] for an engine kind at `path`, also for a
+/// candidate whose verification did not finish.
+fn profile_family_of(kind: EngineKind, path: &Path) -> String {
+    format!("{:?}:{}", kind, path.to_string_lossy())
 }
 
 /// Where to look. Production scans isolated extra roots (none) plus the
@@ -391,7 +397,9 @@ pub fn select_worker_engine(search: &SearchConfig) -> Result<EngineChoice, HostE
 /// location. With no usable engine of that family, the first qualified
 /// engine is chosen as without a profile (the same location rule applies
 /// to it), and the profile check refuses it as before (a profile is never
-/// re-marked for another engine).
+/// re-marked for another engine). When the profile's own engine is
+/// installed but verifying it ran out of time, the answer is
+/// `VerificationTimedOut` (#503), not another engine.
 pub fn select_worker_engine_for(
     search: &SearchConfig,
     profile_family: Option<&str>,
@@ -429,6 +437,8 @@ fn first_qualified_for(
     // profile's, with what was passed over before it: the choice if no
     // engine of the profile's family is usable.
     let mut other_family: Option<EngineChoice> = None;
+    // Whether verifying the profile's own engine ran out of time.
+    let mut profile_timed_out = false;
     for path in candidates {
         match verify(&path) {
             // A fallback: only to an engine in a protected location.
@@ -462,6 +472,10 @@ fn first_qualified_for(
                 // the file name before anything that can time out, so a
                 // candidate that timed out always has one.
                 if let Some(kind) = candidate_kind(&path) {
+                    if profile_family.is_some_and(|family| profile_family_of(kind, &path) == family)
+                    {
+                        profile_timed_out = true;
+                    }
                     if passed_over.len() < MAX_PASSED_OVER {
                         passed_over.push(PassedOver {
                             engine: kind.as_str().to_owned(),
@@ -474,6 +488,14 @@ fn first_qualified_for(
             Err(HostError::Unavailable(_)) => continue,
             Err(other) => return Err(other),
         }
+    }
+    // WPB-01b review: the profile's own engine is installed but verifying it
+    // ran out of time. That is the answer (#503: it might have been usable),
+    // never another engine the profile check would refuse as a mismatch.
+    if profile_timed_out {
+        return Err(HostError::Unavailable(
+            UnavailableReason::VerificationTimedOut,
+        ));
     }
     if let Some(choice) = other_family {
         return Ok(choice);
@@ -2204,6 +2226,52 @@ mod tests {
             serde_json::to_value(PassOverReason::ProfileEngine).expect("serializes"),
             serde_json::json!("profile_engine")
         );
+    }
+
+    /// WPB-01b review: when the profile's own engine timed out being
+    /// verified, the timeout is the answer, never another engine that the
+    /// profile check would refuse as a mismatch.
+    #[test]
+    fn wpb01b_a_timed_out_profile_engine_is_reported_as_a_timeout() {
+        let select_for = |names: &[&str], family: &str| {
+            first_qualified_for(
+                paths_of(names),
+                stand_in_verify,
+                stand_in_protected,
+                Some(family),
+            )
+        };
+        // Another family's qualified engine comes first: not the substitute.
+        assert_eq!(
+            unavailable_reason(select_for(
+                &["edge-157.0.4341.60", "timeout/chrome.exe"],
+                "Chromium:timeout/chrome.exe",
+            )),
+            Some(UnavailableReason::VerificationTimedOut)
+        );
+        // In either order.
+        assert_eq!(
+            unavailable_reason(select_for(
+                &["timeout/chrome.exe", "edge-157.0.4341.60"],
+                "Chromium:timeout/chrome.exe",
+            )),
+            Some(UnavailableReason::VerificationTimedOut)
+        );
+        // A timeout of another engine leaves the substitute as before (the
+        // profile check then refuses it as a mismatch).
+        let choice = select_for(
+            &["edge-157.0.4341.60", "timeout/msedge.exe"],
+            "Chromium:elsewhere/chrome.exe",
+        )
+        .expect("the substitute Edge");
+        assert_eq!(choice.report.engine, "edge");
+        assert!(!choice.engine.fallback);
+        // Same file name, another installation: not the profile's engine.
+        assert!(select_for(
+            &["edge-157.0.4341.60", "timeout/chrome.exe"],
+            "Chromium:other/chrome.exe",
+        )
+        .is_ok());
     }
 
     /// WPB-01b with WPB-01a: a profile's preference is a fallback like any
