@@ -3194,7 +3194,12 @@ mod tests {
             "engine": "chromium",
             "version": "158.0.8127.89",
             "fell_back": true,
-            "passed_over": [{"engine": "edge", "version": "158.0.4400.10", "reason": "not_qualified"}],
+            // A fallback past an unqualified engine and an engine outside a
+            // protected location (WPB-01a) is chained as the host reported it.
+            "passed_over": [
+                {"engine": "edge", "version": "158.0.4400.10", "reason": "not_qualified"},
+                {"engine": "chromium", "version": "158.0.8127.90", "reason": "not_protected"},
+            ],
         });
         let edge = json!({
             "engine": "edge",

@@ -20,6 +20,10 @@ use std::time::Instant;
 #[path = "discovery_macos.rs"]
 mod macos;
 
+#[cfg(windows)]
+#[path = "discovery_protected_windows.rs"]
+mod protected_windows;
+
 /// Supported engine kinds. Anything else is unsupported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineKind {
@@ -99,6 +103,10 @@ pub struct Engine {
     kind: EngineKind,
     version: String,
     publisher_verified: bool,
+    /// WPB-01a: selection fell back past another verified engine to choose
+    /// this one, so it must also stand in a protected location
+    /// (`protected_location`), checked again by `reverify` before launch.
+    fallback: bool,
     /// A unit-test stand-in, which `reverify` does not re-read.
     #[cfg(test)]
     stand_in: bool,
@@ -127,14 +135,32 @@ impl Engine {
     /// Windows, the bundle's code signature on macOS), and
     /// require the same kind and version. An engine updated or replaced in
     /// place since discovery is refused, so the window and the signature
-    /// are checked against the file that is about to run.
+    /// are checked against the file that is about to run. An engine chosen
+    /// by falling back (WPB-01a) must also still stand in a protected
+    /// location (`protected_location`).
     pub fn reverify(&self) -> Result<(), HostError> {
         #[cfg(test)]
         if self.stand_in {
             return Ok(());
         }
         let fresh = verify_candidate(&self.path)?;
+        self.matches_fresh(&fresh, protected_location)
+    }
+
+    /// `reverify`'s judgement of a fresh verification of the same file: the
+    /// same kind and version and, for an engine chosen by falling back
+    /// (WPB-01a), still in a protected location (`protected`).
+    fn matches_fresh(
+        &self,
+        fresh: &Engine,
+        protected: impl Fn(&Engine) -> bool,
+    ) -> Result<(), HostError> {
         if fresh.kind != self.kind || fresh.version != self.version {
+            return Err(HostError::Unavailable(UnavailableReason::UnsupportedEngine));
+        }
+        // WPB-01a: an engine chosen by falling back must still stand in a
+        // protected location now, just before it runs.
+        if self.fallback && !protected(fresh) {
             return Err(HostError::Unavailable(UnavailableReason::UnsupportedEngine));
         }
         Ok(())
@@ -173,6 +199,7 @@ impl Engine {
             kind,
             version: version.into(),
             publisher_verified: false,
+            fallback: false,
             stand_in: true,
         }
     }
@@ -260,9 +287,13 @@ pub enum PassOverReason {
     /// The live worker is not qualified on this engine's kind and major
     /// (A10, `QUALIFIED_WORKER_ENGINES`).
     NotQualified,
+    /// The worker is qualified on this engine, but it came after an engine
+    /// that was passed over and it does not stand in a protected location,
+    /// which a fallback requires (`protected_location`).
+    NotProtected,
     /// WPB-01b: the session's persistent profile was made with another
-    /// engine (family and path), and a qualified engine of that family is
-    /// installed, so this one was not used.
+    /// engine (family and path), so this one was not used while a usable
+    /// engine of the profile's own might follow.
     ProfileEngine,
     /// WPB-01b: verifying this engine ran out of time (#503), so it was
     /// skipped; it might have been usable. Its version is not known.
@@ -315,14 +346,29 @@ pub struct EngineChoice {
 /// qualified on is passed over and named in the report, so one installed
 /// browser that updated past the qualified majors no longer stops a session
 /// while another qualified browser is installed. When the first verified
-/// engine is qualified, the choice is the engine `discover_engine` returns.
+/// engine is qualified, the choice is the engine `discover_engine` returns,
+/// wherever it is installed, exactly as before.
+///
+/// A fallback is narrower than that first choice. Once an engine has been
+/// passed over, for any reason (not qualified, not protected, made for
+/// another profile's engine, or a verification that timed out), a later
+/// engine is chosen only when it also stands in a
+/// protected location (`protected_location`: on Windows below Program Files
+/// with an administrators-only owner and permissions on the file and every
+/// folder above it; on Linux the vendor package's root-owned tree that
+/// publisher verification already requires; never on macOS). A qualified
+/// engine elsewhere is passed over as `NotProtected`; the launch re-checks
+/// the location of a fallback engine just before it runs (`reverify`). An
+/// engine is marked as a fallback exactly when its report names an engine
+/// passed over, so the report (and the session's audit chain) says
+/// truthfully which choices were held to the protected-location rule.
 ///
 /// Nothing is widened: the launch still re-verifies the chosen engine and
 /// refuses one the worker is not qualified on (A10), and a candidate that
 /// fails verification is never chosen. With no qualified engine the answer
 /// is typed: a verification that ran out of time first (#503: it might have
 /// been usable), then `UnsupportedEngine` when an engine verified but is not
-/// qualified, else `NoEngine`.
+/// qualified (or not protected, after a fallback), else `NoEngine`.
 ///
 /// The idea of naming the engine that ran is agent-browser's
 /// (`cli/src/native/actions.rs`, the session's `engine` field, Apache-2.0,
@@ -337,80 +383,80 @@ pub fn select_worker_engine(search: &SearchConfig) -> Result<EngineChoice, HostE
 /// ([`Engine::profile_family`]): a qualified engine of that family wins
 /// over an earlier qualified engine of another one, which is passed over
 /// with [`PassOverReason::ProfileEngine`], so the profile keeps the engine
-/// it was made with. With no qualified engine of that family, the first
-/// qualified engine is chosen as without a profile, and the profile check
-/// refuses it as before (a profile is never re-marked for another engine).
+/// it was made with. Passing an engine over for the profile starts a
+/// fallback like any other (WPB-01a): the profile's engine is then chosen
+/// only in a protected location, is marked as a fallback and has its
+/// location re-checked by `reverify` before launch, so a profile marker
+/// never steers selection past an engine to one outside a protected
+/// location. With no usable engine of that family, the first qualified
+/// engine is chosen as without a profile (the same location rule applies
+/// to it), and the profile check refuses it as before (a profile is never
+/// re-marked for another engine).
 pub fn select_worker_engine_for(
     search: &SearchConfig,
     profile_family: Option<&str>,
 ) -> Result<EngineChoice, HostError> {
-    first_qualified_for(candidates(search), verify_candidate, profile_family)
+    first_qualified_for(
+        candidates(search),
+        verify_candidate,
+        protected_location,
+        profile_family,
+    )
 }
 
 #[cfg(test)]
 fn first_qualified(
     candidates: Vec<PathBuf>,
     verify: impl Fn(&Path) -> Result<Engine, HostError>,
+    protected: impl Fn(&Engine) -> bool,
 ) -> Result<EngineChoice, HostError> {
-    first_qualified_for(candidates, verify, None)
-}
-
-fn passed(engine: &Engine, reason: PassOverReason) -> PassedOver {
-    PassedOver {
-        engine: engine.kind.as_str().to_owned(),
-        version: Some(engine.version.clone()),
-        reason,
-    }
+    first_qualified_for(candidates, verify, protected, None)
 }
 
 fn first_qualified_for(
     candidates: Vec<PathBuf>,
     verify: impl Fn(&Path) -> Result<Engine, HostError>,
+    protected: impl Fn(&Engine) -> bool,
     profile_family: Option<&str>,
 ) -> Result<EngineChoice, HostError> {
     let mut timed_out = false;
     let mut unqualified = false;
+    // Whether any installed engine has been passed over (for any reason): a
+    // later choice is then a fallback, held to the protected-location rule.
+    let mut fell_back = false;
     let mut passed_over = Vec::new();
-    // The first qualified engine of another family than the profile's, with
-    // what was passed over before it: the choice if no engine of the
-    // profile's family qualifies.
+    // The first usable qualified engine of another family than the
+    // profile's, with what was passed over before it: the choice if no
+    // engine of the profile's family is usable.
     let mut other_family: Option<EngineChoice> = None;
     for path in candidates {
         match verify(&path) {
-            Ok(engine)
-                if engine.worker_qualified()
-                    && profile_family.is_some_and(|family| engine.profile_family() != family) =>
-            {
-                if other_family.is_none() {
-                    other_family = Some(EngineChoice {
-                        report: EngineReport {
-                            engine: engine.kind.as_str().to_owned(),
-                            version: engine.version.clone(),
-                            passed_over: passed_over.clone(),
-                        },
-                        engine: engine.clone(),
-                    });
-                }
-                if passed_over.len() < MAX_PASSED_OVER {
-                    passed_over.push(passed(&engine, PassOverReason::ProfileEngine));
-                }
+            // A fallback: only to an engine in a protected location.
+            Ok(engine) if engine.worker_qualified() && fell_back && !protected(&engine) => {
+                pass_over(&mut passed_over, &engine, PassOverReason::NotProtected);
             }
-            Ok(engine) if engine.worker_qualified() => {
-                let report = EngineReport {
-                    engine: engine.kind.as_str().to_owned(),
-                    version: engine.version.clone(),
-                    passed_over,
-                };
-                return Ok(EngineChoice { engine, report });
+            Ok(mut engine) if engine.worker_qualified() => {
+                // Before any engine is passed over this is the first verified
+                // engine, as `discover_engine` chooses it, wherever it is.
+                engine.fallback = fell_back;
+                if profile_family.is_some_and(|family| engine.profile_family() != family) {
+                    if other_family.is_none() {
+                        other_family = Some(chosen(engine.clone(), passed_over.clone()));
+                    }
+                    pass_over(&mut passed_over, &engine, PassOverReason::ProfileEngine);
+                    fell_back = true;
+                    continue;
+                }
+                return Ok(chosen(engine, passed_over));
             }
             Ok(engine) => {
                 unqualified = true;
-                if passed_over.len() < MAX_PASSED_OVER {
-                    passed_over.push(passed(&engine, PassOverReason::NotQualified));
-                }
+                fell_back = true;
+                pass_over(&mut passed_over, &engine, PassOverReason::NotQualified);
             }
             Err(HostError::Unavailable(UnavailableReason::VerificationTimedOut)) => {
                 timed_out = true;
+                fell_back = true;
                 // WPB-01b: a skip that may have passed over a usable engine
                 // is reported too (C-08). Verification names the kind from
                 // the file name before anything that can time out, so a
@@ -439,6 +485,189 @@ fn first_qualified_for(
     } else {
         UnavailableReason::NoEngine
     }))
+}
+
+/// Names `engine` in the report, up to `MAX_PASSED_OVER`.
+fn pass_over(passed_over: &mut Vec<PassedOver>, engine: &Engine, reason: PassOverReason) {
+    if passed_over.len() < MAX_PASSED_OVER {
+        passed_over.push(PassedOver {
+            engine: engine.kind.as_str().to_owned(),
+            version: Some(engine.version.clone()),
+            reason,
+        });
+    }
+}
+
+fn chosen(engine: Engine, passed_over: Vec<PassedOver>) -> EngineChoice {
+    let report = EngineReport {
+        engine: engine.kind.as_str().to_owned(),
+        version: engine.version.clone(),
+        passed_over,
+    };
+    EngineChoice { engine, report }
+}
+
+/// WPB-01a: whether `engine` stands in a location only the machine's
+/// administrators can change, the rule an engine chosen by falling back
+/// must meet (docs/canonical/UNIVERSAL_AI_ACCESS_PLAN.md, the executable
+/// registry's protected-path and ACL rule). Re-checked by `reverify` just
+/// before launch.
+///
+/// - Windows: below Program Files or Program Files (x86), resolved as known
+///   folders (never from the environment). The engine file, its main
+///   library in the folder named for its version (`engine_library`), and
+///   every folder above them are owned by SYSTEM, Administrators or
+///   TrustedInstaller, and nobody else may change them: no write right at
+///   all on the files and on every folder up to and including the
+///   Program Files root, and no right that deletes, renames or re-points an
+///   entry above it (`folder_forbidden_rights`, `protected_windows`). A path
+///   that is not valid Unicode is never protected.
+/// - Linux: publisher verification passed, which requires the vendor
+///   package and a root-owned install tree that neither group nor others
+///   can write (`install_tree_trusted`).
+/// - macOS: never. Bundles in /Applications and ~/Applications can be
+///   replaced without elevation, so there is no fallback there.
+#[cfg(windows)]
+fn protected_location(engine: &Engine) -> bool {
+    let Some(text) = engine.path.to_str() else {
+        return false;
+    };
+    let Some(library) = engine_library(&engine.path, engine.kind, &engine.version) else {
+        return false;
+    };
+    protected_windows::protected_roots().iter().any(|root| {
+        root.to_str()
+            .is_some_and(|root_text| windows_path_below(text, root_text))
+            && protected_windows::location_admin_only(&engine.path, root)
+            && protected_windows::location_admin_only(&library, root)
+    })
+}
+
+/// The engine's main library, which the executable loads from the folder
+/// beside it named for its version: `<version>\msedge.dll` for Edge,
+/// `<version>\chrome.dll` for Chrome and Chromium. `None` for a version that
+/// is not dotted digits (no empty part).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn engine_library(engine: &Path, kind: EngineKind, version: &str) -> Option<PathBuf> {
+    let dotted = version
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    if !dotted {
+        return None;
+    }
+    let name = match kind {
+        EngineKind::Edge => "msedge.dll",
+        EngineKind::Chromium => "chrome.dll",
+    };
+    Some(engine.parent()?.join(version).join(name))
+}
+
+/// As the Windows rule, for Linux: see above.
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn protected_location(engine: &Engine) -> bool {
+    engine.publisher_verified
+}
+
+/// As the Windows rule, for macOS: see above.
+#[cfg(target_os = "macos")]
+fn protected_location(_engine: &Engine) -> bool {
+    false
+}
+
+/// Whether `path` is strictly below `root`, compared as Windows compares
+/// paths (case-insensitively, `/` and `\` alike). A path that is not on a
+/// drive letter, or that has an empty, `.` or `..` component or a stream
+/// name, never is.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_path_below(path: &str, root: &str) -> bool {
+    let (path, root) = (windows_normal(path), windows_normal(root));
+    let root = root.trim_end_matches('\\');
+    let bytes = path.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || &bytes[1..3] != b":\\" {
+        return false;
+    }
+    if path[2..].contains(':')
+        || path[3..]
+            .split('\\')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return false;
+    }
+    root.len() >= 3
+        && path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.len() > 1 && rest.starts_with('\\'))
+}
+
+/// A Windows path as Windows compares it: lower case, `/` as `\`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_normal(text: &str) -> String {
+    text.replace('/', "\\").to_lowercase()
+}
+
+/// The rights nobody but SYSTEM, Administrators or TrustedInstaller may
+/// hold on `folder`, a folder above a protected engine below `root`: every
+/// write right on each folder from the engine's own up to and including
+/// `root` (nobody else may add a file or folder there), and above `root`
+/// only the rights that delete, rename or re-point an entry (a volume root
+/// lets users create folders, which cannot change an existing path).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn folder_forbidden_rights(folder: &str, root: &str) -> u32 {
+    let trimmed = |text: &str| windows_normal(text).trim_end_matches('\\').to_owned();
+    let is_root = !trimmed(root).is_empty() && trimmed(folder) == trimmed(root);
+    if is_root || windows_path_below(folder, root) {
+        CONTENT_CHANGE_RIGHTS
+    } else {
+        ENTRY_CHANGE_RIGHTS
+    }
+}
+
+/// SYSTEM, Administrators and TrustedInstaller: the accounts that may own
+/// and change a protected engine location.
+#[cfg_attr(not(windows), allow(dead_code))]
+const PRIVILEGED_SIDS: [&str; 3] = [
+    "S-1-5-18",
+    "S-1-5-32-544",
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+];
+/// `OWNER RIGHTS`: what the (separately checked) owner holds.
+#[cfg_attr(not(windows), allow(dead_code))]
+const OWNER_RIGHTS_SID: &str = "S-1-3-4";
+
+/// On a folder above the engine: delete or rename an entry, delete or rename
+/// the folder, change its permissions or owner (creating a new entry cannot
+/// change an existing path).
+#[cfg_attr(not(windows), allow(dead_code))]
+const ENTRY_CHANGE_RIGHTS: u32 = 0x0000_0040 // FILE_DELETE_CHILD
+    | 0x0001_0000 // DELETE
+    | 0x0004_0000 // WRITE_DAC
+    | 0x0008_0000 // WRITE_OWNER
+    | 0x1000_0000 // GENERIC_ALL
+    | 0x4000_0000; // GENERIC_WRITE
+/// On the engine file itself, and on each folder from the engine's own up
+/// to the protected root: every right that changes it or adds to it.
+#[cfg_attr(not(windows), allow(dead_code))]
+const CONTENT_CHANGE_RIGHTS: u32 = ENTRY_CHANGE_RIGHTS
+    | 0x0000_0002 // FILE_WRITE_DATA
+    | 0x0000_0004 // FILE_APPEND_DATA
+    | 0x0000_0010 // FILE_WRITE_EA
+    | 0x0000_0100; // FILE_WRITE_ATTRIBUTES
+
+/// Whether anyone but SYSTEM, Administrators or TrustedInstaller can change
+/// an object: its owner is someone else, or an effective allow ACE grants
+/// another SID any of `forbidden` (the rule of `orcel-authority`'s
+/// `rights_problems`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn rights_allow_change(owner: &str, effective_aces: &[(String, u32)], forbidden: u32) -> bool {
+    let privileged = |sid: &str| {
+        PRIVILEGED_SIDS
+            .iter()
+            .any(|ok| ok.eq_ignore_ascii_case(sid))
+    };
+    !privileged(owner)
+        || effective_aces.iter().any(|(sid, mask)| {
+            !privileged(sid) && !sid.eq_ignore_ascii_case(OWNER_RIGHTS_SID) && mask & forbidden != 0
+        })
 }
 
 /// The first candidate that verifies. A candidate refused as unavailable is
@@ -515,6 +744,7 @@ fn verify_candidate(path: &Path) -> Result<Engine, HostError> {
         kind,
         version,
         publisher_verified,
+        fallback: false,
         #[cfg(test)]
         stand_in: false,
     })
@@ -678,7 +908,10 @@ fn platform_candidates() -> Vec<PathBuf> {
         out.push(Path::new(&program_files_x86).join("Google/Chrome/Application/chrome.exe"));
     }
     out.sort();
-    out.dedup();
+    // One file spelled twice (Windows paths ignore case, and `/` is `\`) is
+    // one candidate; the first spelling in that order is kept.
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|path| seen.insert(path.to_string_lossy().replace('/', "\\").to_lowercase()));
     out
 }
 
@@ -1750,14 +1983,16 @@ mod tests {
     /// WPB-01a: a deterministic stand-in for verification, by path name:
     /// `edge-<version>` and `chrome-<version>` verify as that kind and
     /// version; `timeout/<engine file>` (such as `timeout/msedge.exe`) and
-    /// `io` fail as named; anything else is refused.
+    /// `io` fail as named; anything else is refused. A `user:` prefix marks
+    /// an engine outside a protected location (`stand_in_protected`).
     fn stand_in_verify(path: &Path) -> Result<Engine, HostError> {
-        let name = path.to_string_lossy().into_owned();
+        let full = path.to_string_lossy().into_owned();
+        let name = full.strip_prefix(USER_WRITABLE).unwrap_or(&full);
         let (kind, version) = match name.split_once('-') {
             Some(("edge", version)) => (EngineKind::Edge, version),
             Some(("chrome", version)) => (EngineKind::Chromium, version),
             _ => {
-                return Err(match name.as_str() {
+                return Err(match name {
                     _ if name.starts_with("timeout/") => {
                         HostError::Unavailable(UnavailableReason::VerificationTimedOut)
                     }
@@ -1769,12 +2004,18 @@ mod tests {
         Ok(Engine::for_tests_at(path.to_path_buf(), kind, version))
     }
 
+    const USER_WRITABLE: &str = "user:";
+
+    fn stand_in_protected(engine: &Engine) -> bool {
+        !engine.path.to_string_lossy().starts_with(USER_WRITABLE)
+    }
+
     fn paths_of(names: &[&str]) -> Vec<PathBuf> {
         names.iter().map(PathBuf::from).collect()
     }
 
     fn select(names: &[&str]) -> Result<EngineChoice, HostError> {
-        first_qualified(paths_of(names), stand_in_verify)
+        first_qualified(paths_of(names), stand_in_verify, stand_in_protected)
     }
 
     fn unavailable_reason(result: Result<EngineChoice, HostError>) -> Option<UnavailableReason> {
@@ -1798,6 +2039,7 @@ mod tests {
             }
         );
         assert!(!choice.report.fell_back());
+        assert!(!choice.engine.fallback);
         // The engine `discover_engine` returns for the same candidates.
         let discovered =
             first_verified(paths_of(&names), stand_in_verify).expect("the first verified engine");
@@ -1816,6 +2058,8 @@ mod tests {
         assert_eq!(choice.engine.path, PathBuf::from(names[1]));
         assert!(choice.engine.worker_qualified());
         assert!(choice.report.fell_back());
+        // Chosen by falling back: its location is re-checked before launch.
+        assert!(choice.engine.fallback);
         assert_eq!(
             choice.report,
             EngineReport {
@@ -1842,6 +2086,9 @@ mod tests {
             select(&["timeout/chrome.exe", "edge-156.0.4314.42"]).expect("the qualified Edge");
         assert_eq!(choice.report.engine, "edge");
         assert!(choice.report.fell_back());
+        // A skip is a fallback like any other: the engine chosen after it is
+        // held to the protected-location rule and re-checked before launch.
+        assert!(choice.engine.fallback);
         assert_eq!(
             choice.report.passed_over,
             vec![PassedOver {
@@ -1896,12 +2143,20 @@ mod tests {
     fn wpb01b_a_persistent_profile_prefers_the_engine_it_was_made_with() {
         let names = ["edge-157.0.4341.60", "chrome-158.0.8127.89"];
         let select_for = |family: Option<&'static str>| {
-            first_qualified_for(paths_of(&names), stand_in_verify, family)
+            first_qualified_for(
+                paths_of(&names),
+                stand_in_verify,
+                stand_in_protected,
+                family,
+            )
         };
         // Made with Chrome: Chrome is chosen, and the earlier qualified Edge
         // is named as passed over for the profile.
         let choice = select_for(Some("Chromium:chrome-158.0.8127.89")).expect("Chrome");
         assert_eq!(choice.engine.path, PathBuf::from(names[1]));
+        // Chosen past another engine: a fallback (WPB-01a), so its location
+        // is re-checked before launch.
+        assert!(choice.engine.fallback);
         assert_eq!(
             choice.report.passed_over,
             vec![PassedOver {
@@ -1916,6 +2171,7 @@ mod tests {
             let choice = select_for(family).expect("Edge");
             assert_eq!(choice.engine.path, PathBuf::from(names[0]));
             assert!(!choice.report.fell_back());
+            assert!(!choice.engine.fallback);
         }
         // Made with an engine that is gone or no longer qualified: the first
         // qualified engine, exactly as without a profile (the profile check
@@ -1923,19 +2179,23 @@ mod tests {
         let choice = select_for(Some("Chromium:elsewhere/chrome")).expect("first qualified");
         assert_eq!(choice.engine.path, PathBuf::from(names[0]));
         assert!(!choice.report.fell_back());
+        assert!(!choice.engine.fallback);
         let gone = first_qualified_for(
             paths_of(&["edge-157.0.4341.60", "chrome-159.0.1.2"]),
             stand_in_verify,
+            stand_in_protected,
             Some("Chromium:chrome-159.0.1.2"),
         )
         .expect("the qualified Edge");
         assert_eq!(gone.report.engine, "edge");
         assert!(!gone.report.fell_back());
+        assert!(!gone.engine.fallback);
         // With no qualified engine at all, the refusal is unchanged.
         assert_eq!(
             unavailable_reason(first_qualified_for(
                 paths_of(&["edge-158.0.1.2"]),
                 stand_in_verify,
+                stand_in_protected,
                 Some("Edge:edge-158.0.1.2"),
             )),
             Some(UnavailableReason::UnsupportedEngine)
@@ -1946,12 +2206,107 @@ mod tests {
         );
     }
 
+    /// WPB-01b with WPB-01a: a profile's preference is a fallback like any
+    /// other. It never steers selection past an engine to one outside a
+    /// protected location, the engine it reaches is re-checked before
+    /// launch, and the report says what was passed over and why.
+    #[test]
+    fn wpb01b_a_profile_engine_is_held_to_the_fallback_location_rule() {
+        let select_for = |names: &[&str], family: &str| {
+            first_qualified_for(
+                paths_of(names),
+                stand_in_verify,
+                stand_in_protected,
+                Some(family),
+            )
+        };
+        // The profile's engine comes after another qualified engine and is
+        // outside a protected location: not chosen. The first qualified
+        // engine is, as without a profile (the profile check then refuses
+        // it as a mismatch), and it is no fallback.
+        let names = ["edge-157.0.4341.60", "user:chrome-158.0.8127.89"];
+        let choice =
+            select_for(&names, "Chromium:user:chrome-158.0.8127.89").expect("the first qualified");
+        assert_eq!(choice.engine.path, PathBuf::from(names[0]));
+        assert!(!choice.engine.fallback);
+        assert!(!choice.report.fell_back());
+        // The profile's engine first, nothing passed over: chosen wherever
+        // it is, exactly as before.
+        let names = ["user:chrome-158.0.8127.89", "edge-157.0.4341.60"];
+        let choice = select_for(&names, "Chromium:user:chrome-158.0.8127.89").expect("Chrome");
+        assert_eq!(choice.engine.path, PathBuf::from(names[0]));
+        assert!(!choice.engine.fallback);
+        // Past an unqualified and an unprotected engine to the profile's
+        // protected one: a fallback, reported in full.
+        let names = [
+            "edge-158.0.4400.10",
+            "user:chrome-158.0.8127.89",
+            "chrome-157.0.8103.79",
+        ];
+        let choice = select_for(&names, "Chromium:chrome-157.0.8103.79").expect("Chrome 157");
+        assert_eq!(choice.engine.path, PathBuf::from(names[2]));
+        assert!(choice.engine.fallback);
+        assert_eq!(
+            choice.report.passed_over,
+            vec![
+                PassedOver {
+                    engine: "edge".into(),
+                    version: Some("158.0.4400.10".into()),
+                    reason: PassOverReason::NotQualified,
+                },
+                PassedOver {
+                    engine: "chromium".into(),
+                    version: Some("158.0.8127.89".into()),
+                    reason: PassOverReason::NotProtected,
+                },
+            ]
+        );
+        // Its location is re-checked just before launch.
+        let fresh = Engine::for_tests_at(
+            PathBuf::from(names[2]),
+            EngineKind::Chromium,
+            "157.0.8103.79",
+        );
+        assert!(choice.engine.matches_fresh(&fresh, |_| true).is_ok());
+        assert!(matches!(
+            choice.engine.matches_fresh(&fresh, |_| false),
+            Err(HostError::Unavailable(UnavailableReason::UnsupportedEngine))
+        ));
+        // The engine chosen when the profile's own is not usable is held to
+        // the same rule: after a fallback, an unprotected one is not chosen.
+        assert_eq!(
+            unavailable_reason(select_for(
+                &["edge-158.0.4400.10", "user:chrome-158.0.8127.89"],
+                "Edge:elsewhere/msedge.exe",
+            )),
+            Some(UnavailableReason::UnsupportedEngine)
+        );
+        // After a skipped verification, the profile's unprotected engine is
+        // not chosen either, and the timeout is the answer (#503).
+        assert_eq!(
+            unavailable_reason(select_for(
+                &["timeout/msedge.exe", "user:chrome-158.0.8127.89"],
+                "Chromium:user:chrome-158.0.8127.89",
+            )),
+            Some(UnavailableReason::VerificationTimedOut)
+        );
+        // An unprotected engine after a skip is refused with no profile too.
+        assert_eq!(
+            unavailable_reason(select(&["timeout/msedge.exe", "user:chrome-158.0.8127.89"])),
+            Some(UnavailableReason::VerificationTimedOut)
+        );
+    }
+
     #[test]
     fn wpb01a_the_report_is_bounded_and_names_no_path() {
         let mut names: Vec<String> = (0..12).map(|n| format!("edge-158.0.{n}.1")).collect();
         names.push("chrome-158.0.8127.89".into());
-        let choice = first_qualified(names.iter().map(PathBuf::from).collect(), stand_in_verify)
-            .expect("the qualified Chrome");
+        let choice = first_qualified(
+            names.iter().map(PathBuf::from).collect(),
+            stand_in_verify,
+            stand_in_protected,
+        )
+        .expect("the qualified Chrome");
         assert_eq!(choice.report.passed_over.len(), MAX_PASSED_OVER);
         assert_eq!(
             choice.report.passed_over[0].version.as_deref(),
@@ -1973,5 +2328,313 @@ mod tests {
             serde_json::from_value::<EngineReport>(wire).expect("round trip"),
             choice.report
         );
+    }
+
+    #[test]
+    fn wpb01a_a_fallback_is_only_to_an_engine_in_a_protected_location() {
+        // A qualified engine outside a protected location, after an engine
+        // that was passed over: not chosen, and the refusal is typed.
+        assert_eq!(
+            unavailable_reason(select(&["edge-158.0.4400.10", "user:chrome-158.0.8127.89"])),
+            Some(UnavailableReason::UnsupportedEngine)
+        );
+        // Whichever kind is first.
+        assert_eq!(
+            unavailable_reason(select(&["chrome-159.0.1.2", "user:edge-157.0.4341.60"])),
+            Some(UnavailableReason::UnsupportedEngine)
+        );
+        // An unqualified engine outside a protected location also starts a
+        // fallback, which still reaches a protected engine.
+        let choice = select(&["user:edge-158.0.4400.10", "chrome-158.0.8127.89"])
+            .expect("the protected Chrome");
+        assert_eq!(choice.report.engine, "chromium");
+        assert!(choice.engine.fallback);
+    }
+
+    #[test]
+    fn wpb01a_the_first_verified_engine_is_chosen_wherever_it_is_as_before() {
+        // No engine passed over: the first verified engine, as
+        // `discover_engine` chooses it, whatever its location.
+        let names = ["user:chrome-158.0.8127.89", "edge-157.0.4341.60"];
+        let choice = select(&names).expect("the first verified engine");
+        assert_eq!(choice.engine.path, PathBuf::from(names[0]));
+        assert!(!choice.engine.fallback);
+        assert!(!choice.report.fell_back());
+        let discovered =
+            first_verified(paths_of(&names), stand_in_verify).expect("the first verified engine");
+        assert_eq!(discovered.path, choice.engine.path);
+    }
+
+    #[test]
+    fn wpb01a_an_unprotected_engine_passed_over_is_reported_truthfully() {
+        let choice = select(&[
+            "edge-158.0.4400.10",
+            "user:chrome-158.0.8127.89",
+            "chrome-157.0.8103.79",
+        ])
+        .expect("the protected Chrome");
+        assert_eq!(
+            choice.report,
+            EngineReport {
+                engine: "chromium".into(),
+                version: "157.0.8103.79".into(),
+                passed_over: vec![
+                    PassedOver {
+                        engine: "edge".into(),
+                        version: Some("158.0.4400.10".into()),
+                        reason: PassOverReason::NotQualified,
+                    },
+                    PassedOver {
+                        engine: "chromium".into(),
+                        version: Some("158.0.8127.89".into()),
+                        reason: PassOverReason::NotProtected,
+                    },
+                ],
+            }
+        );
+        let wire = serde_json::to_value(&choice.report).expect("serializes");
+        assert_eq!(wire["passed_over"][1]["reason"], "not_protected");
+        assert!(!wire.to_string().contains("user:"));
+    }
+
+    #[test]
+    fn wpb01a_windows_paths_below_a_root_are_compared_strictly() {
+        let root = r"C:\Program Files";
+        for path in [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files/Microsoft/Edge/Application/msedge.exe",
+            r"c:\program files\x\msedge.exe",
+        ] {
+            assert!(windows_path_below(path, root), "{path}");
+        }
+        assert!(windows_path_below(
+            r"C:\Program Files\x\chrome.exe",
+            r"C:\Program Files\"
+        ));
+        for path in [
+            r"C:\Program Files",
+            r"C:\Program Files\",
+            r"C:\Program Files Evil\chrome.exe",
+            r"C:\Program Files (x86)\chrome.exe",
+            r"C:\Program Files\..\Users\x\chrome.exe",
+            r"C:\Program Files\.\x\chrome.exe",
+            r"C:\Program Files\\x\chrome.exe",
+            r"C:\Program Files\x\chrome.exe:stream",
+            r"\\?\C:\Program Files\x\chrome.exe",
+            r"\\server\share\Program Files\x\chrome.exe",
+            r"D:\Program Files\x\chrome.exe",
+            "",
+        ] {
+            assert!(!windows_path_below(path, root), "{path}");
+        }
+        assert!(!windows_path_below(r"C:\x\chrome.exe", ""));
+    }
+
+    #[test]
+    fn wpb01a_only_administrators_may_be_able_to_change_a_protected_location() {
+        let system = PRIVILEGED_SIDS[0];
+        let admins = PRIVILEGED_SIDS[1];
+        let users = "S-1-5-32-545";
+        // The usual Program Files permissions: full control for the
+        // privileged accounts, read and execute for Users.
+        let usual = [
+            (system.to_owned(), 0x001f_01ff),
+            (admins.to_owned(), 0x001f_01ff),
+            (PRIVILEGED_SIDS[2].to_owned(), 0x001f_01ff),
+            (users.to_owned(), 0x0012_00a9),
+            (OWNER_RIGHTS_SID.to_owned(), 0x001f_01ff),
+        ];
+        assert!(!rights_allow_change(admins, &usual, CONTENT_CHANGE_RIGHTS));
+        assert!(!rights_allow_change(
+            &PRIVILEGED_SIDS[2].to_lowercase(),
+            &usual,
+            ENTRY_CHANGE_RIGHTS
+        ));
+        // A user owner can always change the permissions.
+        assert!(rights_allow_change(
+            "S-1-5-21-1-2-3-1001",
+            &usual,
+            ENTRY_CHANGE_RIGHTS
+        ));
+        // Modify for Authenticated Users.
+        let modify = [("S-1-5-11".to_owned(), 0x0013_01bf)];
+        assert!(rights_allow_change(system, &modify, CONTENT_CHANGE_RIGHTS));
+        assert!(rights_allow_change(system, &modify, ENTRY_CHANGE_RIGHTS));
+        // Adding entries to a folder above is allowed; to the file is not.
+        let add_only = [(users.to_owned(), 0x0000_0004)];
+        assert!(!rights_allow_change(system, &add_only, ENTRY_CHANGE_RIGHTS));
+        assert!(rights_allow_change(
+            system,
+            &add_only,
+            CONTENT_CHANGE_RIGHTS
+        ));
+        // Generic rights count.
+        let generic = [("S-1-1-0".to_owned(), 0x4000_0000)];
+        assert!(rights_allow_change(system, &generic, ENTRY_CHANGE_RIGHTS));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wpb01a_program_files_is_protected_and_a_temporary_file_is_not() {
+        let roots = protected_windows::protected_roots();
+        assert!(!roots.is_empty());
+        let mut installed = 0;
+        for root in &roots {
+            assert!(root.is_dir(), "{}", root.display());
+            assert!(
+                protected_windows::location_admin_only(root, root),
+                "{}",
+                root.display()
+            );
+            // An engine installed for the machine (CI runners have Edge) is
+            // in a protected location, its library included.
+            for engine in [
+                root.join(r"Microsoft\Edge\Application\msedge.exe"),
+                root.join(r"Google\Chrome\Application\chrome.exe"),
+            ] {
+                if !engine.is_file() {
+                    continue;
+                }
+                installed += 1;
+                assert!(
+                    protected_windows::location_admin_only(&engine, root),
+                    "{}",
+                    engine.display()
+                );
+                let verified = verify_candidate(&engine).expect("an installed engine verifies");
+                assert!(protected_location(&verified), "{}", engine.display());
+            }
+        }
+        eprintln!("WPB01A-EVIDENCE installed engines checked as protected: {installed}");
+        let dir = std::env::temp_dir().join(format!("orcel-host-protected-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("chrome.exe");
+        fs::write(&file, b"fake").unwrap();
+        assert!(!protected_windows::location_admin_only(&file, &roots[0]));
+        // Not below Program Files, whatever its permissions.
+        let engine = Engine::for_tests_at(file, EngineKind::Chromium, "158.0.8127.89");
+        assert!(!protected_location(&engine));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wpb01a_folders_up_to_the_protected_root_allow_no_writes_at_all() {
+        let root = r"C:\Program Files (x86)";
+        for folder in [
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\157.0.4341.60",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application",
+            r"C:\Program Files (x86)\Microsoft",
+            r"C:\Program Files (x86)",
+            r"c:\program files (x86)\",
+            r"C:/Program Files (x86)/Microsoft",
+        ] {
+            assert_eq!(
+                folder_forbidden_rights(folder, root),
+                CONTENT_CHANGE_RIGHTS,
+                "{folder}"
+            );
+        }
+        for folder in [r"C:\", "C:", r"C:\Program Files", ""] {
+            assert_eq!(
+                folder_forbidden_rights(folder, root),
+                ENTRY_CHANGE_RIGHTS,
+                "{folder}"
+            );
+        }
+        // Adding a file is a write right below and at the root, not above it.
+        let add_file = [("S-1-5-32-545".to_owned(), 0x0000_0002)];
+        let system = PRIVILEGED_SIDS[0];
+        assert!(rights_allow_change(
+            system,
+            &add_file,
+            folder_forbidden_rights(r"C:\Program Files (x86)\Microsoft\Edge\Application", root)
+        ));
+        assert!(rights_allow_change(
+            system,
+            &add_file,
+            folder_forbidden_rights(root, root)
+        ));
+        assert!(!rights_allow_change(
+            system,
+            &add_file,
+            folder_forbidden_rights(r"C:\", root)
+        ));
+        // FILE_WRITE_EA and FILE_WRITE_ATTRIBUTES count on those folders too.
+        for mask in [0x0000_0004, 0x0000_0010, 0x0000_0100] {
+            assert_ne!(CONTENT_CHANGE_RIGHTS & mask, 0);
+            assert_eq!(ENTRY_CHANGE_RIGHTS & mask, 0);
+        }
+    }
+
+    #[test]
+    fn wpb01a_the_engine_library_is_named_for_its_version() {
+        let exe = Path::new(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe");
+        assert_eq!(
+            engine_library(exe, EngineKind::Edge, "157.0.4341.60"),
+            Some(
+                exe.parent()
+                    .unwrap()
+                    .join("157.0.4341.60")
+                    .join("msedge.dll")
+            )
+        );
+        let exe = Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe");
+        assert_eq!(
+            engine_library(exe, EngineKind::Chromium, "158.0.8127.89"),
+            Some(
+                exe.parent()
+                    .unwrap()
+                    .join("158.0.8127.89")
+                    .join("chrome.dll")
+            )
+        );
+        for version in [
+            "", ".", "..", "158..1", ".158", r"158\..", "158.0/x", "a.b.c",
+        ] {
+            assert_eq!(
+                engine_library(exe, EngineKind::Chromium, version),
+                None,
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn wpb01a_reverify_requires_a_fallback_engine_to_stay_protected() {
+        let engine = |version: &str, fallback| {
+            let mut engine =
+                Engine::for_tests_at(PathBuf::from("chrome"), EngineKind::Chromium, version);
+            engine.fallback = fallback;
+            engine
+        };
+        let fresh = engine("158.0.8127.89", false);
+        let refused = |result: Result<(), HostError>| {
+            matches!(
+                result,
+                Err(HostError::Unavailable(UnavailableReason::UnsupportedEngine))
+            )
+        };
+        // A fallback engine: still protected passes, no longer protected is
+        // refused.
+        assert!(engine("158.0.8127.89", true)
+            .matches_fresh(&fresh, |_| true)
+            .is_ok());
+        assert!(refused(
+            engine("158.0.8127.89", true).matches_fresh(&fresh, |_| false)
+        ));
+        // The first verified engine: its location is not part of the check,
+        // as before.
+        assert!(engine("158.0.8127.89", false)
+            .matches_fresh(&fresh, |_| false)
+            .is_ok());
+        // Another version is refused either way.
+        let updated = engine("158.0.8127.90", false);
+        assert!(refused(
+            engine("158.0.8127.89", false).matches_fresh(&updated, |_| true)
+        ));
+        assert!(refused(
+            engine("158.0.8127.89", true).matches_fresh(&updated, |_| true)
+        ));
     }
 }

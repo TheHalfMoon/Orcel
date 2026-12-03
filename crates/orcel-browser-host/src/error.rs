@@ -76,7 +76,9 @@ pub enum UnavailableReason {
     TabLimitReached,
     /// WPB-01b: the persistent profile was made with another engine (kind
     /// or installation) than the one this lifetime would run on, because no
-    /// qualified engine of the profile's own is installed. The profile is
+    /// qualified engine of the profile's own is installed where selection
+    /// may use it (a fallback engine must be in a protected location,
+    /// WPB-01a). The profile is
     /// refused, never moved to another engine, and left as it was.
     ProfileEngineMismatch,
 }
@@ -118,7 +120,8 @@ impl fmt::Display for UnavailableReason {
             Self::TabLimitReached => write!(f, "this browser lifetime holds its cap of tabs"),
             Self::ProfileEngineMismatch => write!(
                 f,
-                "the persistent profile was made with another browser engine or installation,                  and no qualified one of its own is installed"
+                "the persistent profile was made with another browser engine or installation, \
+                 and no qualified one of its own is installed where Orcel can use it"
             ),
         }
     }

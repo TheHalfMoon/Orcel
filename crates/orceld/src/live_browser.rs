@@ -767,7 +767,9 @@ fn refused(code: &str) -> ProviderError {
             format!(
                 "browser host refused: {code}: this persistent profile was made with another \
                  browser engine (Edge or Chromium) or another installation of it, and no \
-                 qualified engine of its own is installed. Orcel never moves a profile to \
+                 qualified engine of its own is installed where Orcel can use it (an engine \
+                 reached past another one must be in a protected location such as Program \
+                 Files). Orcel never moves a profile to \
                  another engine; install a qualified engine of the kind it was made with, or \
                  use another profile"
             ),
@@ -1275,7 +1277,12 @@ impl LiveBrowser {
     /// WPB-01a: the engine the session's latest lifetime ran on and the
     /// installed engines passed over for it (at most `MAX_PASSED_OVER`), for
     /// `browser_task_status` (`null` before the first lifetime). Kinds and
-    /// versions, never a path.
+    /// versions, never a path. `fell_back` is true exactly when an engine was
+    /// passed over, which is exactly when the host held the chosen engine to
+    /// the protected-location rule (WPB-01a) and re-checked it before launch.
+    /// It describes the latest lifetime that opened, which may since have
+    /// ended; a later open the host refuses does not replace it (WPB-01b: so
+    /// the audit chain gains no `engine_selected` event for a refused open).
     pub(crate) fn engine_status(&self) -> serde_json::Value {
         match &self.engine {
             Some(report) => serde_json::json!({

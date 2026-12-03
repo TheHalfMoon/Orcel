@@ -111,8 +111,9 @@ pub fn mark_or_adopt(
         crate::profile::mark_profile(&dir, family)?;
     } else if crate::profile::marked_engine(&dir).is_some_and(|marked| marked != family) {
         // WPB-01b: Orcel's own profile, made with another engine kind or
-        // installation (no qualified engine of its own is installed, or
-        // selection would have chosen it). Refused with its own reason,
+        // installation (no qualified engine of its own is installed where
+        // selection may use it, or selection would have chosen it). Refused
+        // with its own reason,
         // never moved to this engine; the marker is left as it was.
         return Err(HostError::Unavailable(
             crate::error::UnavailableReason::ProfileEngineMismatch,
