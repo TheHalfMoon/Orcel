@@ -156,7 +156,9 @@ branch up to date with main; no deletion and no force-push of main; no bypass. `
 The required status checks carry no `integration_id`, so any check or commit status with one of those names counts,
 whoever posts it: an actor with push access could post one without running the job. An `integration_id` would bind a check
 to the app that posts it, not to a workflow, so a same-named Actions job in the pull request itself would still count. The
-range check in Alibaba OCR Delegation relies on the up-to-date rule: it does not read a moved main again.
+range check in Alibaba OCR Delegation relies on the up-to-date rule: it does not read a moved main again. Since
+2026-12-03 that context is a commit status posted by the trusted review gate (`.github/workflows/review-gate.yml`, run
+from main on `workflow_run`), not a `pull_request_target` job (`docs/governance/2026-12-03-trusted-review-gate.md`).
 
 **What nothing in the ruleset enforces**, so it holds only if people and sessions do it and record it:
 - the independent code review, and its record;

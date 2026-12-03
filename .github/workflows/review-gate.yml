@@ -1,0 +1,208 @@
+name: Review gate
+
+# The trusted review gate. workflow_run always runs main's version of this file
+# and the scripts it reads come from main's checkout, so a pull request cannot
+# change what qualifies it. The validate job finds the pull request and refuses
+# a fork, a stale head, another base, a closed one or another trigger; nothing
+# is posted for a head it did not validate. For a validated head the gate posts
+# the commit status "Alibaba OCR Delegation" (the context the main ruleset
+# requires): pending first, then success only when the checks job succeeded,
+# failure otherwise. No step runs anything from the candidate; its head is Git
+# data and OCR's input.
+# docs/governance/2026-12-03-trusted-review-gate.md
+on:
+  workflow_run:
+    workflows: ["Review gate request"]
+    types: [completed]
+
+permissions: {}
+
+# One run at a time per head repository and head, never cancelled once started, so a verdict is
+# always written; a fork's run for the same commit is in its own group and cannot displace it.
+concurrency:
+  group: review-gate-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  # Read-only. A refusal here fails this job, and then no status is posted at all.
+  validate:
+    name: Review gate / validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      pr_number: ${{ steps.find.outputs.pr_number }}
+      base_sha: ${{ steps.find.outputs.base_sha }}
+      head_sha: ${{ steps.find.outputs.head_sha }}
+    steps:
+      - id: node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+      # Main's checkout: the decision script. No credential is kept.
+      - id: trusted
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          path: trusted
+      # A failing step, not a job-level `if`: a skipped job would not be a refusal.
+      - id: find
+        name: Find the pull request and refuse a fork, a stale head, another base or a closed one
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/main"
+          node trusted/.github/scripts/review-gate-decision.mjs
+
+  pending:
+    name: Review gate / pending
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Post a pending status on the validated head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ needs.validate.outputs.head_sha }}
+          TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          gh api --method POST "repos/$REPO/statuses/$HEAD_SHA" \
+            -f state=pending \
+            -f context="Alibaba OCR Delegation" \
+            -f description="Checking this exact head" \
+            -f target_url="$TARGET_URL" > /dev/null
+
+  checks:
+    name: Review gate / checks
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      failed_check: ${{ steps.node.outcome != 'success' && 'setup' || steps.trusted.outcome != 'success' && 'main checkout' || steps.base.outcome != 'success' && 'base checkout' || steps.range.outcome != 'success' && 'range check' || steps.install.outcome != 'success' && 'OCR install' || steps.candidate.outcome != 'success' && 'candidate checkout' || steps.spec.outcome != 'success' && '.opencodereview or OCR evidence' || steps.upload.outcome != 'success' && 'evidence upload' || '' }}
+    env:
+      OCR_BIN: /tmp/orcel-ocr
+      OCR_OUT: /tmp/orcel-ocr-output
+      OCR_URL: https://github.com/alibaba/open-code-review/releases/download/v1.12.9/opencodereview-linux-amd64
+      OCR_SHA256: 9105c7081b8362a1cb0167f1ddfd1437e147a0e3c9a5af89c03c8859a5b0f0e8
+    steps:
+      - id: node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+      # Main's checkout: the scripts every later step runs. No credential is kept.
+      - id: trusted
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          path: trusted
+      # The base checkout, so Git's attributes are the base's; the head is fetched as Git data only.
+      - id: base
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ needs.validate.outputs.base_sha }}
+          path: review-range-base
+      - id: range
+        name: Refuse a diff that cannot be reviewed as text
+        working-directory: review-range-base
+        env:
+          BASE_SHA: ${{ needs.validate.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.validate.outputs.head_sha }}
+          PR_NUMBER: ${{ needs.validate.outputs.pr_number }}
+          MAIN_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          git merge-base --is-ancestor "$BASE_SHA" "$MAIN_SHA"
+          git fetch --no-tags origin "refs/pull/$PR_NUMBER/head"
+          test "$(git rev-parse FETCH_HEAD)" = "$HEAD_SHA"
+          node "$GITHUB_WORKSPACE/trusted/.github/scripts/check-review-range.mjs" "$BASE_SHA" "$HEAD_SHA" .
+      - id: install
+        name: Install checksum-pinned OpenCodeReview before candidate checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --silent --show-error "$OCR_URL" --output "$OCR_BIN"
+          echo "$OCR_SHA256  $OCR_BIN" | sha256sum --check --status
+          chmod 700 "$OCR_BIN"
+          mkdir -m 700 "$OCR_OUT"
+          "$OCR_BIN" --version
+      - id: candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ needs.validate.outputs.head_sha }}
+          path: candidate
+      - id: spec
+        name: Generate deterministic delegation spec
+        working-directory: candidate
+        env:
+          BASE_SHA: ${{ needs.validate.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.validate.outputs.head_sha }}
+          TRUSTED: ${{ github.workspace }}/trusted
+        shell: bash
+        run: bash "$TRUSTED/.github/scripts/ocr-delegation-evidence.sh"
+      - id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: ocr-delegation-${{ needs.validate.outputs.head_sha }}
+          path: |
+            /tmp/orcel-ocr-output/ocr-preview.json
+            /tmp/orcel-ocr-output/ocr-rules.json
+            /tmp/orcel-ocr-output/ocr-evidence.json
+          if-no-files-found: error
+          retention-days: 14
+
+  # Only for a validated head. The verdict depends on the checks job's result alone, never on
+  # an artifact.
+  publish:
+    name: Review gate / publish
+    needs: [validate, pending, checks]
+    if: always() && needs.validate.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Post the verdict on the validated head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RESULT: ${{ needs.checks.result }}
+          FAILED_CHECK: ${{ needs.checks.outputs.failed_check }}
+          HEAD_SHA: ${{ needs.validate.outputs.head_sha }}
+          TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          if [ "$RESULT" = "success" ]; then
+            state=success
+            description="Exact head passed: pull request, range check, .opencodereview, OCR evidence"
+          else
+            state=failure
+            description="Refused ($RESULT) at: ${FAILED_CHECK:-a step that did not finish}"
+          fi
+          gh api --method POST "repos/$REPO/statuses/$HEAD_SHA" \
+            -f state="$state" \
+            -f context="Alibaba OCR Delegation" \
+            -f description="${description:0:140}" \
+            -f target_url="$TARGET_URL" > /dev/null

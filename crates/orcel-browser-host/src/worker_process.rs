@@ -47,8 +47,52 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
-/// Upper bound on process ids read from one job snapshot.
+/// Process ids the first job snapshot query has room for (twice the job's
+/// active-process limit).
 const MAX_JOB_SNAPSHOT: usize = 64;
+
+/// Upper bound on the id buffer a snapshot grows to when the OS reports the
+/// list does not fit; a job that needs more is refused.
+const MAX_JOB_ID_CAPACITY: usize = 1024;
+
+/// How long a snapshot waits for a job's id list to agree with its process
+/// count before it fails closed.
+const ID_LIST_SETTLE: Duration = Duration::from_secs(2);
+
+/// What to do with one `JobObjectBasicProcessIdList` answer.
+#[derive(Debug, PartialEq, Eq)]
+enum IdListStep {
+    /// Every member is listed.
+    Complete,
+    /// The list did not fit: query again with room for this many ids.
+    Grow(usize),
+    /// Fewer ids than members, with room to spare: a member is exiting
+    /// (counted but no longer listed). Query again.
+    Retry,
+    /// The list cannot be read completely: fail closed.
+    Refuse,
+}
+
+/// Decide from the counts the OS returned (`more_data`: the call failed with
+/// `ERROR_MORE_DATA`) whether the id list is complete. A list is used only
+/// when it holds at least as many ids as the job has members.
+fn id_list_step(more_data: bool, assigned: usize, listed: usize, capacity: usize) -> IdListStep {
+    if more_data || (listed >= capacity && assigned > listed) {
+        let next = assigned.max(capacity * 2);
+        return if next <= MAX_JOB_ID_CAPACITY {
+            IdListStep::Grow(next)
+        } else {
+            IdListStep::Refuse
+        };
+    }
+    if listed > capacity {
+        IdListStep::Refuse
+    } else if assigned > listed {
+        IdListStep::Retry
+    } else {
+        IdListStep::Complete
+    }
+}
 
 /// The worker process and its job. Dropping it terminates the job.
 pub(crate) struct WorkerProcess {
@@ -434,7 +478,9 @@ impl WorkerProcess {
     /// process that exits during the snapshot is skipped; any other failure
     /// to inspect a member fails closed.
     pub(crate) fn snapshot(&self) -> Result<Vec<JobProcess>, HostError> {
-        let ids = self.member_ids()?;
+        // One settle budget for the whole snapshot, re-listings included.
+        let settle = Settle::Until(Instant::now() + ID_LIST_SETTLE);
+        let ids = self.member_ids(settle)?;
         let mut processes = Vec::with_capacity(ids.len());
         for pid in ids {
             match inspect(pid) {
@@ -443,7 +489,7 @@ impl WorkerProcess {
                 // A member that cannot be inspected is acceptable only if it
                 // has left the job in the meantime; otherwise fail closed.
                 Err(error) => {
-                    if self.member_ids()?.contains(&pid) {
+                    if self.member_ids(settle)?.contains(&pid) {
                         return Err(error);
                     }
                 }
@@ -452,35 +498,18 @@ impl WorkerProcess {
         Ok(processes)
     }
 
-    /// The process ids currently in the job.
-    fn member_ids(&self) -> Result<Vec<u32>, HostError> {
-        const HEADER: usize = 2;
-        let mut buffer = vec![0usize; HEADER + MAX_JOB_SNAPSHOT];
-        // SAFETY: the buffer is laid out as JOBOBJECT_BASIC_PROCESS_ID_LIST
-        // (two u32 counts, then pointer-sized ids at the next aligned offset).
-        if unsafe {
-            QueryInformationJobObject(
-                self.job.handle(),
-                JobObjectBasicProcessIdList,
-                buffer.as_mut_ptr() as *mut c_void,
-                std::mem::size_of_val(buffer.as_slice()) as u32,
-                ptr::null_mut(),
-            )
-        } == 0
-        {
-            return Err(platform_error("QueryInformationJobObject(process ids)"));
-        }
-        // SAFETY: the first 8 bytes hold the two u32 counts.
-        let counts = unsafe { std::slice::from_raw_parts(buffer.as_ptr() as *const u32, 2) };
-        let (assigned, listed) = (counts[0] as usize, counts[1] as usize);
-        if assigned > listed || listed > MAX_JOB_SNAPSHOT {
-            return Err(HostError::Invalid(
-                "browser job holds more processes than can be inspected".into(),
-            ));
-        }
-        let ids_offset = std::mem::size_of::<u32>() * 2;
-        let ids = &buffer[ids_offset / std::mem::size_of::<usize>()..][..listed];
-        Ok(ids.iter().map(|&pid| pid as u32).collect())
+    /// The process ids currently in the job: the complete list or an error.
+    ///
+    /// The OS counts a member that has begun to exit in
+    /// `NumberOfAssignedProcesses` but leaves it out of the id list, so on a
+    /// loaded machine the list can briefly be shorter than the count. Such a
+    /// list is never used: the query is repeated until the two agree, and a
+    /// list that does not settle by the caller's deadline (one
+    /// `ID_LIST_SETTLE` per snapshot) fails closed. Termination alone asks
+    /// once, best effort, with `Settle::Once`. A buffer the OS reports as too
+    /// small grows, up to `MAX_JOB_ID_CAPACITY`.
+    fn member_ids(&self, settle: Settle) -> Result<Vec<u32>, HostError> {
+        job_member_ids(self.job.handle(), MAX_JOB_SNAPSHOT, settle)
     }
 
     /// A reference to the job that never keeps it alive (for cancellation
@@ -502,9 +531,11 @@ impl WorkerProcess {
     pub(crate) fn terminate_and_confirm(&self, timeout: Duration) -> bool {
         // Pinned before termination: a synchronize handle keeps each member's
         // pid from being reused, and only processes confirmed to be in this
-        // job are kept.
+        // job are kept. Best effort and without a settle wait: the job keeps
+        // running until it is terminated, and termination ends every member
+        // whether or not it was listed here.
         let members: Vec<OwnedHandle> = self
-            .member_ids()
+            .member_ids(Settle::Once)
             .unwrap_or_default()
             .into_iter()
             .filter_map(|pid| {
@@ -542,6 +573,12 @@ impl WorkerProcess {
         true
     }
 
+    /// Test-only: the job handle, to ask whether a process is a member.
+    #[cfg(test)]
+    pub(crate) fn job_handle(&self) -> HANDLE {
+        self.job.handle()
+    }
+
     /// Test-only: put another process into the worker's job.
     #[cfg(test)]
     pub(crate) fn assign_pid(&self, pid: u32) -> Result<(), HostError> {
@@ -550,6 +587,77 @@ impl WorkerProcess {
         let handle = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
         let handle = OwnedHandle::new(handle).ok_or_else(|| platform_error("OpenProcess"))?;
         self.job.assign(handle.raw())
+    }
+}
+
+/// How a job id query treats a list that is shorter than the job's count.
+#[derive(Clone, Copy, Debug)]
+enum Settle {
+    /// A complete list is required: query again until this instant, then
+    /// fail closed.
+    Until(Instant),
+    /// Best effort (termination only, which ends every member anyway):
+    /// one query, and a short list is returned as it is.
+    Once,
+}
+
+/// `WorkerProcess::member_ids` for any job handle, starting with room for
+/// `capacity` ids (tests start small to reach the growth path).
+fn job_member_ids(job: HANDLE, capacity: usize, settle: Settle) -> Result<Vec<u32>, HostError> {
+    const ERROR_MORE_DATA: u32 = 234;
+    // JOBOBJECT_BASIC_PROCESS_ID_LIST: two u32 counts, then pointer-sized
+    // ids at the next aligned offset (one usize on 64-bit, two on 32-bit).
+    const HEADER: usize = (2 * std::mem::size_of::<u32>()).div_ceil(std::mem::size_of::<usize>());
+    let mut capacity = capacity.max(1);
+    loop {
+        // Exactly `capacity` id slots, so the OS never lists more than that.
+        let mut buffer = vec![0usize; HEADER + capacity];
+        // SAFETY: the buffer is laid out as JOBOBJECT_BASIC_PROCESS_ID_LIST
+        // and its size covers the header and `capacity` ids.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job,
+                JobObjectBasicProcessIdList,
+                buffer.as_mut_ptr() as *mut c_void,
+                std::mem::size_of_val(buffer.as_slice()) as u32,
+                ptr::null_mut(),
+            )
+        } != 0;
+        let more_data =
+            !ok && std::io::Error::last_os_error().raw_os_error() == Some(ERROR_MORE_DATA as i32);
+        if !ok && !more_data {
+            return Err(platform_error("QueryInformationJobObject(process ids)"));
+        }
+        // SAFETY: the first 8 bytes hold the two u32 counts (zero if the
+        // OS wrote none).
+        let counts = unsafe { std::slice::from_raw_parts(buffer.as_ptr() as *const u32, 2) };
+        let (assigned, listed) = (counts[0] as usize, counts[1] as usize);
+        match id_list_step(more_data, assigned, listed, capacity) {
+            IdListStep::Complete => {
+                let ids = &buffer[HEADER..][..listed];
+                return Ok(ids.iter().map(|&pid| pid as u32).collect());
+            }
+            IdListStep::Grow(next) => capacity = next,
+            IdListStep::Retry => match settle {
+                Settle::Once => {
+                    let ids = &buffer[HEADER..][..listed];
+                    return Ok(ids.iter().map(|&pid| pid as u32).collect());
+                }
+                Settle::Until(deadline) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Settle::Until(_) => {
+                    return Err(HostError::Invalid(
+                        "browser job process list did not settle".into(),
+                    ));
+                }
+            },
+            IdListStep::Refuse => {
+                return Err(HostError::Invalid(
+                    "browser job holds more processes than can be inspected".into(),
+                ));
+            }
+        }
     }
 }
 
@@ -673,4 +781,44 @@ fn read_member(handle: &OwnedHandle, pid: u32) -> Result<JobProcess, HostError> 
     };
     let argv = split_command_line(text)?;
     Ok(JobProcess { pid, image, argv })
+}
+
+/// Test-only: a job's complete id list read starting from room for
+/// `capacity` ids, with the snapshot settle budget.
+#[cfg(test)]
+pub(crate) fn job_member_ids_from(job: HANDLE, capacity: usize) -> Result<Vec<u32>, HostError> {
+    job_member_ids(
+        job,
+        capacity,
+        Settle::Until(Instant::now() + ID_LIST_SETTLE),
+    )
+}
+
+#[cfg(test)]
+mod id_list_tests {
+    use super::*;
+
+    #[test]
+    fn an_id_list_is_used_only_when_it_holds_every_member() {
+        assert_eq!(id_list_step(false, 12, 12, 64), IdListStep::Complete);
+        assert_eq!(id_list_step(false, 0, 0, 64), IdListStep::Complete);
+        // A member that has begun to exit is counted but not listed: ask
+        // again rather than use (or refuse) a short list.
+        assert_eq!(id_list_step(false, 13, 12, 64), IdListStep::Retry);
+        // A list the OS could not fit grows, from the count it reported or
+        // by doubling when it reported none.
+        assert_eq!(id_list_step(true, 3, 1, 1), IdListStep::Grow(3));
+        assert_eq!(id_list_step(true, 0, 0, 64), IdListStep::Grow(128));
+        assert_eq!(id_list_step(false, 70, 64, 64), IdListStep::Grow(128));
+        // Never more than the bound, and never a count beyond the buffer.
+        assert_eq!(
+            id_list_step(true, MAX_JOB_ID_CAPACITY + 1, 64, 64),
+            IdListStep::Refuse
+        );
+        assert_eq!(
+            id_list_step(true, 0, 0, MAX_JOB_ID_CAPACITY),
+            IdListStep::Refuse
+        );
+        assert_eq!(id_list_step(false, 65, 65, 64), IdListStep::Refuse);
+    }
 }

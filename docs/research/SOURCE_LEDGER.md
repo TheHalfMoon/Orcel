@@ -301,6 +301,8 @@ EXTERNAL REVIEW TOOL. NO SOURCE COPIED.
 
 Orcel uses a base-controlled `pull_request_target` workflow, checks out the exact base SHA, fetches the PR head only as Git data, and runs the base SHA's exact-diff adapter against `base..head`. The adapter sends every changed-file hunk, including deletions, to genuine TypeSafe Jev structured judgments, records per-hunk coverage and severity-rated findings, and fails closed on incomplete coverage or a blocking finding. PR-controlled code is never executed in the secret-bearing job. The Jev checkout and SDK remain under `RUNNER_TEMP`, outside the Orcel repository working tree. A TypeSafe API key is required. Missing credentials fail the Jev gate explicitly rather than being treated as a pass.
 
+Superseded twice: Jev was retired on 2026-11-23 (`docs/governance/2026-11-23-jev-retirement.md`), and on 2026-12-03 the `pull_request_target` workflow was replaced by the trusted `workflow_run` review gate, which runs main's checks against the exact head as Git data (`docs/governance/2026-12-03-trusted-review-gate.md`).
+
 ## Source-use decision matrix
 
 openai/tunnel-client:
