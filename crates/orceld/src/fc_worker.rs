@@ -19,8 +19,10 @@
 //! unless it is in some Job Object (`IsProcessInJob` with no job handle: a
 //! sanity check, not a boundary; the boundary is orceld assigning it before
 //! it runs), resolves each path and the lease's roots (junctions and links
-//! included) and acts only inside them, refuses any file with more than
-//! one name (a hard link), and exits.
+//! included) and acts only inside them (inside a covering standing
+//! approval's real folders, held open, when one covered a run:
+//! [`CoveredBy`]), refuses any file with more than one name (a hard link),
+//! and exits.
 //!
 //! Operations (WP1-15, SG-000097 and SG-000096): the filesystem family
 //! (`stat`, `list`, `read_text`, `write_text`, `mkdir`; SG132_SLICE3.md),
@@ -296,11 +298,26 @@ pub(crate) struct WorkerRequest {
     pub token: String,
     pub roots: Vec<String>,
     pub op: WorkerOp,
-    /// Review of #844 (WP1-14): for a run a standing approval covered, the
-    /// program as pinned at grant; the worker starts it only if the file it
-    /// holds open is that file with those contents.
+    /// WP1-14: present only when a standing approval covered the operation
+    /// (salvaged from #847). A request from an older orceld that names a
+    /// pinned program without its folders is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pinned: Option<PinnedProgram>,
+    pub covered: Option<CoveredBy>,
+}
+
+/// What a standing approval that covered an operation holds the worker to
+/// (salvaged from #847). It comes from the service (the folders from its
+/// `Authorize` answer), never from the calling client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CoveredBy {
+    /// The approval's folders. The operation stays inside the ones that are
+    /// real folders now ([`exec::standing_folders`]), in place of the
+    /// lease's roots, each held open while it runs ([`exec::hold_folder`]).
+    pub roots: Vec<String>,
+    /// The program as pinned at grant; the worker starts it only if the file
+    /// it holds open is that file with those contents.
+    pub program: PinnedProgram,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -865,28 +882,52 @@ fn refuse_hard_links(file: &std::fs::File) -> Result<(), ProviderError> {
     Ok(())
 }
 
-/// Performs one operation inside `roots` (no pinned program: the run was
-/// approved per action). The Windows worker tests (`fc_worker_tests`'
-/// `windows` module) drive the worker's operations through it, so it exists
-/// only in Windows test builds.
+/// Performs one operation inside `roots` (not covered by a standing
+/// approval: approved per action, or asking nothing). The Windows worker
+/// tests (`fc_worker_tests`' `windows` module) drive the worker's operations
+/// through it, so it exists only in Windows test builds.
 #[cfg(all(test, windows))]
 pub(crate) fn perform(op: &WorkerOp, roots: &[String]) -> Result<Value, ProviderError> {
-    perform_pinned(op, roots, None)
+    perform_covered(op, roots, None)
 }
 
-/// [`perform`]; a run a standing approval covered starts only the `pinned`
-/// program (review of #844). `pinned` on any other operation refuses.
-pub(crate) fn perform_pinned(
+/// [`perform`]; a run a standing approval covered (salvaged from #847)
+/// stays inside that approval's folders that are real folders now, each
+/// held open until the operation ends, and starts only the pinned program.
+/// `covered` on any other operation refuses: only a run is ever covered.
+pub(crate) fn perform_covered(
     op: &WorkerOp,
     roots: &[String],
-    pinned: Option<&PinnedProgram>,
+    covered: Option<&CoveredBy>,
 ) -> Result<Value, ProviderError> {
-    if pinned.is_some() && !matches!(op, WorkerOp::Run { .. }) {
+    let Some(covered) = covered else {
+        return act(op, roots, None);
+    };
+    if !matches!(op, WorkerOp::Run { .. }) {
         return Err(failure(
             FailureCode::InvalidRequest,
-            "only a run names a pinned program",
+            "a standing approval covers only a run",
         ));
     }
+    let folders = exec::standing_folders(&covered.roots, roots)?;
+    let held = folders
+        .iter()
+        .map(|folder| exec::hold_folder(Path::new(folder)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let covering = exec::Covering {
+        program: &covered.program,
+        folders: &held,
+    };
+    act(op, &folders, Some(&covering))
+}
+
+/// One operation inside `roots`: the lease's, or (`covering`) a standing
+/// approval's real folders, held open by the caller.
+fn act(
+    op: &WorkerOp,
+    roots: &[String],
+    covering: Option<&exec::Covering<'_>>,
+) -> Result<Value, ProviderError> {
     match op {
         WorkerOp::Stat { path } => {
             let resolved = existing(path, roots)?;
@@ -1050,7 +1091,7 @@ pub(crate) fn perform_pinned(
             *timeout_ms,
             *max_output_bytes,
             roots,
-            pinned,
+            covering,
         ),
         WorkerOp::GitStatus { repository } => {
             exec::run_git(repository, exec::GitAction::Status, roots)
@@ -1123,7 +1164,7 @@ pub(crate) fn serve(input: &mut impl Read, output: &mut impl Write, in_job: bool
         }
     };
     let result = if in_job {
-        perform_pinned(&request.op, &request.roots, request.pinned.as_ref())
+        perform_covered(&request.op, &request.roots, request.covered.as_ref())
     } else {
         Err(failure(
             FailureCode::CapabilityDenied,
@@ -1226,7 +1267,9 @@ pub(crate) use launch::{start_suspended_in_job, Launch};
 #[cfg(windows)]
 #[cfg_attr(not(test), allow(dead_code))]
 mod launch {
-    use super::{WorkerOp, WorkerReply, WorkerRequest, MAX_FRAME_BYTES, WORKER_CONTRACT};
+    use super::{
+        CoveredBy, WorkerOp, WorkerReply, WorkerRequest, MAX_FRAME_BYTES, WORKER_CONTRACT,
+    };
     use crate::full_control_dispatch::{JobGrant, WorkerLauncher};
     use orcel_authority::core::Entropy;
     use orcel_authority::win::Owned;
@@ -1569,7 +1612,7 @@ mod launch {
             job: &JobGrant,
             roots: &[String],
             op: &WorkerOp,
-            pinned: Option<&orcel_authority::core::standing::PinnedProgram>,
+            covered: Option<&CoveredBy>,
             confirm: &dyn Fn() -> Result<(), ProviderError>,
         ) -> Result<Value, ProviderError> {
             // The assign-only handle the service duplicated into this
@@ -1582,7 +1625,7 @@ mod launch {
                 token: token.clone(),
                 roots: roots.to_vec(),
                 op: op.clone(),
-                pinned: pinned.cloned(),
+                covered: covered.cloned(),
             })
             .map_err(|error| ProviderError::new(FailureCode::InternalError, error.to_string()))?;
             let (process, mut stdin, stdout) = self.start(job, confirm)?;

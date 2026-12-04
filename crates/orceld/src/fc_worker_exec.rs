@@ -49,7 +49,7 @@
 //! the lease root (`GIT_CEILING_DIRECTORIES`) and implicit bare
 //! repositories are refused (`safe.bareRepository=explicit`).
 
-use super::{existing, failure, io_failure, refuse_hard_links, resolved_roots};
+use super::{existing, failure, io_failure, lexical, refuse_hard_links, resolved_roots};
 use orcel_contracts::FailureCode;
 use orcel_provider_fs::ProviderError;
 use orcel_provider_git::{GitProvider, GitProviderError};
@@ -375,6 +375,119 @@ pub(crate) fn resolve_folder(path: &str, roots: &[String]) -> Result<PathBuf, Pr
     Ok(resolved)
 }
 
+/// A run a standing approval covered (salvaged from #847): the program as
+/// pinned at grant, and the approval's real folders, held open by the
+/// caller for as long as the run lasts.
+pub(crate) struct Covering<'a> {
+    pub(crate) program: &'a orcel_authority::core::standing::PinnedProgram,
+    pub(crate) folders: &'a [std::fs::File],
+}
+
+/// Salvaged from #847: the folders of a standing approval (as the service
+/// recorded them) that are real folders now. A folder whose path leads
+/// somewhere else (a junction or a link anywhere on it, a substituted drive,
+/// a short name), that is missing or not a folder, or that lies outside the
+/// lease's roots is left out, so it covers nothing whatever the box showed.
+/// Paths compare ASCII case only. Returned as resolved, so [`hold_folder`]
+/// can hold them; none left refuses.
+pub(crate) fn standing_folders(
+    folders: &[String],
+    roots: &[String],
+) -> Result<Vec<String>, ProviderError> {
+    let spelled = |text: &str| {
+        text.replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    let lease = resolved_roots(roots);
+    let real: Vec<String> = folders
+        .iter()
+        .filter(|folder| lexical(folder, roots).is_ok())
+        .filter_map(|folder| {
+            let resolved = std::fs::canonicalize(folder).ok()?;
+            if !resolved.is_dir() || !lease.iter().any(|root| resolved.starts_with(root)) {
+                return None;
+            }
+            let text = plain(&resolved).to_str()?.to_owned();
+            (spelled(&text) == spelled(folder)).then_some(text)
+        })
+        .collect();
+    if real.is_empty() {
+        return Err(failure(
+            FailureCode::PathEscape,
+            "none of the standing approval's folders is now the folder its path names (missing, a link or a junction, or outside the lease's roots); nothing was run",
+        ));
+    }
+    Ok(real)
+}
+
+/// Salvaged from #847: `folder` held open without delete sharing while a
+/// covered run uses it, so neither it nor a folder above it can be renamed
+/// or replaced meanwhile, and checked through its handle to be the folder it
+/// was resolved as (not a reparse point, and at the same final path).
+#[cfg(windows)]
+pub(crate) fn hold_folder(folder: &Path) -> Result<std::fs::File, ProviderError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(folder)
+        .map_err(|error| io_failure("hold the folder", &error))?;
+    still_a_folder(&held)?;
+    let actual = orcel_authority::win::install_os::final_path(&held).map_err(|error| {
+        failure(
+            FailureCode::PathRaceDetected,
+            format!("where the held folder is could not be read: {error}"),
+        )
+    })?;
+    if plain(&actual) != plain(folder) {
+        return Err(failure(
+            FailureCode::PathRaceDetected,
+            "the folder changed after its checks; nothing was run",
+        ));
+    }
+    Ok(held)
+}
+
+/// Elsewhere Full Control has no authority service and no covered runs; the
+/// folder is opened and checked to be a folder only.
+#[cfg(not(windows))]
+pub(crate) fn hold_folder(folder: &Path) -> Result<std::fs::File, ProviderError> {
+    let held =
+        std::fs::File::open(folder).map_err(|error| io_failure("hold the folder", &error))?;
+    still_a_folder(&held)?;
+    Ok(held)
+}
+
+/// Salvaged from #847: the folder `held` is open on is a folder and not a
+/// reparse point now. Holding it keeps it and the folders above it from
+/// being renamed; this sees one converted in place.
+pub(crate) fn still_a_folder(held: &std::fs::File) -> Result<(), ProviderError> {
+    let metadata = held
+        .metadata()
+        .map_err(|error| io_failure("read the held folder", &error))?;
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    if reparse || !metadata.is_dir() {
+        return Err(failure(
+            FailureCode::PathRaceDetected,
+            "the folder is a link or junction, or not a folder; nothing was run",
+        ));
+    }
+    Ok(())
+}
+
 /// What one reader captured.
 #[derive(Default)]
 struct Capture {
@@ -422,7 +535,6 @@ fn captured(shared: &Arc<Mutex<Capture>>) -> (String, u64, bool) {
     }
 }
 
-/// The process family: runs `program` with `args` in `cwd`.
 /// The bounds of a run's own arguments, checked before anything is
 /// resolved: here in the worker and, SG132_SLICE8.md, by orceld before the
 /// person is asked (`WorkerOp::check_arguments`).
@@ -471,6 +583,10 @@ pub(crate) fn check_run_arguments(
     Ok(())
 }
 
+/// The process family: runs `program` with `args` in `cwd`. `covering`: a
+/// standing approval covered it, `roots` are its real folders (held open by
+/// the caller), the program must be the one pinned at grant, and the working
+/// folder is held open too until the run ends.
 pub(crate) fn run_program(
     program: &str,
     args: &[String],
@@ -478,14 +594,14 @@ pub(crate) fn run_program(
     timeout_ms: u64,
     max_output_bytes: usize,
     roots: &[String],
-    pinned: Option<&orcel_authority::core::standing::PinnedProgram>,
+    covering: Option<&Covering<'_>>,
 ) -> Result<Value, ProviderError> {
     check_run_arguments(program, args, timeout_ms, max_output_bytes)?;
     let resolved = resolve_program(program, roots)?;
     // Review of #844 (WP1-14): a run a standing approval covered starts only
     // the file pinned at grant, with the pinned contents, checked through the
     // handle held without write or delete sharing until the start.
-    if let Some(pinned) = pinned {
+    if let Some(pinned) = covering.map(|covering| covering.program) {
         let now = orcel_authority::core::standing::pin_open_file(program, &resolved.held)
             .map_err(|error| failure(FailureCode::TargetStale, error.message))?;
         if now.sha256 != pinned.sha256
@@ -499,6 +615,12 @@ pub(crate) fn run_program(
         }
     }
     let folder = plain(&resolve_folder(cwd, roots)?);
+    // Salvaged from #847: a covered run's working folder is held open from
+    // its checks until the run ends.
+    let held_cwd = match covering {
+        Some(_) => Some(hold_folder(&folder)?),
+        None => None,
+    };
     let mut command = Command::new(&resolved.path);
     command
         .args(args)
@@ -518,6 +640,13 @@ pub(crate) fn run_program(
     }
     // Review of #824: the program started is the one checked.
     resolved.reverify()?;
+    // Salvaged from #847: and every held folder is still a folder, not
+    // converted into a link or junction in place since its checks.
+    if let Some(covering) = covering {
+        for held in covering.folders.iter().chain(held_cwd.as_ref()) {
+            still_a_folder(held)?;
+        }
+    }
     let mut child = command
         .spawn()
         .map_err(|error| io_failure("start the program", &error))?;
