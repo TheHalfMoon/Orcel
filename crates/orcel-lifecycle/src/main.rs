@@ -427,7 +427,7 @@ fn action_of(rest: &[String]) -> Option<&str> {
 /// - taking desktop control away, or reading its status: a grant can hold the lock for a
 ///   whole Windows Hello prompt, and an emergency stop must not wait behind it. The authority
 ///   store's own short lock orders a revoke against a grant, and a grant approved across a
-///   revoke is refused (`full_control_store::grant_local_at_epoch`);
+///   revoke is refused (`full_control_store::grant_local_approved`);
 /// - listing workspaces, which only reads (see below).
 fn holds_lifecycle_lock(command: &str, rest: &[String]) -> bool {
     holds_lifecycle_lock_on(orcel_lifecycle::per_os::Os::CURRENT, command, rest)
