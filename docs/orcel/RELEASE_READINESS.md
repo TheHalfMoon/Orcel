@@ -6,7 +6,9 @@ five classes below. Update this file when an item moves; the restart
 checkpoint at the end says where engineering stands.
 
 The per-component view (state, commits, tests, limitations, blockers) is in
-`COMPLETION_LEDGER.md`.
+`COMPLETION_LEDGER.md`. The finite release plan (the founder's milestones of 2026-12-02 and versions of
+2026-12-03, the Windows Foundation acceptance matrix, the founder action list and the open defects) is in
+`RELEASE_PLAN.md`.
 
 ## 1. Engineering that is complete (merged, qualified on exact-head CI)
 
