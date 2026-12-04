@@ -1297,6 +1297,25 @@ jobs:
           ORCEL_BM_BROWSER_REPORT: ${{ runner.temp }}/browser-tasks.report.json
           ORCEL_BM02_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: npm test
+      # D-1 (report only, never a check): repeat the confined lifetime and two engine-only arms
+      # (the same argv, and the same with the engine's known UDP users off) and print every
+      # non-loopback endpoint any of their processes holds as D1-EVIDENCE lines. 12 lifetimes of
+      # 90 s each, the endpoint test's window. Only on a browser/d1-* pull request branch or a
+      # manual dispatch (on any branch, main included); pushes to main and other pull requests
+      # skip it. Remove it when D-1 is classified.
+      - name: D-1 socket diagnostic (Windows, report only)
+        if: ${{ !cancelled() && runner.os == 'Windows' && (github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'browser/d1-')) }}
+        continue-on-error: true
+        timeout-minutes: 50
+        shell: pwsh
+        env:
+          ORCEL_D1_DIAG_RUNS: "12"
+          ORCEL_D1_DIAG_IDLE_SECONDS: "90"
+        run: |
+          $env:ORCEL_SG108_NODE = (node -p "process.execPath")
+          $env:ORCEL_SG108_WORKER_MAIN = Join-Path $PWD "apps/orcel-browser-worker/dist/main.js"
+          cargo test -p orcel-browser-host --lib native_tests::d1_repeated_lifetimes -- --ignored --test-threads=1 --nocapture
+          exit 0
       - name: Print the machine sampler
         if: always() && runner.os == 'Windows'
         continue-on-error: true
