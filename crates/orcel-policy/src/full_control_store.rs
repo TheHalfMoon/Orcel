@@ -88,9 +88,17 @@ pub fn default_authority_dir() -> Result<PathBuf, PolicyError> {
 pub fn default_authority_dir_from(
     lookup: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<PathBuf, PolicyError> {
+    Ok(authority_dir(&default_state_root_from(lookup)?))
+}
+
+/// The private per-user Orcel state root the default authority folder is
+/// under, resolved and checked as [`default_authority_dir_from`] does.
+fn default_state_root_from(
+    lookup: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<PathBuf, PolicyError> {
     let root = paths::state_root_from(lookup).map_err(state_unavailable)?;
     paths::ensure_private_dir(&root).map_err(state_unavailable)?;
-    Ok(authority_dir(&root))
+    Ok(root)
 }
 
 pub fn default_key_path() -> Result<PathBuf, PolicyError> {
@@ -190,6 +198,10 @@ const NOT_PRIVATE: &str = "is not private, so it was not used";
 /// exactly this refusal through (desktop control stays Safe, since every
 /// lease check reads the same refused file), so MCP and the tunnel still
 /// start and the recovery in [`NOT_PRIVATE_RECOVERY`] can run.
+///
+/// The refusal also voids every lease ([`void_without_key`]): a session
+/// start, a grant and a revoke that meet it remove the store by name, so
+/// no lease written before it counts again once the file is private.
 pub fn is_not_private(error: &PolicyError) -> bool {
     error.code == FailureCode::CapabilityDenied
         && error.message.contains(NOT_PRIVATE)
@@ -200,7 +212,7 @@ pub fn is_not_private(error: &PolicyError) -> bool {
 /// private (#883 review). Desktop control stays off (Safe) until then;
 /// Orcel and its MCP sessions still start. `orcel full-control grant` resets
 /// the authority folder to owner-only before it reads the key or the store.
-pub const NOT_PRIVATE_RECOVERY: &str = "Desktop control stays Safe; Orcel itself still starts. To recover, run `orcel full-control grant`, which first resets the authority folder to owner-only and then asks for your approval again, or reinstall Orcel; on macOS, `chmod 600` the file. A link, a file with a second name, or a file owned by another account is not repaired by either: remove it, or repair its owner, by hand";
+pub const NOT_PRIVATE_RECOVERY: &str = "Desktop control stays Safe; Orcel itself still starts. A session start, grant or revoke that meets this refusal voids every Full User lease by removing the authority store (and says so if it cannot), so grant again after the repair. To recover, run `orcel full-control grant`, which first resets the authority folder to owner-only and then asks for your approval again, or reinstall Orcel; on macOS, `chmod 600` the file. A link, a file with a second name, or a file owned by another account is not repaired by either: remove it, or repair its owner, by hand";
 
 /// How long [`ensure_key`] waits for a key another process is creating to
 /// finish: [`files::write_private_new`] can leave it with two names for a
@@ -451,8 +463,142 @@ pub fn invalidate(path: &Path, key: &[u8; AUTHORITY_KEY_BYTES]) -> Result<u64, P
     Ok(epoch)
 }
 
-/// Grants without checking the epoch a person approved at. Production grants use
-/// [`grant_local_at_epoch`], so a revoke made while the approval prompt was open isn't
+/// The name of the record a void leaves beside the store at `path`
+/// (`<store>.void`): a fresh random token each time.
+fn void_record_path(path: &Path) -> Result<PathBuf, PolicyError> {
+    let mut name = path
+        .file_name()
+        .ok_or_else(|| invalid("full-control authority state path has no file name"))?
+        .to_os_string();
+    name.push(".void");
+    Ok(path.with_file_name(name))
+}
+
+/// The current void record, read like the key and the store (never through
+/// a link, only when private), or `None` when no void has happened.
+fn read_void_record(path: &Path) -> Result<Option<Vec<u8>>, PolicyError> {
+    read_state_file(&void_record_path(path)?, "full-control void record")
+}
+
+#[cfg(windows)]
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_metadata: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Checks that `dir` and every folder between it and `root` (`root` itself
+/// excluded: it is the state root, checked where it is resolved) is a real
+/// folder: not a symbolic link, a junction or another reparse point. `dir`
+/// must be beneath `root`, without `.` or `..`.
+pub fn check_real_folders(root: &Path, dir: &Path) -> Result<(), PolicyError> {
+    use std::path::Component;
+    let plain = |path: &Path| {
+        !path
+            .components()
+            .any(|part| matches!(part, Component::CurDir | Component::ParentDir))
+    };
+    if !plain(root) || !plain(dir) || !dir.starts_with(root) || dir == root {
+        return Err(invalid(format!(
+            "{} is not a plain folder beneath the Orcel state root {}",
+            dir.display(),
+            root.display()
+        )));
+    }
+    let mut current = dir;
+    while current != root {
+        let metadata = std::fs::symlink_metadata(current)
+            .map_err(|error| unavailable(format!("inspect {}: {error}", current.display())))?;
+        if metadata.file_type().is_symlink() || is_reparse_point(&metadata) || !metadata.is_dir() {
+            return Err(denied(format!(
+                "{} is a link or not a folder, so nothing in it is changed",
+                current.display()
+            )));
+        }
+        current = current
+            .parent()
+            .ok_or_else(|| invalid(format!("{} has no parent folder", current.display())))?;
+    }
+    Ok(())
+}
+
+/// Voids every Full User lease without the key, for when the key or the
+/// store is refused as not private ([`is_not_private`]) and so cannot be
+/// [`invalidate`]d. Under the store's lock it writes a fresh void record
+/// beside the store, then removes the store by name. A missing store means
+/// no lease and the initial epoch (`load_store`), so nothing written before
+/// is honoured again once the files are private.
+///
+/// Removing a name never follows a link: a link at the store's name is
+/// removed itself, never what it names. The store's folder and every folder
+/// between it and `root` must be real folders ([`check_real_folders`]), so nothing
+/// outside the authority folder is changed. If the record cannot be
+/// written, the store is left as it is and the error returned, so a store
+/// is never removed without a fresh record; a store that is not removed
+/// keeps its lease (desktop control stays Safe while the refusal lasts).
+///
+/// The epoch starts again at [`INITIAL_AUTHORITY_EPOCH`]. A lease names the
+/// runtime session it was granted to (a fresh random id per session, whose
+/// owner must still run) and lives only in the store, so removing the store
+/// leaves nothing an old lease could be read back from. A grant approved
+/// before the void holds an [`ApprovalBasis`] whose void record no longer
+/// matches, so it is refused even where the epoch it saw comes round again.
+pub fn void_without_key(root: &Path, path: &Path) -> Result<(), PolicyError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("full-control authority state path has no parent"))?;
+    check_real_folders(root, parent)?;
+    let record_path = void_record_path(path)?;
+    let _lock = lock_store(path)?;
+    // The record first: a store removed without a fresh record would let a
+    // grant approved before the removal commit at the epoch there is again.
+    files::write_private_atomic(&record_path, files::unique_token().as_bytes()).map_err(
+        |error| {
+            unavailable(format!(
+                "write full-control void record: {error}; the store was left as it was"
+            ))
+        },
+    )?;
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(unavailable(format!(
+            "remove full-control authority state {}: {error}; a lease in it is not void",
+            path.display()
+        ))),
+    }
+}
+
+/// What a person's approval of a grant was given against: the store's
+/// epoch and its void record, read together under the store's lock. A
+/// revoke, a restart or a void since then changes one of them, and
+/// [`grant_local_approved`] refuses the grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalBasis {
+    pub authority_epoch: u64,
+    void_record: Option<Vec<u8>>,
+}
+
+/// The [`ApprovalBasis`] to read before an approval prompt opens.
+pub fn approval_basis(
+    path: &Path,
+    key: &[u8; AUTHORITY_KEY_BYTES],
+) -> Result<ApprovalBasis, PolicyError> {
+    let _lock = lock_store(path)?;
+    let authority_epoch = load_store(path, key)?.authority_epoch;
+    Ok(ApprovalBasis {
+        authority_epoch,
+        void_record: read_void_record(path)?,
+    })
+}
+
+/// Grants without checking what a person approved against. Production grants use
+/// [`grant_local_approved`], so a revoke made while the approval prompt was open isn't
 /// overwritten; this form is for tests and for callers that hold no approval prompt open.
 #[allow(clippy::too_many_arguments)]
 pub fn grant_local(
@@ -478,15 +624,16 @@ pub fn grant_local(
     )
 }
 
-/// [`grant_local`] for a grant a person approved after reading the store at
-/// `approved_at_epoch`: it is refused if anything changed the epoch since, such as a revoke,
-/// an emergency stop or a runtime restart while the approval prompt was open. Without this,
-/// a grant approved slowly would overwrite a revoke made in the meantime.
+/// [`grant_local`] for a grant a person approved after reading `approved`
+/// ([`approval_basis`]): it is refused if anything changed the epoch or the void record
+/// since, such as a revoke, an emergency stop, a runtime restart or a void while the
+/// approval prompt was open. Without this, a grant approved slowly would overwrite a revoke
+/// made in the meantime.
 #[allow(clippy::too_many_arguments)]
-pub fn grant_local_at_epoch(
+pub fn grant_local_approved(
     path: &Path,
     key: &[u8; AUTHORITY_KEY_BYTES],
-    approved_at_epoch: u64,
+    approved: &ApprovalBasis,
     mode: AuthorityMode,
     duration_ms: u64,
     windows_user_sid: String,
@@ -497,7 +644,7 @@ pub fn grant_local_at_epoch(
     grant(
         path,
         key,
-        Some(approved_at_epoch),
+        Some(approved),
         mode,
         duration_ms,
         windows_user_sid,
@@ -511,7 +658,7 @@ pub fn grant_local_at_epoch(
 fn grant(
     path: &Path,
     key: &[u8; AUTHORITY_KEY_BYTES],
-    approved_at_epoch: Option<u64>,
+    approved: Option<&ApprovalBasis>,
     mode: AuthorityMode,
     duration_ms: u64,
     windows_user_sid: String,
@@ -526,8 +673,10 @@ fn grant(
     }
     let _lock = lock_store(path)?;
     let current = load_store(path, key)?;
-    if let Some(approved) = approved_at_epoch {
-        if current.authority_epoch != approved {
+    if let Some(approved) = approved {
+        if current.authority_epoch != approved.authority_epoch
+            || read_void_record(path)? != approved.void_record
+        {
             return Err(denied(
                 "desktop control was revoked or reset while this grant was being approved; nothing was granted, request it again",
             ));
@@ -562,12 +711,40 @@ pub fn revoke(path: &Path, key: &[u8; AUTHORITY_KEY_BYTES]) -> Result<u64, Polic
     invalidate(path, key)
 }
 
+/// Revokes Full User in the default authority folder ([`revoke_if_present`]).
 pub fn revoke_default_if_present() -> Result<Option<u64>, PolicyError> {
-    let dir = default_authority_dir()?;
-    let Some(key) = read_key_if_present(&dir.join(KEY_FILE_NAME))? else {
-        return Ok(None);
+    revoke_if_present(&default_state_root_from(&|name| std::env::var_os(name))?)
+}
+
+/// Revokes Full User in `root`'s authority folder: the new epoch, or `None`
+/// when no key exists. A key or store refused as not private cannot be
+/// [`revoke`]d, so the store is removed instead ([`void_without_key`]),
+/// which voids every lease without the key; the epoch is then
+/// [`INITIAL_AUTHORITY_EPOCH`]. If that fails too, both reasons are
+/// returned.
+pub fn revoke_if_present(root: &Path) -> Result<Option<u64>, PolicyError> {
+    let store = authority_store_path(root);
+    let refusal = match read_key_if_present(&authority_key_path(root)) {
+        Ok(None) => return Ok(None),
+        Ok(Some(key)) => match revoke(&store, &key) {
+            Ok(epoch) => return Ok(Some(epoch)),
+            Err(error) => error,
+        },
+        Err(error) => error,
     };
-    revoke(&dir.join(STORE_FILE_NAME), &key).map(Some)
+    if !is_not_private(&refusal) {
+        return Err(refusal);
+    }
+    match void_without_key(root, &store) {
+        Ok(()) => Ok(Some(INITIAL_AUTHORITY_EPOCH)),
+        Err(error) => Err(PolicyError {
+            code: refusal.code,
+            message: format!(
+                "{} The store could not be removed to void its leases either: {}",
+                refusal.message, error.message
+            ),
+        }),
+    }
 }
 
 pub fn check_desktop_input(
@@ -916,12 +1093,12 @@ mod tests {
         let dir = temp("revoke-race");
         let path = dir.join("state.json");
         let key = key();
-        let approved_at = load_store(&path, &key).unwrap().authority_epoch;
+        let approved_at = approval_basis(&path, &key).unwrap();
         let revoked = revoke(&path, &key).unwrap();
-        let refused = grant_local_at_epoch(
+        let refused = grant_local_approved(
             &path,
             &key,
-            approved_at,
+            &approved_at,
             AuthorityMode::FullUser,
             60_000,
             "S-1-5-21-1".into(),
@@ -937,10 +1114,12 @@ mod tests {
         assert_eq!(status.authority_epoch, revoked);
         assert!(status.lease.is_none());
         // Approved at the current epoch, the same grant goes through.
-        let lease = grant_local_at_epoch(
+        let approved_now = approval_basis(&path, &key).unwrap();
+        assert_eq!(approved_now.authority_epoch, revoked);
+        let lease = grant_local_approved(
             &path,
             &key,
-            revoked,
+            &approved_now,
             AuthorityMode::FullUser,
             60_000,
             "S-1-5-21-1".into(),
@@ -1192,6 +1371,221 @@ mod tests {
             FailureCode::CapabilityDenied
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #883 follow-up: a void removes the store, so its lease is gone and the
+    /// epoch is the initial one again, and leaves a fresh void record, so a
+    /// grant approved before it is refused even though the epoch it saw is
+    /// the epoch now.
+    #[test]
+    fn a_void_removes_the_store_and_refuses_grants_approved_before_it() {
+        let root = temp("void");
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = authority_dir(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = authority_store_path(&root);
+        let key = key();
+        let grant_at = |approved: &ApprovalBasis| {
+            grant_local_approved(
+                &path,
+                &key,
+                approved,
+                AuthorityMode::FullUser,
+                60_000,
+                "S-1-5-21-1".into(),
+                42,
+                "session-a".into(),
+                1_000,
+            )
+        };
+
+        // No store yet: approved at the initial epoch, then a void.
+        let before_void = approval_basis(&path, &key).unwrap();
+        assert_eq!(before_void.authority_epoch, INITIAL_AUTHORITY_EPOCH);
+        void_without_key(&root, &path).unwrap();
+        let after_void = approval_basis(&path, &key).unwrap();
+        assert_eq!(after_void.authority_epoch, INITIAL_AUTHORITY_EPOCH);
+        assert_ne!(after_void, before_void);
+        let refused = grant_at(&before_void).unwrap_err();
+        assert_eq!(refused.code, FailureCode::CapabilityDenied);
+        assert!(load_store(&path, &key).unwrap().lease.is_none());
+
+        // A lease in force, then a void: the lease is gone with the store.
+        let lease = grant_at(&after_void).unwrap();
+        check_desktop_input(&path, &key, "S-1-5-21-1", 42, "session-a", 2_000).unwrap();
+        let first_record = std::fs::read(void_record_path(&path).unwrap()).unwrap();
+        void_without_key(&root, &path).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&path).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_ne!(
+            std::fs::read(void_record_path(&path).unwrap()).unwrap(),
+            first_record
+        );
+        assert_eq!(load_store(&path, &key).unwrap(), initial_status());
+        assert!(check_desktop_input(&path, &key, "S-1-5-21-1", 42, "session-a", 2_000).is_err());
+        // A void with no store there is fine, and still changes the record.
+        void_without_key(&root, &path).unwrap();
+        // A store outside `root` is refused.
+        assert!(void_without_key(&root.join("elsewhere"), &path).is_err());
+        assert!(lease.authority_epoch > INITIAL_AUTHORITY_EPOCH);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// #883 follow-up: a void never follows a link. A link at the store's
+    /// name is removed itself and what it names is untouched; a linked
+    /// authority folder is refused and nothing under it changes. And a
+    /// revoke that meets a key others can read voids by removal.
+    #[cfg(unix)]
+    #[test]
+    fn a_void_never_follows_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp("void-links");
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = authority_dir(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = key();
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let real_store = elsewhere.join("state.json");
+        grant_local(
+            &real_store,
+            &key,
+            AuthorityMode::FullUser,
+            60_000,
+            "S-1-5-21-1".into(),
+            42,
+            "session-a".into(),
+            1_000,
+        )
+        .unwrap();
+        let before = std::fs::read(&real_store).unwrap();
+
+        // A link at the store's name: removed, the target untouched.
+        let store = authority_store_path(&root);
+        std::os::unix::fs::symlink(&real_store, &store).unwrap();
+        void_without_key(&root, &store).unwrap();
+        assert!(std::fs::symlink_metadata(&store).is_err());
+        assert_eq!(std::fs::read(&real_store).unwrap(), before);
+
+        // A linked authority folder: refused, nothing under it changed.
+        let linked_root = temp("void-linked-dir");
+        let _ = std::fs::remove_dir_all(&linked_root);
+        std::fs::create_dir_all(linked_root.join("state")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, authority_dir(&linked_root)).unwrap();
+        let through = authority_dir(&linked_root).join("state.json");
+        let refused = void_without_key(&linked_root, &through).unwrap_err();
+        assert_eq!(refused.code, FailureCode::CapabilityDenied);
+        assert_eq!(std::fs::read(&real_store).unwrap(), before);
+        assert!(!elsewhere.join("state.json.void").exists());
+
+        // A revoke that meets a key others can read removes the store.
+        let key_path = authority_key_path(&root);
+        files::write_private_atomic(&key_path, &key).unwrap();
+        grant_local(
+            &store,
+            &key,
+            AuthorityMode::FullUser,
+            60_000,
+            "S-1-5-21-1".into(),
+            42,
+            "session-a".into(),
+            1_000,
+        )
+        .unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(is_not_private(&read_key(&key_path).unwrap_err()));
+        assert_eq!(
+            revoke_if_present(&root).unwrap(),
+            Some(INITIAL_AUTHORITY_EPOCH)
+        );
+        assert!(std::fs::symlink_metadata(&store).is_err());
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(check_desktop_input(&store, &key, "S-1-5-21-1", 42, "session-a", 2_000).is_err());
+        let _ = std::fs::remove_dir_all(linked_root);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// #883 follow-up, Windows: a junction in place of the authority folder
+    /// (any account can make one) is refused by a void, and nothing under it
+    /// changes. A revoke that meets a key with a second name removes the store.
+    #[cfg(windows)]
+    #[test]
+    fn windows_a_void_never_follows_a_junction() {
+        let root = temp("win-void-junction");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let key = key();
+        let real_store = elsewhere.join("full_control.json");
+        grant_local(
+            &real_store,
+            &key,
+            AuthorityMode::FullUser,
+            60_000,
+            "S-1-5-21-1".into(),
+            42,
+            "session-a".into(),
+            1_000,
+        )
+        .unwrap();
+        let before = std::fs::read(&real_store).unwrap();
+        let junction = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(authority_dir(&root))
+            .arg(&elsewhere)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(junction.success());
+        let refused = void_without_key(&root, &authority_store_path(&root)).unwrap_err();
+        assert_eq!(refused.code, FailureCode::CapabilityDenied);
+        assert_eq!(std::fs::read(&real_store).unwrap(), before);
+        assert!(!elsewhere.join("full_control.json.void").exists());
+        // The revoke reports both reasons and changes nothing there either.
+        let key_path = authority_key_path(&root);
+        files::write_private_atomic(&key_path, &key).unwrap();
+        let alias = elsewhere.join("alias.key");
+        std::fs::hard_link(&key_path, &alias).unwrap();
+        let both = revoke_if_present(&root).unwrap_err();
+        assert!(is_not_private(&both), "{}", both.message);
+        assert!(
+            both.message.contains("could not be removed"),
+            "{}",
+            both.message
+        );
+        assert_eq!(std::fs::read(&real_store).unwrap(), before);
+        std::fs::remove_dir(authority_dir(&root)).unwrap();
+
+        // A real folder: the revoke that meets the second name removes the store.
+        let dir = authority_dir(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_path = authority_key_path(&root);
+        let store = authority_store_path(&root);
+        files::write_private_atomic(&key_path, &key).unwrap();
+        grant_local(
+            &store,
+            &key,
+            AuthorityMode::FullUser,
+            60_000,
+            "S-1-5-21-1".into(),
+            42,
+            "session-a".into(),
+            1_000,
+        )
+        .unwrap();
+        let alias = dir.join("alias.key");
+        std::fs::hard_link(&key_path, &alias).unwrap();
+        assert_eq!(
+            revoke_if_present(&root).unwrap(),
+            Some(INITIAL_AUTHORITY_EPOCH)
+        );
+        assert!(std::fs::symlink_metadata(&store).is_err());
+        std::fs::remove_file(&alias).unwrap();
+        assert!(check_desktop_input(&store, &key, "S-1-5-21-1", 42, "session-a", 2_000).is_err());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
