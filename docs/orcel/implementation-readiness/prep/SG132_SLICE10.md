@@ -178,6 +178,11 @@ approvals usable with nothing shown on screen.
 | orceld trusts a service answer for another approval | The answer must name the same `standing_id`; a refused standing `Authorize` runs nothing | `fc_dispatch_a_refused_or_unconfirmed_standing_authorize_runs_nothing` |
 | A covered dispatch not audited | Each `Authorize` writes its record with the `standing_id` before answering | `standing_covers_only_its_scope_client_and_task`; `fc_dispatch_standing_covers_a_matching_run_but_a_commit_still_asks` |
 | A restart keeps a standing approval in effect | The record persists with its lease; it needs a fresh heartbeat | `standing_survives_a_restart_only_as_its_lease_does_and_needs_the_indicator_again` |
+| A covered run in folders the caller chose, or in the lease's whole roots (salvaged from #847) | The service's `Authorize` answer names the approval's recorded folders; orceld requires them to equal the folders the service listed, and hands only those to the worker; a covered dispatch without them runs nothing | `standing_answer_names_the_recorded_folders`; `fc_dispatch_a_refused_or_unconfirmed_standing_authorize_runs_nothing`; `fc_dispatch_standing_covers_a_run_only_with_its_pinned_contents_and_file` |
+| A standing folder that is not the folder its name showed: a junction or link, moved since the grant, missing, or matched only by a Unicode case fold (salvaged from #847) | The worker keeps only folders whose resolved path is spelled as recorded, inside the lease's roots; paths compare ASCII case only; a hard-linked program never starts | `fc_worker_standing_folders_are_real_folders`; `fc_worker_standing_folder_that_is_a_junction_covers_nothing`; `fc_worker_standing_folder_moved_after_approval_covers_nothing`; `fc_worker_standing_run_never_works_in_a_folder_outside_through_a_junction`; `fc_worker_standing_run_never_starts_a_program_outside_through_a_junction`; `fc_worker_standing_folders_are_not_matched_by_a_case_lookalike` |
+| A standing folder swapped while a covered run starts (salvaged from #847) | The worker holds each standing folder and the working folder open without delete sharing until the run ends, checks each handle's final path, and right before the start checks through each handle that none became a link or junction | `fc_worker_a_held_folder_cannot_be_replaced_and_a_conversion_is_seen` |
+| A covered job keeps running after its standing approval ends (salvaged from #847) | `StandingRevoke` and the approval's own expiry end the jobs of the dispatches it covered, and no other job of its lease; `DispatchActive` of a covered dispatch rechecks the approval and the indicator | `standing_revoke_ends_the_jobs_it_covered`; `standing_expiry_ends_the_jobs_it_covered` |
+| A changed PC clock extends or revives an indicator heartbeat (salvaged from #847) | The heartbeat's age is by a monotonic clock (`GetTickCount64`); one from the future is not live | `standing_dispatch_active_needs_a_live_indicator_by_the_monotonic_clock` |
 
 ## 6. UNVERIFIED (founder run)
 
@@ -214,6 +219,10 @@ All of these wait for WP1-12 (no heartbeat exists, so the installed service refu
 9. **An error asks nothing.** When orceld cannot list the standing approvals (`port.standing()` fails, for example
    the service is unreachable), the dispatch is refused rather than falling back to the per-action prompt: the
    service's `Authorize` would refuse anyway, so asking would only cost the person a prompt for nothing.
+10. **Open founder question: `run` under a lease that writes files.** File writes in the lease's folders ask
+    nothing, and a pin is of one file, not of what the program loads or reads beside it. Refusing standing `run`
+    under a lease with the filesystem executor (proposed in #847) would close that, but every lease with roots has
+    the filesystem executor today, so no standing approval could cover anything. Not decided; unchanged here.
 
 ## 8. Tests
 

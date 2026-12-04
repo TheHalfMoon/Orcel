@@ -94,9 +94,9 @@ pub fn operation_capability(operation: &str) -> Option<&'static str> {
 }
 
 /// Whether two program paths name the same file, compared as the roots are
-/// (case-insensitive, either slash).
+/// (ASCII case-insensitive, either slash).
 pub fn same_program(left: &str, right: &str) -> bool {
-    let normalize = |text: &str| text.replace('/', "\\").to_lowercase();
+    let normalize = |text: &str| text.replace('/', "\\").to_ascii_lowercase();
     normalize(left) == normalize(right)
 }
 
@@ -605,9 +605,11 @@ pub struct StandingRecord {
     pub ended_by: Option<String>,
 }
 
-/// One indicator heartbeat the service observed (in memory only). Only the
-/// test seam makes one until WP1-12 adds the indicator's `Heartbeat`, so
-/// outside tests the list stays empty and standing approvals fail closed.
+/// One indicator heartbeat the service observed (in memory only), at the
+/// service's monotonic clock: a change of the PC's clock neither extends nor
+/// revives one. Only the test seam makes one until WP1-12 adds the
+/// indicator's `Heartbeat`, so outside tests the list stays empty and
+/// standing approvals fail closed.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct IndicatorBeat {
@@ -617,12 +619,16 @@ pub(super) struct IndicatorBeat {
 }
 
 impl AuthorityCore {
-    /// Whether an indicator heartbeat of this user's logon session is live.
-    pub(super) fn indicator_alive(&self, sid: &str, logon_session_id: u64, now: u64) -> bool {
+    /// Whether an indicator heartbeat of this user's logon session is live,
+    /// by the monotonic clock. A heartbeat from the future is not one.
+    pub(super) fn indicator_alive(&self, sid: &str, logon_session_id: u64) -> bool {
+        let now = (self.services.monotonic)();
         self.indicator_beats.iter().any(|beat| {
             beat.sid == sid
                 && beat.logon_session_id == logon_session_id
-                && now.saturating_sub(beat.at_ms) < INDICATOR_HEARTBEAT_MS
+                && now
+                    .checked_sub(beat.at_ms)
+                    .is_some_and(|age| age < INDICATOR_HEARTBEAT_MS)
         })
     }
 
@@ -630,7 +636,7 @@ impl AuthorityCore {
     /// no request records yet.
     #[cfg(test)]
     pub(crate) fn indicator_heartbeat_for_test(&mut self, caller: &CallerFacts) {
-        let now = self.now();
+        let now = (self.services.monotonic)();
         self.indicator_beats.retain(|beat| {
             !(beat.sid == caller.user_sid && beat.logon_session_id == caller.logon_session_id)
         });
@@ -796,7 +802,7 @@ impl AuthorityCore {
     /// The caller's standing approvals for `List`: each with its state and
     /// whether it is in effect now (in force and an indicator alive).
     pub(super) fn standing_list(&self, caller: &CallerFacts, now: u64) -> Vec<Value> {
-        let alive = self.indicator_alive(&caller.user_sid, caller.logon_session_id, now);
+        let alive = self.indicator_alive(&caller.user_sid, caller.logon_session_id);
         self.state
             .standing
             .iter()
@@ -827,8 +833,18 @@ impl AuthorityCore {
             .collect()
     }
 
+    /// Whether the standing approval `id` is in force now. One that is gone
+    /// is not.
+    pub(super) fn standing_in_force(&self, id: &str, now: u64) -> bool {
+        self.state
+            .standing
+            .iter()
+            .any(|record| record.approval.id == id && self.standing_ended_by(record, now).is_none())
+    }
+
     /// `StandingRevoke`: ends one of the caller's standing approvals; its
-    /// lease stays.
+    /// lease stays. The jobs of the dispatches it covered end with it, as a
+    /// lease's do with the lease (salvaged from #847; `sweep_jobs`).
     pub(super) fn standing_revoke(
         &mut self,
         caller: &CallerFacts,
@@ -882,7 +898,10 @@ impl AuthorityCore {
 
     /// `Authorize` with a standing approval: the approval is the caller's,
     /// in force, an indicator is alive, and it covers exactly this dispatch.
-    /// Returns its id for the audit record.
+    /// Returns its id, for the audit record, and its folders, which the
+    /// answer carries and orceld hands the worker (salvaged from #847): the
+    /// folders a covered operation stays in come from the service's record,
+    /// never from the caller.
     pub(super) fn check_standing_authorize(
         &self,
         caller: &CallerFacts,
@@ -891,7 +910,7 @@ impl AuthorityCore {
         claims: &AuthorizeClaims,
         claim: &StandingClaim,
         now: u64,
-    ) -> Result<String, AuthorityError> {
+    ) -> Result<(String, Vec<String>), AuthorityError> {
         let record = self
             .state
             .standing
@@ -909,7 +928,7 @@ impl AuthorityCore {
                 "the standing approval is {reason}"
             )));
         }
-        if !self.indicator_alive(&caller.user_sid, caller.logon_session_id, now) {
+        if !self.indicator_alive(&caller.user_sid, caller.logon_session_id) {
             return Err(indicator_unavailable());
         }
         let paths = claims.paths.clone().unwrap_or_default();
@@ -925,13 +944,13 @@ impl AuthorityCore {
             origin: claims.origin.as_deref(),
             now_ms: now,
         })?;
-        Ok(record.approval.id.clone())
+        Ok((record.approval.id.clone(), record.approval.roots.clone()))
     }
 
     /// `StandingBegin` and `StandingComplete` need a live indicator of the
     /// caller's logon session.
     pub(super) fn require_indicator(&self, caller: &CallerFacts) -> Result<(), AuthorityError> {
-        if self.indicator_alive(&caller.user_sid, caller.logon_session_id, self.now()) {
+        if self.indicator_alive(&caller.user_sid, caller.logon_session_id) {
             Ok(())
         } else {
             Err(indicator_unavailable())

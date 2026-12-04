@@ -208,6 +208,15 @@ impl AuthorityPort for FakePort {
             .authorized
             .push((lease_id.to_owned(), executor, claims));
         let handle = job.as_ref().map(|_| 0x4000 + 4 * u64::from(service.next));
+        // Salvaged from #847: the named approval's folders as the service
+        // recorded them.
+        let standing_roots = standing.and_then(|claim| {
+            service
+                .standing
+                .iter()
+                .find(|approval| approval.id == claim.standing_id)
+                .map(|approval| approval.roots.clone())
+        });
         Ok(service.answer.clone().unwrap_or_else(|| {
             json!({
                 "authorization_id": authorization,
@@ -215,6 +224,7 @@ impl AuthorityPort for FakePort {
                 "job_id": job,
                 "job_handle": handle,
                 "standing_id": standing.map(|claim| claim.standing_id.clone()),
+                "standing_roots": standing_roots,
             })
         }))
     }
@@ -286,6 +296,8 @@ pub(crate) struct FakeLauncher {
     pub(crate) runs: Cell<u32>,
     /// The pinned program each run was handed (review of #844).
     pub(crate) pinned: RefCell<Vec<Option<PinnedProgram>>>,
+    /// The standing folders each run was handed (salvaged from #847).
+    pub(crate) covered_roots: RefCell<Vec<Option<Vec<String>>>>,
 }
 
 impl WorkerLauncher for FakeLauncher {
@@ -294,12 +306,17 @@ impl WorkerLauncher for FakeLauncher {
         job: &JobGrant,
         roots: &[String],
         op: &WorkerOp,
-        pinned: Option<&PinnedProgram>,
+        covered: Option<&crate::fc_worker::CoveredBy>,
         confirm: &dyn Fn() -> Result<(), ProviderError>,
     ) -> Result<Value, ProviderError> {
         assert!(job.handle != 0 && job.id.starts_with("fcj-"));
         let _ = &self.service;
-        self.pinned.borrow_mut().push(pinned.cloned());
+        self.pinned
+            .borrow_mut()
+            .push(covered.map(|covered| covered.program.clone()));
+        self.covered_roots
+            .borrow_mut()
+            .push(covered.map(|covered| covered.roots.clone()));
         confirm()?;
         self.runs.set(self.runs.get() + 1);
         assert_eq!(roots, [r"C:\work".to_owned()]);
@@ -344,6 +361,7 @@ pub(crate) fn launcher(service: &FakePort) -> FakeLauncher {
         fails: None,
         runs: Cell::new(0),
         pinned: RefCell::new(Vec::new()),
+        covered_roots: RefCell::new(Vec::new()),
     }
 }
 
@@ -1753,6 +1771,12 @@ fn fc_dispatch_standing_covers_a_run_only_with_its_pinned_contents_and_file() {
     )
     .expect("covered");
     assert_eq!(*launched.pinned.borrow(), vec![Some(test_pin(REPO_TOOL))]);
+    // Salvaged from #847: and the approval's folders as the service's answer
+    // named them, never the lease's whole roots.
+    assert_eq!(
+        *launched.covered_roots.borrow(),
+        vec![Some(vec![REPO.to_owned()])]
+    );
     // A commit is never covered by the standing approval: it asks in the
     // dialog (approved here), and the worker gets no pin.
     let launched = launcher(&port);
@@ -2023,6 +2047,45 @@ fn fc_dispatch_a_refused_or_unconfirmed_standing_authorize_runs_nothing() {
     );
     assert_eq!(code(refused), Some(FailureCode::AuthorityUnavailable));
     assert_eq!(launched.runs.get(), 0);
+    // Salvaged from #847: an answer that confirms the approval but names no
+    // folders (an older service) or other folders than the service listed
+    // for it runs nothing either.
+    let standing_id = format!("sa-{}", "5".repeat(32));
+    for roots in [
+        Value::Null,
+        json!([]),
+        json!([r"C:\work"]),
+        json!([REPO, r"C:\work\other"]),
+    ] {
+        let port = standing_port(|_| {});
+        port.with(|service| {
+            service.answer = Some(json!({
+                "authorization_id": format!("az-{}", "1".repeat(32)),
+                "lease_id": lease('1', full_scope()).lease_id,
+                "job_id": format!("fcj-{}", "1".repeat(32)),
+                "job_handle": 0x4004,
+                "standing_id": standing_id,
+                "standing_roots": roots,
+            }))
+        });
+        let launched = launcher(&port);
+        let refused = crate::full_control_dispatch::run_in_worker_pinned(
+            &port,
+            &launched,
+            &approval,
+            &fc_request(&run),
+            Some(&client),
+            false,
+            5,
+            &pin,
+        );
+        assert_eq!(
+            code(refused),
+            Some(FailureCode::AuthorityUnavailable),
+            "{roots}"
+        );
+        assert_eq!(launched.runs.get(), 0, "{roots}");
+    }
     // An unreachable service lists nothing and refuses.
     let port = standing_port(|_| {});
     port.with(|service| service.unreachable = true);

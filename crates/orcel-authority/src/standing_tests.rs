@@ -845,3 +845,195 @@ fn standing_program_pins_bind_contents_and_file() -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+/// Salvaged from #847: the folders a covered dispatch stays in are the ones
+/// the service recorded for the approval, carried in its answer; orceld and
+/// the worker never take them from the caller.
+#[test]
+fn standing_answer_names_the_recorded_folders() -> Result<(), String> {
+    let dir = temp_dir("standing-roots")?;
+    let events = Events::default();
+    let mut core = open_enrolled(&dir, &events)?;
+    let (lease, standing, _) = grant_standing(&mut core, standing_scope())?;
+    let run = ok(covered(
+        &mut core,
+        &lease,
+        ExecutorClass::ShellProcess,
+        run_claims(TOOL),
+        &standing.id,
+        Some(TOOL),
+    ))?;
+    assert!(!standing.roots.is_empty());
+    assert_eq!(run["standing_roots"], serde_json::json!(standing.roots));
+    // A dispatch with its own approval names none.
+    let mut plain = run_claims(TOOL);
+    plain.request_id = "req-plain".to_owned();
+    let uncovered = ok(core.handle(
+        &orceld(),
+        Request::Authorize {
+            lease_id: lease.body.lease_id.clone(),
+            executor: ExecutorClass::ShellProcess,
+            claims: plain,
+            job_ack: true,
+            standing: None,
+        },
+    ))?;
+    assert_eq!(uncovered["standing_roots"], Value::Null);
+    assert_eq!(uncovered["standing_id"], Value::Null);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// A covered dispatch and one with its own approval under the same lease;
+/// returns both answers.
+fn covered_and_plain(
+    core: &mut AuthorityCore,
+    lease: &SignedLease,
+    standing: &StandingApproval,
+) -> Result<(Value, Value), String> {
+    let mut claims = run_claims(TOOL);
+    claims.request_id = format!("req-covered-{}", live_jobs().len());
+    let covered_answer = ok(covered(
+        core,
+        lease,
+        ExecutorClass::ShellProcess,
+        claims,
+        &standing.id,
+        Some(TOOL),
+    ))?;
+    ack_and_confirm(core, &covered_answer)?;
+    let mut plain = run_claims(TOOL);
+    plain.request_id = format!("req-plain-{}", live_jobs().len());
+    let plain_answer = ok(core.handle(
+        &orceld(),
+        Request::Authorize {
+            lease_id: lease.body.lease_id.clone(),
+            executor: ExecutorClass::ShellProcess,
+            claims: plain,
+            job_ack: true,
+            standing: None,
+        },
+    ))?;
+    ack_and_confirm(core, &plain_answer)?;
+    Ok((covered_answer, plain_answer))
+}
+
+/// Salvaged from #847: `StandingRevoke` ends the running jobs the standing
+/// approval covered, and no other job of its lease; the covered dispatch is
+/// no longer active.
+#[test]
+fn standing_revoke_ends_the_jobs_it_covered() -> Result<(), String> {
+    let dir = temp_dir("standing-revoke-jobs")?;
+    let events = Events::default();
+    let mut core = open_enrolled(&dir, &events)?;
+    let (lease, standing, _) = grant_standing(&mut core, standing_scope())?;
+    let (covered_answer, plain_answer) = covered_and_plain(&mut core, &lease, &standing)?;
+    let covered_job = str_of(&covered_answer, "job_id")?;
+    let plain_job = str_of(&plain_answer, "job_id")?;
+    assert!(live_jobs().contains(&covered_job));
+    ok(core.handle(
+        &owner(),
+        Request::StandingRevoke {
+            standing_id: standing.id.clone(),
+        },
+    ))?;
+    assert!(!live_jobs().contains(&covered_job), "the covered job ended");
+    assert!(terminated_jobs().contains(&covered_job));
+    assert!(
+        live_jobs().contains(&plain_job),
+        "the lease's other job stays"
+    );
+    core.indicator_heartbeat_for_test(&owner());
+    assert_eq!(
+        code(core.handle(
+            &orceld(),
+            Request::DispatchActive {
+                authorization_id: str_of(&covered_answer, "authorization_id")?,
+            },
+        )),
+        Some(FailureCode::LeaseInvalid)
+    );
+    // Revocation always works: the lease itself still verifies.
+    ok(core.handle(
+        &owner(),
+        Request::Verify {
+            lease_id: lease.body.lease_id.clone(),
+        },
+    ))?;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Salvaged from #847: a standing approval's own expiry ends the running
+/// jobs it covered at the next tick, and no other job of its lease.
+#[test]
+fn standing_expiry_ends_the_jobs_it_covered() -> Result<(), String> {
+    let dir = temp_dir("standing-expiry-jobs")?;
+    let events = Events::default();
+    let mut core = open_enrolled(&dir, &events)?;
+    let mut short = standing_scope();
+    short.minutes = Some(5);
+    let (lease, standing, _) = grant_standing(&mut core, short)?;
+    // Processes still run in the jobs, so the idle reaper keeps them.
+    JOBS.with(|log| log.borrow_mut().active = 1);
+    let (covered_answer, plain_answer) = covered_and_plain(&mut core, &lease, &standing)?;
+    let covered_job = str_of(&covered_answer, "job_id")?;
+    let plain_job = str_of(&plain_answer, "job_id")?;
+    // Just before its expiry nothing ends.
+    advance(5 * 60_000 - 1);
+    core.tick().map_err(|e| e.to_string())?;
+    let before_expiry = live_jobs();
+    advance(1);
+    core.tick().map_err(|e| e.to_string())?;
+    let after_expiry = live_jobs();
+    JOBS.with(|log| log.borrow_mut().active = 0);
+    assert!(before_expiry.contains(&covered_job));
+    assert!(
+        !after_expiry.contains(&covered_job),
+        "the covered job ended"
+    );
+    assert!(terminated_jobs().contains(&covered_job));
+    assert!(
+        after_expiry.contains(&plain_job),
+        "the lease's other job stays"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Salvaged from #847: `DispatchActive` of a covered dispatch asks again
+/// for a live indicator, and the heartbeat's age is by the monotonic clock,
+/// so setting the PC's clock back does not revive a stale one.
+#[test]
+fn standing_dispatch_active_needs_a_live_indicator_by_the_monotonic_clock() -> Result<(), String> {
+    let dir = temp_dir("standing-monotonic")?;
+    let events = Events::default();
+    let mut core = open_enrolled(&dir, &events)?;
+    let (lease, standing, _) = grant_standing(&mut core, standing_scope())?;
+    let answer = ok(covered(
+        &mut core,
+        &lease,
+        ExecutorClass::ShellProcess,
+        run_claims(TOOL),
+        &standing.id,
+        Some(TOOL),
+    ))?;
+    if let Some(refused) = ack_as(&mut core, &orceld(), &answer) {
+        return Err(format!("ack refused: {refused:?}"));
+    }
+    advance(INDICATOR_HEARTBEAT_MS);
+    let saved = clock();
+    set_wall_clock(saved - INDICATOR_HEARTBEAT_MS);
+    let status = ok(core.handle(&owner(), Request::Status))?;
+    assert_eq!(status["standing_approvals"]["indicator_alive"], false);
+    let active = code(core.handle(
+        &orceld(),
+        Request::DispatchActive {
+            authorization_id: str_of(&answer, "authorization_id")?,
+        },
+    ));
+    set_wall_clock(saved);
+    assert_eq!(active, Some(FailureCode::IndicatorUnavailable));
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
