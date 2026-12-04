@@ -1,232 +1,231 @@
-# Release plan: v0.1.0 to v1.0 (finite acceptance matrix)
+# Release plan: Windows Foundation (v0.2.x) to v1.0.0
 
 Status record, not an authority. It releases, signs and publishes nothing, and it grants no permission.
-Written 2026-12-02 against `main` at `91203a1a` (#877); PR states rechecked with `gh pr view` later that
-day, after #880 merged as `f8d35e46`. The per-component view stays in
-`COMPLETION_LEDGER.md`, the five-class view and the restart checkpoint in `RELEASE_READINESS.md`, and the
-grain view in `EXECUTION_FRONTIER.md`. Where they disagree with this file, they are the record and this
-file is corrected.
+First written 2026-12-02; refreshed 2026-12-04 against `main` at `08f52ac4` (#904). Merge commits were
+checked with `git log origin/main`, and open pull requests with `gh pr list` and `gh pr view`, on
+2026-12-04. The per-component view stays in `COMPLETION_LEDGER.md`, the five-class view and the restart
+checkpoint in `RELEASE_READINESS.md`, and the grain view in `EXECUTION_FRONTIER.md`. Where they disagree
+with this file, they are the record and this file is corrected.
 
 **Source of the milestones.** On 2026-12-02 the founder approved the full engineering scope and five
-milestones: v0.1.0 Windows Foundation, v0.2.0 Browser and Advanced Computer Use, v0.3.0 macOS (M2 to M5),
-v0.4.0 Linux, and v1.0, the complete Master Plan. That approval is recorded first in this file; no other
-public file holds it. The Master Plan itself is kept in the owner's private documents
-(`ORCEL_MASTER_PLAN.md:3`), so every requirement below is cited from the public readiness documents that
-derive from it, not from the private plan. Where a requirement has no public source, the row says so.
+milestones. On 2026-12-03 the founder set their versions (section 1). Both decisions are recorded first in
+this file; no other public file holds them. The Master Plan itself is kept in the owner's private
+documents, so every requirement below is cited from the public readiness documents that derive from it.
+Where a requirement has no public source, the row says so.
 
 **Rules for this file.**
 
 - **Scope is frozen per release.** A capability is in a release only if it is a row of that release's
   list below. Adding, removing or moving a row needs a founder decision, recorded here with its date.
   Engineering may finish rows early; it may not add rows.
-- **Evidence or "not verified".** A status needs a merged PR, a CI run or job, or a named test. Anything
-  else says "not verified".
+- **Evidence or "not verified".** A status needs a merged PR (with its merge commit), a CI run or job, or
+  a named test. An open PR is cited as open, never as done. Anything else says "not verified".
 - **Statuses:** qualified (merged, exact-head CI, independent review, no open work in scope; a known
-  limitation outside the acceptance may be recorded, and then the row is classed nonblocking);
-  implemented-not-qualified (merged, but a founder run, a real client or a qualification step is
-  missing); incomplete (part of the capability is not built); not-started.
-- **Classifications:** release-blocking defect (a known defect that must be fixed, or accepted in writing
-  by the founder, before the release); mandatory incomplete (in scope and not done); nonblocking (in
-  scope, done enough to release, with a recorded remainder); future (a later release).
+  limitation outside the acceptance may be recorded); implemented-not-qualified (merged, but a founder
+  run, a real client or a qualification step is missing); incomplete (part of the capability is not
+  built or not merged); not-started.
+- **Classes:** **blocker** (a known defect that must be fixed, or accepted in writing by the founder,
+  before the release); **mandatory incomplete** (in scope and not done); **nonblocking** (in scope, done
+  enough to release, with a recorded remainder); **future** (a later release).
+- **No attack walk-throughs.** This repository is public. Defects are named by effect and by the PR or
+  prep file that holds the engineering detail.
 
-## 1. Versions: reconciling the milestones with what is published
+## 1. Versions (founder decision 2026-12-03)
 
-| Fact | Evidence |
-|---|---|
-| Tag `v0.1.0` exists and is published as a GitHub release, "Orcel legacy archive - v0.1.0 (original Cotra build)", from `5feff3f1`, published 2026-10-01. It is the only tag and the only release (no drafts) | `git ls-remote --tags origin`; `gh release list`; `gh api repos/TheHalfMoon/Orcel/releases` (all checked 2026-12-02) |
-| The README already tells users that `v0.1.0` is the Cotra-era archive, not the current installer | `README.md:113` |
-| The workspace version is `0.2.0`, and so are the root, `orcel-mcp`, `orcel-relay`, `orcel-browser-worker` and `orcel-control-room` packages (set by SG-000072 A1, `094435ca`, 2026-10-04) | `Cargo.toml:28`; `package.json:3` and the four app `package.json` files |
-| The website (`apps/web/package.json`) and the Tauri Control Room (`apps/orcel-control-room/src-tauri/tauri.conf.json:3`) say `0.1.0` | those files |
-| The release workflow builds only from a `v*` tag and refuses a tag that differs from the workspace version | `.github/workflows/release.yml:19-22`, `:45-50` (Windows build), `:103-110` (Linux build) |
-
-So the founder's "v0.1.0" cannot be tagged `v0.1.0`: that tag is published, and the rule is never to
-overwrite or downgrade a published version. Tagging it would also fail the workflow's version check.
-
-**Proposed mapping (a founder decision, action F-1 in section 4).** Keep the founder's milestone names and
-scope; give each the next unused version:
-
-| Milestone (founder label) | Proposed tag | Why |
+| Milestone | Version | Notes |
 |---|---|---|
-| Windows Foundation (v0.1.0) | `v0.2.0` | Matches `Cargo.toml:28` today; never tagged or published |
-| Browser and Advanced Computer Use (v0.2.0) | `v0.3.0` | Next minor |
-| macOS (v0.3.0) | `v0.4.0` | Next minor |
-| Linux (v0.4.0) | `v0.5.0` | Next minor |
-| v1.0 | `v1.0.0` | Unchanged |
+| Windows Foundation | `v0.2.x` (first tag `v0.2.0`) | Matches the workspace version `0.2.0` (`Cargo.toml:28`); never tagged or published |
+| Qualified Windows Browser | `v0.3.0` | The milestone first named "Browser and Advanced Computer Use" (section 3) |
+| macOS | `v0.4.0` | M2 to M5 |
+| Linux | `v0.5.0` | |
+| Complete | `v1.0.0` | The complete Master Plan |
 
-The alternative, tagging Windows Foundation `v0.1.1`, would lower the declared workspace version from
-0.2.0 to 0.1.1 and put the new product on the Cotra archive's line; it is not recommended. Either way,
-the website and Control Room versions above should be brought to the chosen version in the release PR
-(not verified whether anything reads them at install time). In the rest of this file releases are named
-by milestone, with the founder's label in brackets.
+**Never overwrite `v0.1.0`.** Tag `v0.1.0` is published as "Orcel legacy archive - v0.1.0 (original
+Cotra build)" from `5feff3f1` (2026-10-01); it is the only tag and the only release (`git ls-remote --tags
+origin`, `gh release list`, checked 2026-12-02). `README.md` already tells users that it is the Cotra-era
+archive. The release workflow builds only from a `v*` tag and refuses a tag that differs from the
+workspace version (`.github/workflows/release.yml`, the version check in each build job), so a `v0.2.0`
+tag matches today.
 
-## 2. Windows Foundation [v0.1.0]: acceptance matrix
+**Engineering left from this decision (automatable):** the website (`apps/web/package.json`) and the Tauri
+Control Room (`apps/orcel-control-room/src-tauri/tauri.conf.json`) still say `0.1.0`; bring them to `0.2.0`
+in the release PR. Whether anything reads them at install time is not verified.
 
-Windows 11 x64 only. CI evidence on current `main`: run 46764355996 at `91203a1a` passed
-`Release qualification / windows-latest`, `Authority service artifact / windows-latest`,
-`Authority install E2E / windows-latest` and `Governance` (checked 2026-12-02; the run was still in
-progress for other jobs).
+## 2. Windows Foundation [v0.2.x]: acceptance matrix
+
+Windows 11 x64 only. CI evidence on `main`: run 47291271681 at `091cfa85` (#885) succeeded; run
+47304506391 at `08f52ac4` (#904) was queued when this was written (not verified). Run 46764355996 at
+`91203a1a` passed `Release qualification / windows-latest`, `Authority service artifact / windows-latest`
+and `Authority install E2E / windows-latest`.
 
 | # | Capability | Requirement and source | Status | Evidence | Remaining work | Class |
 |---|---|---|---|---|---|---|
-| W-1 | Native computer use | Desktop observation and input through orceld under a lease, every action approved (`COMPLETION_LEDGER.md:51-52`) | incomplete | SG-000128 slices 1, 1b, 2, 3a (#520, #522, #523, #521); BM-02 Tier A and Tier C C2b on CI (`RELEASE_READINESS.md:23`, `:38`); desktop input through the Full Control dispatcher #823, #826, #827, #828 (`COMPLETION_LEDGER.md:52`) | Neither adapter implements `execute_click`, so `uia.input/execute` clicks nothing (`COMPLETION_LEDGER.md:52`); SG-000128 slice 3b acting on a disposable machine (`RELEASE_READINESS.md:129`); founder-present run; the installed-service rows (founder) | mandatory incomplete |
-| W-2 | SG132 authority service | The Windows service holds the key, epoch, revocation and audit anchors out of the user's reach; enrollment, grants, Full Access leases (`COMPLETION_LEDGER.md:76-78`; runbook `prep/SG132_INSTALL_RUNBOOK.md:9-11`) | implemented-not-qualified | #808, #809, #816, #823 to #828, #831 to #833, #844 (`RELEASE_READINESS.md:91-93`); install E2E on a disposable runner: main run 44318446161 and again run 46764355996 | The founder's elevated install, Windows Hello enrollment against a real TPM, first grant and revoke, and the UNVERIFIED (founder run) rows of slices 3 to 7 (`RELEASE_READINESS.md:130`); retiring the deprecated user-readable `authority.key` store after the first real grant (`COMPLETION_LEDGER.md:52`) | mandatory incomplete |
-| W-3 | Scoped user permissions | Workspace roots, leases bound to scope, time and client; `fc_*` tools covered only inside a lease's roots; standing approvals only with the indicator (`COMPLETION_LEDGER.md:78`; `RELEASE_READINESS.md:118`) | implemented-not-qualified | fc tool surface #829, #831, #832, #833; standing approvals #844, refused with `INDICATOR_UNAVAILABLE` until WP1-12 exists; Git off by founder decision #851 (`COMPLETION_LEDGER.md:41`) | The indicator WP1-12 is not started (`RELEASE_READINESS.md:118`); `GLOBALATOMS` on the desktop host's job; the `fc_*` tools through a real MCP client with a granted lease (founder, `RELEASE_READINESS.md:130`); open hardening PRs #847 and #849 (section 6, D-10) | mandatory incomplete |
-| W-4 | Reliable remote sessions | Remote callers (relay and ChatGPT tunnel) only under a finite STRONG remote-session lease, isolated per session (`COMPLETION_LEDGER.md:58`; `README.md:154`) | implemented-not-qualified | Remote leases and origin stamping #667, #684; MC-01 #723 to #732 with three real orcelds on three OSes (`COMPLETION_LEDGER.md:58`); tunnel setup refuses changes to a running tunnel #860 (`CHANGELOG.md:7`) | The remote-session lease store's updates are not serialized, so two orcelds can lose an update, including a revoke (`prep/OB09_REMOTE_BROWSER_FULL.md:91`; D-5); concurrent approval-ledger appends need a person (`COMPLETION_LEDGER.md:58`) | release-blocking defect |
-| W-5 | Supported real browser interaction | A real installed Edge or Chrome driven under approval, with the Session Broker, Shadow and Visible modes and receipts (`COMPLETION_LEDGER.md:53-54`) | implemented-not-qualified | SG-000108 closed; SG-000122 forms #755 to #769, closeout #770; Edge 157 #771; Chromium 157 #819 and 158 #863 (A10); SG-000135 #800 to #843 under scripted consent (`RELEASE_READINESS.md:95`); the founder's PC passed the full form journey through orceld on Edge 157 (`COMPLETION_LEDGER.md:53`) | Live browser tools exist only in `live-browser-dev` builds; the release-build live browser (F4 slice 7) needs its own founder decision (`RELEASE_READINESS.md:141`); founder runs OB-01, OB-03, OB-04, OB-06, OB-07b and the SG-000122 founder-present run (`RELEASE_READINESS.md:131`); the unexplained navigation timeouts #438 and #584 (D-6) and the UDP endpoint (D-1) | mandatory incomplete |
-| W-6 | Verified ChatGPT tunnel | ChatGPT through the OpenAI Secure MCP Tunnel reaches the 26-tool core profile under a tunnel lease (`README.md:146-154`) | implemented-not-qualified | Tunnel setup, launch pin and supervisor #860; `fix395_tunnel_remote` tests (`COMPLETION_LEDGER.md:58`); a repository fixture stands in for the tunnel client in CI | No real ChatGPT run has happened: it needs the owner's OpenAI account and tunnel credentials (`docs/canonical/CURRENT.md:398`); the `browser_full` tunnel profile is development builds only and also UNVERIFIED (`prep/OB09_REMOTE_BROWSER_FULL.md:88`) | mandatory incomplete |
-| W-7 | Secure credential handling | Secrets in per-OS protected storage; the tunnel key never printed or logged; Orcel never fills, reads or types a password; credential-like content hidden in prompts (`EXECUTION_FRONTIER.md:40` XP-19; `README.md:147`; `COMPLETION_LEDGER.md:30`, `:54`) | implemented-not-qualified | XP-19 #379, #413; credential warning #691; OB-07b #820, #821, #822 | OB-07b's sign-in procedure as a founder run (`RELEASE_READINESS.md:131`); the remote-session lease store has an unkeyed checksum, so it detects corruption, not a same-user writer (`prep/OB09_REMOTE_BROWSER_FULL.md:90`); the deprecated `authority.key` store (W-2) | mandatory incomplete |
-| W-8 | Human takeover | A person can stop, take over and get authority back at any time (`COMPLETION_LEDGER.md:56`) | incomplete | Stop desktop control, `revoke all` #702, #710; grant and revoke race #701; `task.stop` #640; lease jobs end on revoke, Stop, lock and sign-out #823, #826; browser takeover OB-06 #817 | Pause and resume are not built (`COMPLETION_LEDGER.md:56`); Stop through the installed service ending an in-flight worker is UNVERIFIED (founder run); whether the Hello prompt comes to the front on `revoke all` is unchecked; the 3 s rule on the desktop (W-9) | mandatory incomplete |
-| W-9 | Manual input pauses conflicting agent input for at least 3 s (founder rule) | "Human input on an agent-owned page pauses that resource, waits 3000 ms after the last human event" (`.specgrain/specs/SG-000135.json:158`; `prep/SG-000135_ORCEL_BROWSER.md:24`) | incomplete | **Browser, enforced:** `QUIET_MS = 3_000` (`crates/orcel-browser-session/src/machine.rs:54`); orceld reads the OS's last input while the session's window is in front (`crates/orceld/src/human_input.rs:12-20`) and holds every page of the session, each input restarting the 3000 ms (`crates/orceld/src/takeover_gate.rs:44-52`). Tests: `a_human_on_the_page_refuses_reads_and_writes_as_human_takeover` (`takeover_gate.rs:792`), `after_the_quiet_the_page_must_be_observed_before_a_write` (`:809`), `ob06_every_input_restarts_the_quiet_period` (`:1576`), held at 2999 ms and released at 3000 ms (`prep/OB06_HUMAN_TAKEOVER.md:124`); B1 `tests/transitions.rs` | **Desktop, not met.** Windows desktop input is cancelled if any human input happened after the approval (`apps/orcel-computer-host/native_input_windows.go:158-167`), and the macOS and Linux native host waits only 250 ms of quiet (`apps/orcel-native-host/src/input.rs:82`). Neither holds the agent for 3 s after a person's input. Browser: no real input in any test (the founder's G run is pending, `prep/OB06_HUMAN_TAKEOVER.md:140`); Shadow sessions have no input source by design | mandatory incomplete |
-| W-10 | Audit and execution evidence | A hash-chained audit record before every dispatch, service anchors, evidence receipts per browser action (`COMPLETION_LEDGER.md:79`; `RELEASE_READINESS.md:90`) | implemented-not-qualified | WP1-03 #813; receipts #818; held-anchor fixes #853, #857; one-swap reset #874; follow-ups #878; `orceld audit-verify` | Anchors need the installed service (founder); OB-05 has had no live browser run (`COMPLETION_LEDGER.md:54`); the unbounded oplock wait (D-2); the fair-writer starvation is fixed by #880 (D-4) | release-blocking defect |
-| W-11 | Crash recovery | Interrupted work is journaled, reconciled and never re-dispatched (`COMPLETION_LEDGER.md:57`) | qualified | SG-000120 #456 to #464; #639; #720; #630 (orceld killed during an Agent run) | None in scope (`COMPLETION_LEDGER.md:57`). Known limitation, outside the acceptance: no CI run shows the app a real interrupted report | nonblocking |
-| W-12 | Install and uninstall | Verified install, update, rollback and uninstall of Orcel and of the authority service (`COMPLETION_LEDGER.md:66`, `:77`) | implemented-not-qualified | Release qualification on Windows CI (`RELEASE_READINESS.md:101`, main CI 40672122647; again in run 46764355996); #654, #659, #661, #665; authority install E2E (W-2) | A founder-present install, upgrade and uninstall journey on a disposable machine (`COMPLETION_LEDGER.md:66`); the filesystem race residuals must be decided again before any release build (`RELEASE_READINESS.md:139`); signing is a founder decision (`RELEASE_READINESS.md:137`) | mandatory incomplete |
-| W-13 | A published, verifiable release | A `v*` tag, a draft built by `release.yml`, approved in the `release` environment, then published (`COMPLETION_LEDGER.md:69`; `RELEASE_READINESS.md:144`) | not-started | The workflow exists and is separated (#673, `COMPLETION_LEDGER.md:69`); no Orcel tag or draft exists (section 1) | The version decision (F-1); everything above; the founder's approval in the `release` environment and the publish (F-9) | mandatory incomplete |
+| W-1 | Native computer use | Desktop observation and input through orceld under a lease, every action approved (`COMPLETION_LEDGER.md`, rows "Desktop observation" and "Desktop input") | incomplete | SG-000128 slices 1, 1b, 2, 3a (#520 to #523); desktop input through the Full Control dispatcher in a service-made job (#823, #826 to #828). **Open, approved:** #903 (`f250127c`) makes `uia.input/execute` act as a UI Automation pattern on the approved element, on the installed-service route only; #888 (`6697eb53`) adds the 3 s hold (W-9) | Merge #903 and #888 (D-7, D-8). Founder decision on the no-service click route (FA-9) and on the 3 s hold for semantic actions (FA-10). SG-000128 slice 3b on a disposable machine (FA-7). Founder runs through the installed service (FA-3) | mandatory incomplete |
+| W-2 | SG132 authority service | The Windows service holds the key, epoch, revocation and audit anchors out of the user's reach; enrollment, grants, Full Access leases (`COMPLETION_LEDGER.md`, "Orcel authority Windows service"; `prep/SG132_INSTALL_RUNBOOK.md`) | implemented-not-qualified | #808, #809, #816, #823 to #828, #831 to #833, #844; #897 (`45910ed6`): a key or store refused as not private voids every lease; #904 (`08f52ac4`): standing approvals bound to real folders. Install E2E on a disposable runner: runs 44318446161 and 46764355996 | The founder's elevated install (FA-1), Windows Hello enrollment against a real TPM, first grant and revoke (FA-2), and the UNVERIFIED (founder run) rows of slices 3 to 10 (FA-3). Retiring the older user-readable `authority.key` store after the first real grant | mandatory incomplete |
+| W-3 | Scoped user permissions | Workspace roots; leases bound to scope, time and client; `fc_*` tools covered only inside a lease's roots; standing approvals only with the indicator (`COMPLETION_LEDGER.md`, "Full Control dispatcher"; `prep/SG132_SLICE10.md`) | implemented-not-qualified | fc tool surface #829, #831 to #833. **Git restored** in operation classes by #885 (`091cfa85`), under the founder decision of 2026-12-02: a files-only lease covers Git reads; every Git change asks on the Windows dialog; a standing approval never covers Git; merge and destructive classes are not offered until Git runs OS-confined. Standing approvals #844, refused with `INDICATOR_UNAVAILABLE` until WP1-12; #904 holds covered runs to the service's recorded folders and ends covered jobs on revoke and expiry | The indicator WP1-12 is not started (its visual design belongs to the Design session). Founder decisions FA-11 (`run` under a file-writing lease) and FA-12 (indicator loss and covered jobs). The `fc_*` tools, including `fc_git_*`, through a real MCP client with a granted lease (FA-3). Close the stale #847 (FA-13) | mandatory incomplete |
+| W-4 | Reliable remote sessions | Remote callers (relay and ChatGPT tunnel) only under a finite STRONG remote-session lease, isolated per session (`COMPLETION_LEDGER.md`, "Multi-client isolation"; `README.md`, ChatGPT tunnel section) | implemented-not-qualified | Remote leases and origin stamping #667, #684; MC-01 #723 to #732 with three real orcelds on three OSes; tunnel setup refuses changes to a running tunnel #860. **D-5 fixed:** #889 (`419fef44`) serializes every create, renewal, revoke and pin of the remote-session lease store under one lock | MC suite for concurrent approval-ledger appends, which needs a person (`COMPLETION_LEDGER.md`, "Multi-client isolation"). Residual: the store has an unkeyed checksum and lives outside the authority service (`prep/OB09_REMOTE_BROWSER_FULL.md`, section "Not done") | mandatory incomplete |
+| W-5 | Supported real browser interaction | A real installed Edge or Chrome driven under approval, with the Session Broker, Shadow and Visible modes and receipts (`COMPLETION_LEDGER.md`, "Browser interaction" and "Orcel Browser") | implemented-not-qualified | SG-000108 closed; SG-000122 forms #755 to #769, closeout #770; Edge 157 #771; Chromium 157 #819 and 158 #863; SG-000135 #800 to #843 under scripted consent; the founder's PC drove the form journey on Edge 157. Job snapshot fix #879 (`61d11f35`, D-9). **Network enforcement:** founder decision 2026-12-03 makes the Windows Filtering Platform (WFP) the preferred OS-level enforcement; #899 (open, approved, `48f9e5e1`) is a test-only prototype with CI evidence; #887 (open, approved) records that stock engines do not run in a no-capability AppContainer | **D-1** (blocker, cause unknown). WFP: merge #899, then a real-engine run under the filters is a gate before any claim (automatable on the elevated CI runner); the production filters need the elevated installer (a later founder install). WFP enforces the engine's own sockets; it is not containment of a compromised engine. Live browser tools exist only in `live-browser-dev` builds; the release-build live browser (F4 slice 7) needs a founder decision (FA-15). Founder browser runs (FA-6). Navigation timeouts #438 and #584 (D-6) | blocker |
+| W-6 | Verified ChatGPT tunnel | ChatGPT through the OpenAI Secure MCP Tunnel reaches the 26-tool core profile under a tunnel lease (`README.md`, ChatGPT tunnel section) | implemented-not-qualified | Tunnel setup, launch pin and supervisor #860; `fix395_tunnel_remote` tests; a repository fixture stands in for the tunnel client in CI | No real ChatGPT run: it needs the owner's OpenAI account and tunnel credentials (FA-5). The `browser_full` tunnel profile is development builds only and also unverified (`prep/OB09_REMOTE_BROWSER_FULL.md`) | mandatory incomplete |
+| W-7 | Secure credential handling | Secrets in per-OS protected storage; the tunnel key never printed or logged; Orcel never fills, reads or types a password; credential-like content hidden in prompts (`EXECUTION_FRONTIER.md`, XP-19; `README.md`; `COMPLETION_LEDGER.md`) | implemented-not-qualified | XP-19 #379, #413; credential warning #691; OB-07b #820 to #822; #897 voids leases when the key store is not private | OB-07b's sign-in procedure as a founder run (FA-6). Residuals: the remote-session store's unkeyed checksum (W-4); the older `authority.key` store (W-2) | mandatory incomplete |
+| W-8 | Human takeover | A person can stop, take over and get authority back at any time (`COMPLETION_LEDGER.md`, "Stop, pause, resume, human takeover") | incomplete | Stop desktop control and `revoke all` #702, #710; grant and revoke race #701; `task.stop` #640; lease jobs end on revoke, Stop, lock and sign-out #823, #826; browser takeover OB-06 #817; revokes never refused because the audit chain is busy (#890, `625cea55`) | Pause and resume are not built. Stop through the installed service ending an in-flight worker is unverified (FA-3). The desktop 3 s rule (W-9) | mandatory incomplete |
+| W-9 | Manual input pauses conflicting agent input for at least 3 s (founder rule) | "Human input on an agent-owned page pauses that resource, waits 3000 ms after the last human event" (`.specgrain/specs/SG-000135.json`; `prep/SG-000135_ORCEL_BROWSER.md`) | incomplete | **Browser, enforced on `main`:** `QUIET_MS = 3_000` (`crates/orcel-browser-session/src/machine.rs`); orceld's takeover gate holds every page of the session and each input restarts the period (`crates/orceld/src/takeover_gate.rs`, tests `ob06_every_input_restarts_the_quiet_period` and `after_the_quiet_the_page_must_be_observed_before_a_write`). **Desktop:** #888 (open, approved, `6697eb53`) holds raw input and window actions for 3000 ms after the person's last input on Windows, and raises the macOS and Linux native host from 250 ms to 3000 ms; a test in each host pins the value to `machine.rs` | Merge #888. A real human-input run on the desktop and the browser's G run (FA-4); no test uses real human input yet. Whether the hold also applies to semantic actions (#903's hook) is a founder decision (FA-10). Shadow sessions have no input source by design | mandatory incomplete |
+| W-10 | Audit and execution evidence | A hash-chained audit record before every dispatch, service anchors, evidence receipts per browser action (`COMPLETION_LEDGER.md`, "Hash-chained audit") | implemented-not-qualified | WP1-03 #813; receipts #818; #853, #857, #874, #878; fair writers #880 (`f8d35e46`); #890 (`625cea55`): a moving deadline while the line of writers moves, and records that take authority away are never refused; `orceld audit-verify`. **Open, approved:** #886 (`c8153f01`) bounds opens, renames and deletes that wait on an oplock (D-2); #891 (caller start generation as a decimal string); #896 (`audit-verify` reports `DISPATCHED_UNRECORDED` lines) | **D-2** until #886 merges; after #886 the plain `audit.jsonl` writes and readers stay unbounded (recorded residual). Anchors need the installed service (FA-1). OB-05 has had no live browser run (FA-6) | blocker |
+| W-11 | Crash recovery | Interrupted work is journaled, reconciled and never re-dispatched (`COMPLETION_LEDGER.md`, "Crash recovery") | qualified | SG-000120 #456 to #464; #639; #720; #630 (orceld killed during an Agent run) | None in scope. Known limitation outside the acceptance: no CI run shows the app a real interrupted report | nonblocking |
+| W-12 | Install and uninstall | Verified install, update, rollback and uninstall of Orcel and of the authority service (`COMPLETION_LEDGER.md`, installer rows) | implemented-not-qualified | Release qualification on Windows CI (run 46764355996); #654, #659, #661, #665; authority install E2E (W-2) | A founder-present install, upgrade and uninstall on a disposable machine (FA-7). The filesystem race residuals must be decided again before any release build, and signing (FA-15) | mandatory incomplete |
+| W-13 | A published, verifiable release | A `v0.2.0` tag, a draft built by `release.yml`, approved in the `release` environment, then published (`COMPLETION_LEDGER.md`, release workflow row) | not-started | The workflow exists and is separated (#673); version decided 2026-12-03 (section 1); the review gate runs on a trusted `workflow_run` since #898 (`bd34135d`) | Every row above; the `0.1.0` strings in section 1; the review-gate App (FA-8); the founder's approval in the `release` environment and the publish (FA-16) | mandatory incomplete |
 
 **Counts (13 rows).** By status: qualified 1, implemented-not-qualified 8, incomplete 3, not-started 1.
-By class: release-blocking defect 2 (W-4, W-10), mandatory incomplete 10, nonblocking 1 (W-11), future 0.
+By class: **blocker 2** (W-5 through D-1, W-10 through D-2), **mandatory incomplete 10**, **nonblocking 1**
+(W-11), **future 0**.
 
-**Out of this release** (recorded so they are not mistaken for gaps): Git, off until it runs confined
-(`COMPLETION_LEDGER.md:41`); the SG-000096 Full User shell (T04 and T05 blocked, `EXECUTION_FRONTIER.md:36`);
-a planner model (`RELEASE_READINESS.md:174`); macOS and Linux (later releases); the Tauri Control Room's
-distribution, which needs the WebView2 SDK licence text first (`COMPLETION_LEDGER.md:64`) — whether the
-Control Room ships in Windows Foundation is not decided in any public file.
+Changes from the 2026-12-02 version: W-4 is no longer a blocker (D-5 fixed by #889); W-5 is now a blocker,
+because D-1 was already classed as one and sits in W-5 (the earlier version left that inconsistent).
+
+**Out of this release (class future)**, recorded so they are not mistaken for gaps:
+
+| Item | Why | Release |
+|---|---|---|
+| Git merge and destructive classes | Not offered until Git runs OS-confined (`EXECUTION_FRONTIER.md`, founder items) | v1.0.0 |
+| SG-000096 Full User shell (T04, T05) | Blocked (`EXECUTION_FRONTIER.md`) | v1.0.0 |
+| A planner model | No model has qualified (`RELEASE_READINESS.md`) | v1.0.0 |
+| Engine selection and reporting (#884, #894, both open and approved) | WPB-01a and WPB-01b belong to the Browser milestone | v0.3.0 |
+| macOS and Linux | Later milestones | v0.4.0, v0.5.0 |
+| The Tauri Control Room's distribution | Needs the WebView2 SDK licence text first (`COMPLETION_LEDGER.md`); whether it ships in Windows Foundation is not decided | not decided |
 
 ## 3. Later releases: scope lists
 
-### Browser and Advanced Computer Use [v0.2.0]
+### Qualified Windows Browser [v0.3.0]
+
+The founder named this milestone "qualified Windows Browser" on 2026-12-03. The rows below are the scope
+recorded on 2026-12-02 for "Browser and Advanced Computer Use"; whether the "advanced computer use" row
+stays in this milestone is **not determined**.
 
 | Scope item | Source | Already done | Left |
 |---|---|---|---|
-| Four engines under one Session Broker and one authorization system | The founder's directive of 2026-11-17 (`.specgrain/specs/SG-000135.json:76`; `prep/SG-000135_ORCEL_BROWSER.md:16-17`). The engine map in PR #882 (open) reads it as the BrowserOS chassis plus four engines: Browser Harness with browser-use, agent-browser, Stagehand and Obscura. That grouping is the engineering reading; the founder is to confirm it (F-12) | Chromium-family engines through the worker (Edge, Chrome, Chromium; A10 qualifications #771, #819, #863); W2-03 Stagehand outline and extract, inert (#797) | The founder's confirmation of the grouping. Obscura is not vendored yet (WPB-02, `prep/UNIFIED_INTEGRATION_SPEC.md:913`); agent-browser parity WPB-03 (`:914`); OB-10 BrowserOS packaging and import not started (`RELEASE_READINESS.md:117`) |
-| Adaptive routing | WPB-01 engine abstraction, engine reported per task, fallback never silent; WPB-04 "Obscura preferred where qualified per capability, Chromium otherwise" (`prep/UNIFIED_INTEGRATION_SPEC.md:78-79`, `:912`, `:915`) | Nothing merged | All of WPB-01 and WPB-04 |
-| Parallel sessions | OB-01 concurrent sessions with per-task budgets (`prep/SG-000135_ORCEL_BROWSER.md:29`, `:59`) | Broker with a session map, budgets and emergency stop #803 (scripted consent) | `browser_structured` has no budgets or receipts (`COMPLETION_LEDGER.md:54`); founder runs |
-| Shadow mode | OB-04 (`.specgrain/specs/SG-000135.json:297`) and SH-2 (`:226`) | #807, #842 under scripted consent | OB-04's Shadow run with human input (founder); a Shadow session cannot sign in (`COMPLETION_LEDGER.md:54`) |
-| Advanced computer use | `prep/UNIFIED_INTEGRATION_SPEC.md:904-906` (executors and indicator) and W2-01/W2-02 transplants (`COMPLETION_LEDGER.md:81`) | W2-01 HCU semantic refs and W2-02 Agent S planner, inert (#795, #798) | orceld refuses `view: "ref_tree"` until a grain amendment; W2-02 is in no shipped entry point (`COMPLETION_LEDGER.md:81`). Which further items "advanced" covers is **not determined** in a public file |
+| Four engines under one Session Broker and one authorization system | Founder directive of 2026-11-17 (`.specgrain/specs/SG-000135.json`; `prep/SG-000135_ORCEL_BROWSER.md`). The engine map in #882 (open, approved) reads it as the BrowserOS chassis plus four engines; the founder is to confirm that reading | Chromium-family engines through the worker (A10 #771, #819, #863); W2-03 Stagehand outline, inert (#797) | Confirmation of the grouping. Obscura not vendored (WPB-02); agent-browser parity (WPB-03); OB-10 BrowserOS packaging not started (`CAPABILITY_SOURCE_DISPOSITION.md` in #902, B.2) |
+| Adaptive routing | WPB-01 and WPB-04 (`prep/UNIFIED_INTEGRATION_SPEC.md`) | Open and approved: #884 (WPB-01a, choose and report a qualified engine), #894 (WPB-01b, the engine on the audit chain) | Merge #884 and #894; WPB-01c and WPB-04 |
+| Network enforcement | Founder decision 2026-12-03: WFP preferred; separate Windows account not the default | #899 prototype (open, approved); #887 measurements (open, approved) | Real-engine run under the filters (gate); Orcel-owned engine directory; persistent filters from the elevated installer; authority check of the policy before each lease |
+| Parallel sessions | OB-01 (`prep/SG-000135_ORCEL_BROWSER.md`) | Broker with session map, budgets and emergency stop #803 (scripted consent) | `browser_structured` has no budgets or receipts; founder runs |
+| Shadow mode | OB-04 and SH-2 (`.specgrain/specs/SG-000135.json`) | #807, #842 under scripted consent | OB-04's Shadow run with human input (founder) |
+| Advanced computer use | `prep/UNIFIED_INTEGRATION_SPEC.md` (executors and indicator); W2-01 and W2-02 | W2-01 HCU semantic refs and W2-02 Agent S planner, inert (#795, #798) | orceld refuses `view: "ref_tree"` until a grain amendment; W2-02 is in no shipped entry point. Further content **not determined** in a public file |
 
-### macOS [v0.3.0]: M2 to M5
+The wider gap list for this milestone is part B.2 and section C.2 of
+`prep/CAPABILITY_SOURCE_DISPOSITION.md` (#902, open): most imported browser code (uploads, the dialog log,
+the Stagehand outline, WebMCP execution, crawl and map) is merged but refused or unwired; there is no page
+PDF and no consented logged-in attach.
 
-| Scope item | Source | Already done | Left |
-|---|---|---|---|
-| M1 core (prerequisite) | `prep/MACOS_M0_READINESS.md:195-208` | SG-000136 activated #870; #834, #835, #839 to #841, #852, #856, #864, #866 to #869, #871 to #873, #875 | Real-Mac run (F-11) |
-| M2 authority: Full User lease, approval UX parity, Keychain, permission report | `prep/MACOS_M0_READINESS.md:210-217` | Nothing merged for M2 | All four slices; approval 7 (activation) and 8 (Keychain residual) |
-| M3 computer use: native host shipped, semantic actions, delivered capture and input, clipboard, browser | `prep/MACOS_M0_READINESS.md:219-227` | XP-06 and XP-11 passed on a real Mac (#425, `EXECUTION_FRONTIER.md:44`); SG-000115 inert slices (`RELEASE_READINESS.md:41-66`) | Direct-capture consent and XP-07/XP-12 delivery (founder on the Mac); SG-000115 activation (approval 11) |
-| M4 Tauri Control Room on macOS | `prep/MACOS_M0_READINESS.md:229-234` | Windows SG-000119 closed #790 | Approval 12 |
-| M5 qualification and zero-cost packaging | `prep/MACOS_M0_READINESS.md:236-244` | Unsigned dev tarball and per-user install in CI (`distribution/macos/README.md:81`) | Approvals 2 to 4 (F-10), 13; HW evidence for every matrix row |
-
-### Linux [v0.4.0]
+### macOS [v0.4.0]: M2 to M5
 
 | Scope item | Source | Already done | Left |
 |---|---|---|---|
-| Packages, install, uninstall | `COMPLETION_LEDGER.md:68`; `RELEASE_READINESS.md:101` | deb, rpm and tarball install, systemd units, tamper detection and uninstall on CI; glibc 2.39 floor #859 | Release assets beyond the existing workflow's Linux packages: not verified |
-| Approvals on a real desktop (XP-10) | `EXECUTION_FRONTIER.md:40`, `:47` | polkit approvals #364 | Real GNOME and KDE sessions with a person (`RELEASE_READINESS.md:128`) |
-| Browser launch, sink and supervision (SG-000115) | `EXECUTION_FRONTIER.md:38` | Inert slices A1 to B9b | Activation and the residuals (`RELEASE_READINESS.md:143`, `:147`) |
-| Authority service and executors | `prep/UNIFIED_INTEGRATION_SPEC.md:904`, `:906` (WPX-01, WPX-03) | Nothing merged | All |
-| A Linux app | `COMPLETION_LEDGER.md:65` | Not started | Founder decision 4 |
+| M1 core (prerequisite) | `prep/MACOS_M0_READINESS.md` | SG-000136 activated #870; follow-ups to #875 | Real-Mac run (FA-18) |
+| M2 authority | `prep/MACOS_M0_READINESS.md`, M2 | #883 (`acc33e67`): the Full User lease in the library, inert; #897 voids leases on a not-private refusal | Activation; approval UX parity; Keychain; permission report; approvals 7 and 8 |
+| M3 computer use | `prep/MACOS_M0_READINESS.md`, M3 | XP-06 and XP-11 passed on a real Mac (#425); #888 (open) raises the native host's quiet period to 3 s | Direct-capture consent and XP-07/XP-12 delivery on the Mac; SG-000115 activation |
+| M4 Tauri Control Room on macOS | `prep/MACOS_M0_READINESS.md`, M4 | Windows SG-000119 closed #790 | Approval 12 |
+| M5 qualification and packaging | `prep/MACOS_M0_READINESS.md`, M5 | Unsigned developer tarball and per-user install in CI | Approvals 2 to 4 (FA-17), 13; hardware evidence for every row |
 
-### v1.0: the complete Master Plan
+### Linux [v0.5.0]
 
-The plan is private (`ORCEL_MASTER_PLAN.md:3`); its public outline is the release sequence
-(`implementation-readiness/ROADMAP.md:35-43`) and the F5 to F8 increments, not started
-(`EXECUTION_FRONTIER.md:22`, `:39`). Public scope items beyond the four releases above:
+| Scope item | Source | Already done | Left |
+|---|---|---|---|
+| Packages, install, uninstall | `COMPLETION_LEDGER.md`; `RELEASE_READINESS.md` | deb, rpm and tarball install, systemd units, tamper detection and uninstall on CI; glibc 2.39 floor #859 | `orcel install` refuses on Linux; the L0 to L5 plan is #895 (open, approved) |
+| Approvals on a real desktop (XP-10) | `EXECUTION_FRONTIER.md` | polkit approvals #364 | Real GNOME and KDE sessions with a person |
+| Browser launch (SG-000115) | `EXECUTION_FRONTIER.md` | Inert slices A1 to B9b | Activation and residuals |
+| Authority service and executors | WPX-01, WPX-03 (`prep/UNIFIED_INTEGRATION_SPEC.md`) | Nothing merged | All |
+| A Linux app | `COMPLETION_LEDGER.md` | Not started | Founder decision |
 
-| Scope item | Source | State |
-|---|---|---|
-| A qualified AI model | `RELEASE_READINESS.md:174` | No model has qualified |
-| Multi-device (controller plus two targets, F6) | `MULTI_DEVICE_ARCHITECTURE.md`; `ROADMAP.md:41` | Not started |
-| Founder-hosted AI and voice (F7) | `EXECUTION_FRONTIER.md:20` | Not started |
-| Sandboxes (S track) | `ROADMAP.md:15`, `:41` | SG-000124 prepared only |
-| Git running confined | `COMPLETION_LEDGER.md:41` | Not started |
-| SG-000096 Full User shell (T04, T05) | `EXECUTION_FRONTIER.md:36` | Blocked |
-| Signed, notarized distribution | `RELEASE_READINESS.md:137`, `:161` | Founder decision (zero-cost rule) |
+### v1.0.0: the complete Master Plan
 
-What else v1.0 contains can only be read from the private plan: **not determined here**.
+The plan is private; its public outline is the release sequence (`implementation-readiness/ROADMAP.md`)
+and the F5 to F8 increments, not started (`EXECUTION_FRONTIER.md`). Public items beyond the four releases:
+a qualified AI model; multi-device (F6); founder-hosted AI and voice (F7); sandboxes (S track, SG-000124
+prepared only); Git merge and destructive classes once Git runs confined; the SG-000096 Full User shell;
+signed distribution (founder decision under the zero-cost rule). The rest can only be read from the
+private plan: **not determined here**.
 
-## 4. Founder action packet
+## 4. Founder action list (hardware acceptance packet)
 
-Only actions that need the owner. Agents never install, elevate, answer a UAC, Windows Hello, Touch ID or
-Orcel prompt, approve a release deployment, or publish. No step below asks anyone to turn off Gatekeeper,
-UAC, Windows Hello, SmartScreen or any other protection; where a step touches one, it raises it or uses
-the system's own per-item flow. No secret appears here: placeholders in `<...>` are the founder's own
-values.
+One consolidated list. Each item says why it needs the founder, the exact steps, the security impact,
+how it is verified and what it blocks, and who can do it: **Founder** (only the owner may), or
+**Automatable** (an engineering agent may do it; it is listed so the order is clear).
 
-Commands are copied from the runbooks named in each item and were checked on 2026-12-02 against the code
-at `91203a1a`: the CLI verbs (`crates/orcel-lifecycle/src/commands.rs`,
-`crates/orcel-lifecycle/src/authority_commands.rs:371`, `:487`, `crates/orceld/src/authority_link.rs:623`,
-`crates/orcel-authority/src/win/install.rs:136`), the CI job, step and artifact names
-(`.github/workflows/ci.yml:2064`, `:2088`, `:2110`, `:2122`, `:2140`, `:2180`) and the tunnel flags
-(`commands.rs:258-270`, `:440`, `:1518-1528`). The long Stage and Uninstall command lines are **not**
-copied: the runbook's copy is pinned to the installer and to CI by `crates/orcel-authority/tests/install_script.rs`,
-and a second copy here would not be. Take them from `prep/SG132_INSTALL_RUNBOOK.md:79-122`.
+Agents never install, elevate, answer a UAC, Windows Hello, Touch ID or Orcel prompt, approve a release
+deployment, change a repository setting, or publish. No step below turns off UAC, Windows Hello,
+SmartScreen, Gatekeeper or any other protection; where a step touches one, it raises it or uses the
+system's own per-item flow. No secret appears here: placeholders in `<...>` are the founder's own values.
 
-| Id | Action | Blocks |
-|---|---|---|
-| F-1 | Decide the version mapping (section 1) | The whole Windows Foundation release (W-13) |
-| F-2 | Elevated install of the SG132 authority service | W-2, W-3, W-10 anchors; the whole Windows Foundation release |
-| F-3 | Windows Hello enrollment, first grant, revoke, browser lease | W-2, W-3, W-8; the whole Windows Foundation release |
-| F-4 | The installed-service and real-client runs (slices 3 to 9) | W-1, W-3, W-8, W-10 |
-| F-5 | The real ChatGPT tunnel run on the founder's account | W-6 (one feature; mandatory, so the release) |
-| F-6 | Browser founder runs (forms, OB-01 to OB-07b, SH-2, the 3 s G run) | W-5, W-7, W-9 |
-| F-7 | Disposable-machine runs (SG-000128 slice 3b; install, upgrade, uninstall) | W-1, W-12 |
-| F-8 | Release decisions: residuals, release-build browser, signing | W-5, W-12, W-13 |
-| F-9 | Approve the `release` environment deployment and publish | W-13 (the release itself) |
-| F-10 | macOS approvals 2 to 4 | The macOS release |
-| F-11 | A real Mac run | The macOS release |
-| F-12 | Other decisions the docs name | Named per item |
+Runbook steps are cited by section of `prep/SG132_INSTALL_RUNBOOK.md` (the runbook), not by line. The long
+Stage and Uninstall command lines are not copied: the runbook's copy is pinned to the installer by
+`crates/orcel-authority/tests/install_script.rs`, and a second copy here would not be.
 
-### F-1. Decide the version mapping
+| Id | Action | Who | Blocks |
+|---|---|---|---|
+| FA-1 | Elevated install of the SG132 authority service | Founder | W-2, W-3, W-10 anchors; the release |
+| FA-2 | Windows Hello enrollment, first grant, revoke, browser lease (user-presence runs) | Founder | W-2, W-3, W-8; the release |
+| FA-3 | Installed-service and real-client runs (slices 3 to 10, `fc_*` and Git classes) | Founder | W-1, W-3, W-8, W-10 |
+| FA-4 | Real human-input 3 s runs (desktop and browser) | Founder | W-9, W-8 |
+| FA-5 | Real ChatGPT tunnel qualification | Founder | W-6 |
+| FA-6 | Browser founder runs (forms, OB-01, OB-03, OB-04, OB-05, OB-07b, SH-2) | Founder | W-5, W-7, W-10 |
+| FA-7 | Disposable-machine runs (SG-000128 slice 3b; install, upgrade, uninstall) | Founder | W-1, W-12 |
+| FA-8 | Review Authority GitHub App setup (#901) | Founder | W-13; the provider-independent review gate |
+| FA-9 | Decision: the no-service click route (#903) | Founder | W-1 |
+| FA-10 | Decision: the 3 s hold for semantic actions (#903 hook) | Founder | W-1, W-9 |
+| FA-11 | Decision: `run` under a file-writing lease (#904, slice 10 residual 10) | Founder | W-3 (standing approvals) |
+| FA-12 | Decision: whether indicator loss ends covered jobs | Founder | W-3 (standing approvals) |
+| FA-13 | Decision: older PRs #785, #342, #328 and the stale #847 | Founder | None in the matrix (repository hygiene) |
+| FA-14 | Decision: merge #811 (People First v5 identity) | Founder | The release's visible identity |
+| FA-15 | Release decisions: residuals, release-build browser, signing, unfixed blockers | Founder | W-5, W-12, W-13 |
+| FA-16 | Tag, approve the `release` deployment, publish | Founder | W-13 |
+| FA-17 | macOS approvals 2 to 4 | Founder | macOS [v0.4.0] |
+| FA-18 | A real Mac run | Founder | macOS [v0.4.0] |
+| EA-1 | Merge the approved PRs, one at a time (section 5) | Automatable | D-2, D-7, D-8 and the rows they name |
+| EA-2 | WFP real-engine run on the elevated CI runner | Automatable | W-5 (WFP claim) |
+| EA-3 | D-1 diagnostic runs until classified | Automatable | W-5 (D-1) |
+| EA-4 | Version strings `0.1.0` to `0.2.0` in the release PR | Automatable | W-13 |
 
-- **Why the owner:** version numbers and publication are founder decisions (`RELEASE_READINESS.md:144`).
-- **Steps:** choose between section 1's mapping (Windows Foundation = `v0.2.0`, recommended) and the
-  alternative. Record the answer in this file's section 1 with the date.
-- **Prerequisites:** none.
-- **Security:** none; a published version is never overwritten either way.
-- **Verification:** the release PR's version equals the chosen tag, and `release.yml`'s version check
-  passes on the tag push.
+### FA-1. Elevated install of the SG132 authority service
 
-### F-2. Elevated install of the SG132 authority service
-
-- **Why the owner:** it changes the machine as an administrator; only the owner may elevate and read the
-  UAC prompt (`prep/SG132_INSTALL_RUNBOOK.md:3-6`).
-- **Prerequisites** (`runbook:42-56`): User Account Control at "Always notify" (top position; this raises
-  protection, and enrollment and reset are refused otherwise); your own administrator account, not the
-  built-in one and not a standard account elevating with another's credentials; `gh` signed in; a second
-  device for reading the commit, the job log and Microsoft's TPM root.
-- **Steps** (runbook section "The procedure", `runbook:151-289`). On every UAC prompt: Show more details,
-  check the program location and the whole command line against the runbook's table, else No
-  (`runbook:58-72`).
-  1. Prove the commit (second device):
+- **Why the founder:** it changes the machine as an administrator; only the owner may elevate and read
+  the UAC prompt (runbook, introduction and "The rules this procedure enforces").
+- **Prerequisites** (runbook, "Before you start"): User Account Control at "Always notify" (this raises
+  protection; enrollment and reset are refused otherwise); your own administrator account; `gh` signed in;
+  a second device for reading the commit, the job log and Microsoft's TPM root.
+- **Steps** (runbook, "The procedure"). On every UAC prompt: Show more details, check the program location
+  and the whole command line against the runbook's table, else No (runbook, "How every elevated step is
+  started, and the check on every UAC prompt").
+  1. Prove the commit and find its two CI jobs, on the second device (runbook, step 1):
      ```powershell
      gh api repos/TheHalfMoon/Orcel/commits/<commit> --jq '.parents[].sha'
      gh api repos/TheHalfMoon/Orcel/compare/<reviewed-head>...<commit> --jq '.files | length'
      gh api repos/TheHalfMoon/Orcel/branches/main --jq '.commit.sha'
      gh run list --repo TheHalfMoon/Orcel --workflow ci.yml --branch main --event push --commit <commit>
      ```
-     In that run, `Authority service artifact / windows-latest` and `Authority install E2E / windows-latest`
-     must have passed; copy the three `AUTHORITY-ARTIFACT <sha256>  <file>` lines from step "Record the
-     SHA-256 of each file", and check the `authority-install-e2e-report` result is `pass`.
-  2. Download (normal shell):
+     `Authority service artifact / windows-latest` and `Authority install E2E / windows-latest` must have
+     passed; copy the three `AUTHORITY-ARTIFACT <sha256>  <file>` lines, and check the
+     `authority-install-e2e-report` result is `pass`.
+  2. Download (runbook, step 2):
      ```powershell
      gh run download <run-id> --repo TheHalfMoon/Orcel --name orcel-authority-windows-x64 --dir <download-folder>
      ```
-  3. Verify provenance and hashes (normal shell):
+  3. Verify provenance and hashes (runbook, step 3):
      ```powershell
      foreach ($n in 'orcel-authority.exe', 'orceld.exe', 'orcel.exe') {
        gh attestation verify (Join-Path '<download-folder>' $n) --repo TheHalfMoon/Orcel --signer-workflow TheHalfMoon/Orcel/.github/workflows/ci.yml --source-ref refs/heads/main --source-digest <commit> --deny-self-hosted-runners
        Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path '<download-folder>' $n)
      }
      ```
-  4. Stage, elevated: the runbook's **Stage** `Start-Process` line (`runbook:112`), with your folder and the
-     three hashes. The window must end with `STAGED: exactly the three files, each with its SHA-256`.
-  5. Check the staging folder's ACL against the expected output (`runbook:221-259`).
-  6. Preview, not elevated:
+  4. Stage, elevated: the runbook's **Stage** line (runbook, step 4), with your folder and the three hashes.
+     The window must end with `STAGED: exactly the three files, each with its SHA-256`.
+  5. Check the staging folder's ACL against the expected output (runbook, step 5).
+  6. Preview, not elevated (runbook, step 6):
      ```powershell
      & 'C:\Program Files\OrcelStaging\orcel-authority.exe' install --dry-run --authority-sha256 <authority-sha256> --orceld-sha256 <orceld-sha256> --orcel-sha256 <orcel-sha256>
      ```
-  7. Install, elevated:
+  7. Install, elevated (runbook, step 7):
      ```powershell
      Start-Process -Verb RunAs -FilePath 'C:\Program Files\OrcelStaging\orcel-authority.exe' -ArgumentList 'install --authority-sha256 <authority-sha256> --orceld-sha256 <orceld-sha256> --orcel-sha256 <orcel-sha256> --pause'
      ```
-  8. Check, not elevated:
+  8. Check, not elevated (runbook, step 8):
      ```powershell
      Get-Service OrcelAuthority
      & "$env:ProgramFiles\Orcel\orceld.exe" authority-status
@@ -234,25 +233,24 @@ and a second copy here would not be. Take them from `prep/SG132_INSTALL_RUNBOOK.
      Get-Content C:\ProgramData\Orcel\authority-public\lease-signing-key.json
      Get-WinEvent -LogName Application -MaxEvents 20 | Where-Object ProviderName -eq Orcel
      ```
-- **Security:** the service runs as `NT SERVICE\OrcelAuthority` with three privileges and holds the lease
-  key; the install changes exactly the seven items in `runbook:127-149` and rolls every change back on
-  failure. The binaries are not code-signed, so UAC shows "Unknown publisher"; the path, the command line
-  and the staged hashes are what identify them (`runbook:74-77`). Never elevate from an elevated terminal
-  or from Explorer's "Run as administrator".
-- **Expected verification:** `Installed.` and `The service OrcelAuthority is running.`; the service
-  Running and Automatic; `authority-status` with `"mode":"service"`; the state folder refuses your account
-  (access denied).
+- **Security impact:** adds a service running as `NT SERVICE\OrcelAuthority` that holds the lease key; the
+  install changes exactly the items in the runbook's "What the install changes on the PC" and rolls every
+  change back on failure. The binaries are not code-signed, so UAC shows "Unknown publisher"; the path, the
+  command line and the staged hashes identify them. Never elevate from an elevated terminal or from
+  Explorer's "Run as administrator".
+- **Verification:** `Installed.` and `The service OrcelAuthority is running.`; the service Running and
+  Automatic; `authority-status` reports `"mode":"service"`; the state folder refuses your account.
+- **Blocks:** W-2, W-3, the W-10 anchors, and FA-2, FA-3, FA-6 (Full Access runs); so the release.
 
-### F-3. Windows Hello enrollment, first grant, revoke and a browser lease
+### FA-2. Windows Hello enrollment, first grant, revoke and a browser lease
 
-- **Why the owner:** Windows Hello and the Orcel Authority box are the human gate; an agent answering
-  them would be manufactured consent (`RELEASE_READINESS.md:130`).
-- **Prerequisites:** F-2 done; Windows Hello set up (PIN or fingerprint recommended over face).
-- **Steps** (`runbook:291-331`):
-  1. Check the pinned TPM root, not elevated (`runbook:293-309`): the thumbprint must be
-     `D4FFDB19BA590FFFAA34DB5F4B568706A2978436` and the SHA-256
-     `870c7a35ceab3d59979f2c6a524042d404cb71518004350925fb2ced79a999da`; compare both with Microsoft's
-     published certificate on the second device. `orcel authority status` must say
+- **Why the founder:** Windows Hello and the Orcel Authority box are the human gate; an agent answering
+  them would be manufactured consent.
+- **Prerequisites:** FA-1; Windows Hello set up (PIN or fingerprint recommended over face).
+- **Steps** (runbook, "After install: enroll, then a first grant (slice 2)"):
+  1. Check the pinned TPM root, not elevated: thumbprint `D4FFDB19BA590FFFAA34DB5F4B568706A2978436`,
+     SHA-256 `870c7a35ceab3d59979f2c6a524042d404cb71518004350925fb2ced79a999da`; compare both with
+     Microsoft's published certificate on the second device. `orcel authority status` must say
      `enrollment available true` and `UAC always notify on secure desktop true`.
   2. Enroll, elevated:
      ```powershell
@@ -266,38 +264,60 @@ and a second copy here would not be. Take them from `prep/SG132_INSTALL_RUNBOOK.
      the epoch is higher.
   5. Browser Full Access for a local session:
      `& "$env:ProgramFiles\Orcel\orcel.exe" browser grant --session <bs-...> --client-ref <cl-...> --origin https://<site>`.
-     A remote (`cl-remote-...`) reference must be refused.
-  6. Event Viewer, Application, source Orcel: 4102, 4104, 4101.
-- **Security:** a lease lets an agent act without a per-action prompt inside its scope and time; refuse
-  any box whose code you did not just start (`runbook:333-343`). Hello is not an independent gate; the
-  box after an observed unlock is.
-- **Expected verification:** the steps' outputs above; the first real enrollment is also the first parse
-  of real attestation output (`COMPLETION_LEDGER.md:76`), so a "cannot be attested" refusal is a finding
-  to report, not to work around.
+     A remote (`cl-remote-...`) reference must be refused (founder decision 2026-11-23: no remote lease
+     coverage).
+  6. Event Viewer, Application, source Orcel: events 4102, 4104, 4101.
+- **Security impact:** a lease lets an agent act without a per-action prompt inside its scope and time
+  (file writes in its folders; Git reads under a files-only lease); every Git change, program run and
+  desktop action still asks. Refuse any box whose code you did not just start (runbook, "The one-time code
+  is a link, not a secret").
+- **Verification:** the outputs above. The first real enrollment is also the first parse of real
+  attestation output, so a "cannot be attested" refusal is a finding to report, not to work around.
+- **Blocks:** W-2, W-3, W-8 and FA-3; so the release.
 
-### F-4. Installed-service and real-client runs
+### FA-3. Installed-service and real-client runs
 
-- **Why the owner:** each needs the installed service and a person answering prompts.
-- **Prerequisites:** F-2 and F-3.
-- **Steps:** the UNVERIFIED (founder run) rows of `prep/SG132_SLICE3.md` to `prep/SG132_SLICE7.md` (handle
-  duplication into a real orceld, Stop ending an in-flight worker, job UI limits on a service-made job, a
-  desktop outcome in the service's audit, audit anchors) and the `fc_*` tools through a real MCP client
-  with a lease granted to its reference (`prep/SG132_SLICE9.md` section 6), each as that file describes.
-  Skip the Git steps until scoped Git is restored: Git has been off since #851 and every Git tool refuses
-  (`COMPLETION_LEDGER.md:41`).
-- **Security:** a granted lease is live authority; use a disposable workspace folder, and revoke at the
-  end.
-- **Expected verification:** each row's expected result in its prep file; `orceld audit-verify` intact
-  with anchors.
+- **Why the founder:** each needs the installed service and a person answering prompts.
+- **Prerequisites:** FA-1, FA-2; a disposable workspace folder that is a Git repository.
+- **Steps:** the "UNVERIFIED (founder run)" rows and sections of `prep/SG132_SLICE3.md` to `prep/SG132_SLICE10.md`
+  (handle duplication into a real orceld, Stop ending an in-flight worker, job UI limits on a service-made
+  job, a desktop outcome in the service's audit, audit anchors), and the `fc_*` tools through a real MCP
+  client with a lease granted to its reference (`prep/SG132_SLICE9.md`, section 6, "Not done; next steps"). For Git (#885): under a
+  files-only lease, `fc_git_status`, `fc_git_diff` and `fc_git_log` run without a prompt; `fc_git_stage`,
+  `fc_git_commit` and `fc_git_branch_create` each raise the Windows dialog, and denying one leaves the
+  repository unchanged. If FA-11 and FA-12 are answered and WP1-12 exists, the standing-approval rows of
+  slice 10.
+- **Security impact:** a granted lease is live authority on this PC; use the disposable folder and revoke
+  at the end.
+- **Verification:** each row's expected result in its prep file; `orceld audit-verify` intact with
+  anchors.
+- **Blocks:** W-1, W-3, W-8, W-10 qualification.
 
-### F-5. The real ChatGPT tunnel run on the founder's account
+### FA-4. Real human-input 3 s runs
 
-- **Why the owner:** it needs the owner's OpenAI account, tunnel id and runtime key, and the owner's
-  STRONG approval at the PC (`docs/canonical/CURRENT.md:398`; `prep/OB09_REMOTE_BROWSER_FULL.md:88`).
-- **Prerequisites:** an installed Orcel with a workspace (`README.md:139-147`); the official OpenAI tunnel
-  client and a tunnel id and runtime key, created as OpenAI documents (`README.md:108`); for
-  `browser_full`, a development build and ChatGPT allowing write tools on the founder's plan.
-- **Steps** (`README.md:146-154`):
+- **Why the founder:** the rule is about a real person's input; no test uses real human input, and
+  synthetic input is what the hold is built to tell apart from the person.
+- **Prerequisites:** #888 merged (desktop); FA-1 and FA-2 for a desktop lease; a `live-browser-dev` build
+  for the browser.
+- **Steps:**
+  1. Desktop: grant a lease, start an agent desktop input task on a disposable window (for example
+     Notepad with a new file), and type or move the mouse while it runs. The agent must hold with
+     `user_active` while you act and for 3 s after, then continue only after observing again; an action
+     you interrupted mid-way reports `outcome_unknown` and is not repeated.
+  2. Browser: OB-06's G run (`prep/OB06_HUMAN_TAKEOVER.md`, section 7): edit a Visible session's page while
+     the agent runs; it must wait three quiet seconds, observe again and keep your edits.
+- **Security impact:** none beyond the lease; the hold only refuses agent input.
+- **Verification:** `user_active` or `HUMAN_TAKEOVER` while you act and for 3 s after, in the tool result
+  and in the audit chain.
+- **Blocks:** W-9 and W-8 qualification.
+
+### FA-5. Real ChatGPT tunnel qualification
+
+- **Why the founder:** it needs the owner's OpenAI account, tunnel id and runtime key, and the owner's
+  STRONG approval at the PC (`docs/canonical/CURRENT.md`; `prep/OB09_REMOTE_BROWSER_FULL.md`).
+- **Prerequisites:** an installed Orcel with a workspace; the official OpenAI tunnel client and a tunnel id
+  and runtime key, created as OpenAI documents.
+- **Steps** (`README.md`, sections "Configure" and "Connect ChatGPT"):
   1. `orcel tunnel setup --client C:\path\to\tunnel-client.exe --tunnel-id tunnel_<id>` (the key is asked
      without echo, or `--key-file <path>`).
   2. `orcel start`.
@@ -306,162 +326,241 @@ and a second copy here would not be. Take them from `prep/SG132_INSTALL_RUNBOOK.
      `--read-mode` narrow it).
   5. From ChatGPT: list tools (26 core tools expected), run a read, then a report task whose commit you
      approve on the PC, and one you deny.
-  6. `orcel tunnel revoke`, then a ChatGPT call must fail with `REMOTE_SESSION_INACTIVE`.
-  7. Optional, development builds only: repeat with `--profile browser_full` (a separate setup; every
-     page action asks on the PC).
-- **Security:** the tunnel exposes the core profile to the ChatGPT account for the lease's lifetime;
-  the runtime key is stored only in the protected local folder and never printed. Do not paste the key
-  into any chat or issue.
-- **Expected verification:** the tool count, the approved file verified, the denied one absent, the
-  revoke refusing; `orcel doctor` passing. Record the transcript privately, as F4 slice 4 was
-  (`COMPLETION_LEDGER.md:87`).
+  6. `orcel tunnel revoke`; a ChatGPT call must then fail with `REMOTE_SESSION_INACTIVE`.
+  7. Optional, development builds only: repeat with `--profile browser_full`; every consequential page
+     action asks on the PC.
+- **Security impact:** the tunnel exposes the core profile to that ChatGPT account for the lease's
+  lifetime; the runtime key is stored only in the protected local folder and never printed. Do not paste
+  the key into any chat or issue.
+- **Verification:** the tool count; the approved file present and verified, the denied one absent; the
+  revoke refusing; `orcel doctor` passing. Keep the transcript private.
+- **Blocks:** W-6.
 
-### F-6. Browser founder runs, including the 3 s rule
+### FA-6. Browser founder runs
 
-- **Why the owner:** a person must answer the prompts and give the human input; the E2E's consent is a
-  test-only feature (`RELEASE_READINESS.md:131`).
-- **Prerequisites:** a `live-browser-dev` build on Windows; F-3 for Full Access runs.
-- **Steps:** the founder-present run in `prep/SG-000122.md` (section "Founder-present run", line 172);
-  OB-01 and OB-03 with real dialogs; OB-04's Shadow run with human input (`prep/OB04_MODES_PROFILES.md`);
-  OB-06's G run (`prep/OB06_HUMAN_TAKEOVER.md:140`: edit a Visible session's page while the agent runs;
-  the agent must wait three quiet seconds, observe again and keep the edits); OB-07b's sign-in procedure
-  (`prep/OB07B_VAULT_AUTOFILL.md:50`; Orcel never types the password); SH-2 (`prep/SH2_MODE_SWITCH.md`).
-- **Security:** use an Orcel-managed profile, never a personal one; no real purchases or posts.
-- **Expected verification:** `HUMAN_TAKEOVER` refusals while you type and for 3 s after; receipts verify
-  with `orceld audit-verify --receipts`.
+- **Why the founder:** a person must answer the prompts; the E2E consent is a test-only feature.
+- **Prerequisites:** a `live-browser-dev` build on Windows; FA-2 for Full Access runs.
+- **Steps:** the founder-present run in `prep/SG-000122.md` (section "Founder-present run"); OB-01 and
+  OB-03 with real dialogs; OB-04's Shadow run (`prep/OB04_MODES_PROFILES.md`); OB-05 receipts on a live
+  run; OB-07b's sign-in procedure (`prep/OB07B_VAULT_AUTOFILL.md`; Orcel never types the password); SH-2
+  (`prep/SH2_MODE_SWITCH.md`).
+- **Security impact:** use an Orcel-managed profile, never a personal one; no real purchases or posts.
+- **Verification:** each prep file's expected results; receipts verify with
+  `orceld audit-verify --receipts`.
+- **Blocks:** W-5, W-7, W-10 (OB-05) qualification.
 
-### F-7. Disposable-machine runs
+### FA-7. Disposable-machine runs
 
-- **Why the owner:** a STRONG Windows Hello lease on a disposable machine, never the live desktop
-  (`RELEASE_READINESS.md:129`), and a person through install, upgrade and uninstall
-  (`COMPLETION_LEDGER.md:66`).
-- **Prerequisites:** an isolated Windows VM or spare PC (`RELEASE_READINESS.md:162`); a release candidate
-  from a manual CI run (artifact `orcel-release-candidate-<sha>`, `.github/workflows/ci.yml:1733`).
-- **Steps:** SG-000128 slice 3b, the cdb-s02 plan acting through the scoped read; then `.\orcel.exe install`,
-  `orcel doctor`, `orcel update --source <folder> --check`, `orcel update --source <folder>`,
-  `orcel rollback`, `orcel uninstall` (`README.md:124-128`, `:215-227`).
-- **Security:** the lease drives real input on that machine only.
-- **Expected verification:** slice 3b's acceptance; `orcel doctor` passing after each step; uninstall
-  listing what it kept.
+- **Why the founder:** a STRONG Windows Hello lease on a disposable machine, never the live desktop, and a
+  person through install, upgrade and uninstall.
+- **Prerequisites:** an isolated Windows VM or spare PC; a release candidate from a manual CI run
+  (artifact `orcel-release-candidate-<sha>`).
+- **Steps:** SG-000128 slice 3b acting through the scoped read; then `.\orcel.exe install`, `orcel doctor`,
+  `orcel update --source <folder> --check`, `orcel update --source <folder>`, `orcel rollback`,
+  `orcel uninstall` (`README.md`, sections "Install", "Update" and "Uninstall").
+- **Security impact:** the lease drives real input on that machine only.
+- **Verification:** slice 3b's acceptance; `orcel doctor` passing after each step; uninstall lists what it
+  kept.
+- **Blocks:** W-1, W-12.
 
-### F-8. Release decisions
+### FA-8. Review Authority GitHub App setup (#901)
 
-- **Why the owner:** each accepts a risk or changes what ships (`RELEASE_READINESS.md:133-155`).
-- **Items:** (a) the filesystem race residuals, accepted for development builds only and to be decided
-  again before any release build (`RELEASE_READINESS.md:139`); (b) F4 slice 7, the live browser in
-  release builds (`:141`); without it, W-5 cannot ship in a release build; (c) signing: ship unsigned
-  with checksums and attestations as `README.md:94` describes, or not (`:137`); (d) the open defects in
-  section 6 that are not fixed in time: fix or accept in writing.
-- **Security:** each is a stated residual; accepting one is recorded with its date.
+- **Why the founder:** it creates a GitHub App, an environment, a secret and a ruleset change; these are
+  repository settings only the owner changes. #898 (`bd34135d`) already replaced the blocked
+  `pull_request_target` gate with a trusted `workflow_run` gate; #901 makes the gate's result a check run
+  from a dedicated App, so the ruleset no longer depends on who posted a commit status.
+- **Steps** (`docs/governance/2026-12-04-review-authority-app.md` on #901's branch):
+  1. Register the App with Checks: read and write and Metadata: read, no webhook, installable on this
+     account only. Create the `review-authority` environment with the single branch rule `main` and no
+     reviewers, before storing any key. Install the App on Orcel only, then store the key and the client id
+     in the environment.
+  2. Merge #901 (the existing status still satisfies the ruleset); run qualification Q1: the App's check run
+     appears on a PR head.
+  3. In ruleset 24456712, replace `Alibaba OCR Delegation` with `Orcel review gate` pinned to the App's
+     `integration_id` (the PUT body is in the packet); set `REVIEW_GATE_APP_REQUIRED=true`; run
+     qualification Q2, the live negative control, from your own admin account.
+  4. A follow-up PR (automatable) removes the `pending` job and the commit status step.
+- **Security impact:** the App key can only be used from a main-only environment and only writes checks;
+  the gate stops depending on any one review provider.
+- **Verification:** Q1 and Q2 as the packet describes.
+- **Blocks:** the provider-independent review gate; not any capability row. Merging continues on the
+  existing status until then.
+
+### FA-9. Decision: the no-service click route (#903)
+
+- **Why the founder:** it decides whether a path without the authority service may act at all.
+- **Question:** #903 makes `uia.input/execute` act only when the authority service is installed (a service
+  lease, a service-made job, a per-action approval). Without the service, the deprecated in-process route
+  still actuates nothing and now refuses before the prompt. Keep it that way (recommended by #903), or
+  build a no-service route?
+- **Security impact:** keeping it means no desktop click without the service; building one adds an
+  authority path outside the service.
+- **Verification:** the answer recorded in `prep/SG132_SLICE7.md` and here.
+- **Blocks:** W-1's final shape (not #903's merge).
+
+### FA-10. Decision: the 3 s hold for semantic actions
+
+- **Question:** #888 holds raw input and window actions; #903 adds a marked no-op hook for semantic
+  actions (Invoke, Toggle, Select, ExpandCollapse). Should the 3 s hold apply to them too?
+- **Security impact:** applying it means a person's input also pauses semantic actions; not applying it
+  lets a semantic action land while the person is active.
+- **Verification:** the answer recorded in #903's follow-up and in `ORCEL_COMPUTER_HOST_2.md` section 6.1.
+- **Blocks:** W-1, W-9.
+
+### FA-11. Decision: `run` under a file-writing lease
+
+- **Question** (#904; `prep/SG132_SLICE10.md`, residual 10): file writes in a lease's folders ask nothing,
+  and a standing pin covers one program file, not what it loads or reads beside it. Refuse standing
+  approvals that name `run` under a lease with the filesystem executor, or leave them?
+- **Security impact:** refusing closes the gap but makes every standing approval inert today, because every
+  lease with roots has the filesystem executor.
+- **Verification:** the answer recorded in `prep/SG132_SLICE10.md`.
+- **Blocks:** standing approvals in W-3 (inert until WP1-12 either way).
+
+### FA-12. Decision: whether indicator loss ends covered jobs
+
+- **Question:** today a lost indicator heartbeat refuses new covered dispatches and `DispatchActive`
+  rechecks it, while `sweep_jobs` ends a covered job only when its standing approval ends (#904). Should a
+  lost indicator also end jobs already running under a standing approval?
+- **Security impact:** ending them makes the indicator a live condition of covered work; not ending them
+  lets running work finish unseen.
+- **Verification:** the answer recorded in `prep/SG132_SLICE10.md`; WP1-12 implements it.
+- **Blocks:** standing approvals in W-3.
+
+### FA-13. Decision: older PRs #785, #342, #328 and the stale #847
+
+- **Question:** #785 (unified platform plan, 2026-11-16), #342 (website release wording, 2026-10-17) and
+  #328 (Hala research, 2026-10-13) are open and far behind `main`. #847 is superseded: #885 carries its Git
+  item and #904 salvaged the rest. Close, refresh or keep each?
+- **Security impact:** none.
+- **Verification:** each PR's state.
+- **Blocks:** nothing in the matrix.
+
+### FA-14. Decision: merge #811 (People First v5 identity)
+
+- **Why the founder:** the identity was approved on 2026-11-18, but #811 is still open, and
+  `RELEASE_READINESS.md` records that integration waits on it and on the Design System package.
+- **Question:** merge #811 before the Windows Foundation release, or ship without it?
+- **Security impact:** none.
+- **Verification:** #811 merged, or the decision recorded in `RELEASE_READINESS.md`.
+- **Blocks:** the release's visible identity.
+
+### FA-15. Release decisions
+
+- **Why the founder:** each accepts a risk or changes what ships (`RELEASE_READINESS.md`, section 4).
+- **Items:** (a) the filesystem race residuals, accepted for development builds only and to be decided again
+  before any release build; (b) F4 slice 7, the live browser in release builds
+  (`prep/F4_SLICE7_RELEASE_BROWSER.md`); without it W-5 cannot ship in a release build; (c) signing: ship
+  unsigned with checksums and attestations as `README.md` describes, or not; (d) a blocker not fixed in
+  time (D-1, D-2): fix or accept in writing.
+- **Security impact:** each is a stated residual; accepting one is recorded with its date.
 - **Verification:** the decision recorded in `RELEASE_READINESS.md` section 4.
+- **Blocks:** W-5, W-12, W-13.
 
-### F-9. Approve the `release` environment deployment and publish
+### FA-16. Tag, approve the `release` deployment and publish
 
-- **Why the owner:** the `publish` job runs only in the `release` environment, whose only reviewer is the
-  founder (`COMPLETION_LEDGER.md:69`; `.github/workflows/release.yml:146-153`). Agents never approve it.
-- **Prerequisites:** F-1, every Windows Foundation row at qualified or accepted, the release PR merged.
+- **Why the founder:** the `publish` job runs only in the `release` environment, whose only reviewer is
+  the founder. Agents never approve it.
+- **Prerequisites:** every Windows Foundation row qualified or accepted in writing; the release PR merged.
 - **Steps:**
-  1. Tag the reviewed `main` commit and push the tag (whoever the founder names; a tag push starts the
-     build): `git tag -s v<version> -m "Orcel <version>" <commit>` and `git push origin v<version>`.
-  2. In the Release run, open "Review deployments" for `release`, read the assets the builds listed, and
-     approve. Within 30 days of the build: artifacts expire after that (`RELEASE_READINESS.md:144`).
-  3. The job creates a draft. Read it, then publish it on GitHub.
-- **Security:** the attestation proves where an asset was built, not that the build was clean; the
-  approval shows no asset contents (`COMPLETION_LEDGER.md:69`). Optional founder-only hardening named
-  there: immutable releases and a tag ruleset limiting who may push `v*` tags.
-- **Expected verification:** `gh release view v<version>`; `gh attestation verify <asset> --repo TheHalfMoon/Orcel`
-  for each asset; the checksums match.
+  1. Tag the reviewed `main` commit with the founder's SSH signing key (the key that signs commits;
+     `gpg.format ssh`) and push the tag; the push starts the build:
+     `git tag -s v0.2.0 -m "Orcel 0.2.0" <commit>` and `git push origin v0.2.0`. Never retag or delete
+     `v0.1.0`.
+  2. In the Release run, open "Review deployments" for `release`, read the asset list, and approve, within
+     30 days of the build (artifacts expire).
+  3. Read the draft the job creates, then publish it.
+- **Security impact:** the attestation proves where an asset was built, not that the build was clean.
+  Optional hardening: immutable releases and a tag ruleset limiting who may push `v*` tags.
+- **Verification:** `git tag -v v0.2.0`; `gh release view v0.2.0`;
+  `gh attestation verify <asset> --repo TheHalfMoon/Orcel` for each asset; the checksums match.
+- **Blocks:** W-13.
 
-### F-10. macOS approvals 2 to 4
+### FA-17. macOS approvals 2 to 4 (macOS [v0.4.0])
 
-- **Why the owner:** they set the supported platform and the distribution model
-  (`prep/MACOS_M0_READINESS.md:246-251`).
-- **Decisions:** (2) macOS 15.0 on Apple Silicon is the supported floor, Intel deferred; (3) the zero-cost
-  distribution model: no Apple Developer membership, source builds, an owned Homebrew tap with a
-  source-build formula, and an ad-hoc-signed development tarball, never called notarized; (4) replace the
-  quarantine-clearing instruction in `distribution/macos/README.md:36-40` with the source-build path and
-  the system's own per-item "Open Anyway" flow.
-- **Security:** (4) removes an instruction that bypasses Gatekeeper's download check; the per-item flow
-  keeps Gatekeeper on. (3) means TCC grants are lost on every rebuild (`MACOS_M0_READINESS.md:186`).
-- **Verification:** each answer recorded in `MACOS_M0_READINESS.md` section 8; (4) as a docs PR.
-- **Blocks:** the macOS release (M5 packaging and the real-Mac run's Gatekeeper item).
+- **Decisions** (`prep/MACOS_M0_READINESS.md`, section 8, "Founder approvals needed"): (2) macOS 15.0 on Apple Silicon as the floor;
+  (3) the zero-cost distribution model (no Apple Developer membership, source builds, an owned Homebrew
+  tap, an ad-hoc-signed development tarball, never called notarized); (4) replace the quarantine-clearing
+  instruction in `distribution/macos/README.md` with the source-build path and the system's per-item
+  "Open Anyway" flow.
+- **Security impact:** (4) removes an instruction that bypasses Gatekeeper's download check; (3) means
+  privacy grants are lost on every rebuild.
+- **Verification:** answers recorded under "Founder approvals needed" in `MACOS_M0_READINESS.md`; (4) as a docs PR.
+- **Blocks:** the macOS release only.
 
-### F-11. A real Mac run
+### FA-18. A real Mac run (macOS [v0.4.0])
 
-Blocks: the whole macOS release [v0.3.0, proposed tag `v0.4.0`]; nothing in Windows Foundation.
+- **Why the founder:** Touch ID, privacy grants and Gatekeeper need a person on the Mac.
+- **Steps:** build from the reviewed commit on the Mac with `MACOSX_DEPLOYMENT_TARGET=15.0` and the
+  commands in `distribution/macos/package-dev.sh`; install with `orcel install --source <folder>`; a local
+  MCP client through `orcel mcp stdio`; one report approved and one cancelled with Touch ID;
+  `orcel emergency-revoke` approved and cancelled once; restart and check the socket; `orcel uninstall`
+  (`distribution/macos/README.md`).
+- **Security impact:** an unsigned, ad-hoc-signed build; grant only what the run needs and revoke it after.
+- **Verification:** each UNVERIFIED macOS item in `COMPLETION_LEDGER.md` moves to verified with output.
+- **Blocks:** the macOS release only.
 
-- **Why the owner:** Touch ID, TCC grants and Gatekeeper need a person on the Mac
-  (`COMPLETION_LEDGER.md:67`; `prep/MACOS_M0_READINESS.md:252`).
-- **Prerequisites:** the MacBook Pro on macOS 15 or later; F-10 answered (for the Gatekeeper item);
-  Xcode command line tools, Rust and Node as the repository pins them.
-- **Steps:** build from the reviewed commit on the Mac, which is not quarantined
-  (`MACOS_M0_READINESS.md:178`). The deployment target is set as CI sets it (`.github/workflows/ci.yml:53`;
-  `MACOS_M0_READINESS.md:124`); the build and package commands are from `distribution/macos/package-dev.sh:13-19`:
-  ```bash
-  export MACOSX_DEPLOYMENT_TARGET=15.0
-  cargo build --release --locked -p orceld -p orcel-lifecycle
-  cargo build --release --locked --manifest-path apps/orcel-contain/Cargo.toml --bin orcel-contain
-  npm ci --ignore-scripts && npm run build --workspace apps/orcel-mcp
-  distribution/macos/package-dev.sh target/release apps/orcel-contain/target/release <out-dir>
-  ```
-  Then unpack, `orcel install --source <folder>`, `orcel workspace add <id> <folder>`, `orcel doctor`
-  (`distribution/macos/README.md:60-68`); a local MCP client through `orcel mcp stdio`; one report
-  approved and one cancelled with Touch ID; `orcel emergency-revoke` approved and cancelled once
-  (MAC-M1-08 HW); restart the Mac and check the socket answers; read the name macOS shows for Orcel in
-  Privacy & Security; after F-10 (4), the Gatekeeper item on a downloaded copy through the per-item flow
-  only; `orcel uninstall`.
-- **Security:** the build is unsigned and ad-hoc signed; grant nothing in Privacy & Security that the run
-  does not need, and revoke what was granted at the end.
-- **Expected verification:** each UNVERIFIED item in `COMPLETION_LEDGER.md:67` and
-  `distribution/macos/README.md:82` moves to verified, with the output recorded.
-- **Blocks:** the macOS release.
+### EA-1 to EA-4 (automatable)
 
-### F-12. Other decisions the docs name
+- **EA-1. Merge queue.** Merge the approved PRs in section 5 one at a time: `main` requires an up-to-date
+  branch, so update the next PR only after each merge, and an independent review on each final head stays
+  mandatory. Verification: the merge commit on `main` and green CI on it.
+- **EA-2. WFP real-engine run.** After #899 merges, run an installed Chromium-family engine on the runner under the
+  prototype's filters on the elevated CI runner; report which sockets were refused and allowed. The claim
+  stays "enforces the engine's own sockets"; it is not containment of a compromised engine. Nothing runs
+  elevated on a developer PC.
+- **EA-3. D-1 diagnostic.** Keep #900's report-only step running on `browser/d1-*` branches until D-1 is
+  classified. A null result does not clear D-1.
+- **EA-4. Version strings.** `apps/web/package.json` and `tauri.conf.json` from `0.1.0` to `0.2.0`.
 
-Blocks: none of these blocks Windows Foundation, except the last two rows (the Control Room, if it ships
-in Windows Foundation, and W-3's standing approvals). The rest block the release named in each row.
+## 5. Open pull requests (approved, not merged) and what each closes
 
-| Decision | Source | Blocks |
-|---|---|---|
-| Restart direction for SG-000096 T04 | `COMPLETION_LEDGER.md:55` | v1.0 (shell) |
-| SG-000115 activation and residuals | `RELEASE_READINESS.md:143`, `:147` | macOS and Linux browser |
-| macOS approvals 5 to 13 (sessions, downloads, M2 activation, Keychain, `sandbox-exec`, SkyLight, SG-000115, M4 leg, M5 release) | `prep/MACOS_M0_READINESS.md:252-260` | macOS release |
-| Real GNOME and KDE approval sessions | `RELEASE_READINESS.md:128` | Linux release |
-| macOS direct-capture consent | `RELEASE_READINESS.md:127` | macOS release (M3) |
-| A planner model | `RELEASE_READINESS.md:145` | v1.0 |
-| The WebView2 SDK licence text before distributing the Control Room | `COMPLETION_LEDGER.md:64` | The Control Room in any release |
-| Confirm the engineering reading of the four engines (section 3; PR #882) | `.specgrain/specs/SG-000135.json:76` | Browser release |
-| Whether standing approvals (WP1-14) are in Windows Foundation; #847 makes them cover nothing until decided | PR #847 | W-3 |
+Heads as of 2026-12-04. None of these is cited above as done.
 
-## 5. Not determined
+| PR | Head | Closes or advances | Matrix |
+|---|---|---|---|
+| #886 | `c8153f01` | D-2: bounded oplock waits | W-10 (blocker) |
+| #888 | `6697eb53` | D-8: desktop 3 s hold | W-9, W-1, W-8 |
+| #903 | `f250127c` | D-7: `uia.input/execute` acts, service route only (depends on #888 for the hold) | W-1 |
+| #891 | `c770cfc4` | Audit caller start generation as a decimal string | W-10 |
+| #896 | `2fb02755` | `audit-verify` reports `DISPATCHED_UNRECORDED` lines | W-10 |
+| #892 | `a6b3ab58` | Test hygiene: unique WI-05 temp directories | D-11 |
+| #899 | `48f9e5e1` | WFP prototype and CI evidence (test-only) | W-5 |
+| #887 | `a49c8b14` | AppContainer measurements; no lifetime is OS-network-confined today | W-5 |
+| #900 | `7c33dda0` | D-1 report-only diagnostic | W-5 (D-1) |
+| #901 | `776d4033` | Review gate check run from a dedicated App (FA-8) | W-13 |
+| #902 | `ebd47e7f` | Capability and source disposition matrix (docs) | all |
+| #882 | `147d5c07` | Browser engine map (docs) | v0.3.0 |
+| #884 | `0fa0994c` | WPB-01a engine selection | v0.3.0 |
+| #894 | `99f6024c` | WPB-01b engine on the audit chain | v0.3.0 |
+| #895 | `2071371c` | Linux L0 readiness and L0 to L5 plan (docs) | v0.5.0 |
 
-- Whether the founder confirms the engineering reading of the four engines (section 3), and what
-  "advanced computer use" adds beyond the cited items: no public file names the latter.
-- The rest of v1.0: the Master Plan is private.
+## 6. Not determined
+
+- Whether the founder confirms the engineering reading of the four engines, and whether "advanced computer
+  use" stays in v0.3.0.
+- The rest of v1.0.0: the Master Plan is private.
 - Whether the Control Room ships in Windows Foundation.
 - Whether anything reads the `0.1.0` in the website and Tauri configuration at install time.
-- CI state of the open PR #879 on its current head `70e98d5c` (main merged in; CI was running when this
-  was rechecked). Its earlier head's run 46735535676 had macOS jobs cancelled because no hosted runner
-  picked them up, with no step run. #880's run 46764436612 succeeded with no cancelled job, and #880 is
-  merged.
+- The cause of D-1.
 
-## 6. Known open defects for Windows Foundation
+## 7. Known open defects for Windows Foundation
 
 No attack details are recorded here; the linked PRs and prep files hold the engineering detail.
 
 | Id | Defect | Evidence | State | Class |
 |---|---|---|---|---|
-| D-1 | A confined browser job member held a UDP endpoint bound to `0.0.0.0` during `a_confined_lifetime_holds_no_network_endpoint_but_loopback`; which member and why is unexplained | CI job 142838066628 (run 46702079027, Node / windows-latest); PR #879 (head `70e98d5c`, open) adds evidence to the failure message and keeps the check as strict | Cause unknown; not fixed. Whether it is a confinement gap or a test artefact is not verified | release-blocking defect |
-| D-2 | Audit chain: opening, linking, renaming or deleting the chain or its lock can wait without limit when another program of the same user holds an opportunistic lock and never releases it | Documented in `crates/orcel-audit/src/chain.rs:53-57`, `crates/orcel-platform/src/swap.rs:17-20` and the runbook (`prep/SG132_INSTALL_RUNBOOK.md:405-408`); #878 item 5 chose docs only | Not fixed (an availability issue that needs a same-user program) | release-blocking defect (fix, or the founder accepts it in writing, F-8) |
-| D-3 | Audit chain writer accepted a chain file with a name in another folder or a short 8.3 name | Fixed by #878 (`485db04a`): the writer refuses both | Fixed. Residual: reset and move-aside do not get the other-folder check (#878, "Not verified") | nonblocking |
-| D-4 | Audit chain writers in one process could starve into `Busy` under contention, which refuses the dispatch they belong to | `concurrent_records_stay_whole_lines` failed in run 46702079027 (job 142838066876); #880 serves writers in order, merged 2026-12-02 as `f8d35e46` (CI run 46764436612 succeeded); locally 0/30 before, 30/30 after on an idle machine | Fixed. Residual: across processes the order is made unlikely to starve, not guaranteed (#880) | nonblocking |
-| D-5 | Remote-session lease store updates are not serialized across orcelds, so a concurrent update can be lost, a revoke included | `prep/OB09_REMOTE_BROWSER_FULL.md:91` | Not fixed (pre-existing, SG-000055) | release-blocking defect |
-| D-6 | Browser navigation `read: TimedOut` and download tests whose fixture is never contacted, on CI | #438, #584 (open); `RELEASE_READINESS.md:107`; `COMPLETION_LEDGER.md:107` | Cause not shown | mandatory incomplete |
-| D-7 | `uia.input/execute` clicks nothing: neither adapter implements `execute_click` | `COMPLETION_LEDGER.md:52` | Not built | mandatory incomplete |
-| D-8 | Desktop input does not hold the agent for 3 s after a person's input (W-9) | `apps/orcel-computer-host/native_input_windows.go:158-167`; `apps/orcel-native-host/src/input.rs:82` | Not built | mandatory incomplete |
-| D-9 | A browser job snapshot was refused falsely while a member was exiting | CI job 142527107061; PR #879 retries until the list settles | Fix open; it failed closed, never open | nonblocking |
-| D-10 | Standing-approval and Git-provider hardening not merged | PRs #847 and #849 (open since 2026-11-23) | Standing approvals are refused until WP1-12 and Git is off, so neither path runs today | nonblocking |
-| D-11 | CI flakes under watch | #292, #508, #512, #516, #524, #558, #583, #649, #653, #700 (`RELEASE_READINESS.md:113`) | Open | nonblocking |
+| D-1 | A confined browser job member once held a UDP endpoint bound to `0.0.0.0` during `a_confined_lifetime_holds_no_network_endpoint_but_loopback` | CI job 142838066628 (run 46702079027); the rerun passed. #879 (`61d11f35`) added holder evidence to the check. #900 (open): 0 sightings in 72 Windows Node jobs since #879, and 0 in 42 diagnostic lifetimes; `os_update_handler.exe`, seen as a job member in some lifetimes, is normal Chrome behaviour and held no endpoint | Cause unknown; unreproduced. A null result does not clear it. WFP (#899) would enforce the engine's own sockets at the OS level once qualified | blocker (classify and fix, or the founder accepts it in writing, FA-15) |
+| D-2 | Audit chain opens, renames and deletes could wait without limit when another program of the same user holds an oplock and never releases it | `crates/orcel-audit/src/chain.rs` module docs; runbook, "Lost or replaced audit chain". #890 (`625cea55`) fixed the in-process line; #886 (open, approved) bounds these steps to `Busy` after about 10 s | Open until #886 merges. Residual after #886: plain `audit.jsonl` writes and readers stay unbounded | blocker |
+| D-3 | Audit chain writer accepted a chain file named in another folder or by an 8.3 name | Fixed by #878 (`485db04a`) | Fixed. Residual: reset and move-aside lack the other-folder check | nonblocking |
+| D-4 | Audit chain writers in one process could starve into `Busy` under contention | #880 (`f8d35e46`); the remaining failure (1 of 12 Windows Rust jobs after #880) fixed by #890 (`625cea55`) | Fixed. Residual: across processes starvation is unlikely, not impossible | nonblocking |
+| D-5 | Remote-session lease store updates were not serialized across orcelds, so a revoke could be lost | #889 (`419fef44`); `prep/OB09_REMOTE_BROWSER_FULL.md` now records it serialized | Fixed. Residual: unkeyed checksum; store outside the authority service | nonblocking |
+| D-6 | Browser navigation `read: TimedOut` and download tests whose fixture is never contacted, on CI | #438, #584 (open); `RELEASE_READINESS.md` | Cause not shown | mandatory incomplete |
+| D-7 | `uia.input/execute` clicks nothing: neither adapter implements `execute_click` | `crates/orcel-provider-uia/src/lib.rs`, default `execute_click`; #903 (open, approved) | Fix approved; service route only; FA-9 open | mandatory incomplete |
+| D-8 | Desktop input does not hold the agent for 3 s after a person's input | `apps/orcel-computer-host/native_input_windows.go`; `apps/orcel-native-host/src/input.rs` (`QUIET_MS` 250 ms); #888 (open, approved) | Fix approved; real-input run FA-4; FA-10 open | mandatory incomplete |
+| D-9 | A browser job snapshot was refused falsely while a member was exiting | CI job 142527107061; #879 (`61d11f35`) | Fixed (it failed closed, never open) | nonblocking |
+| D-10 | Standing-approval and Git-provider hardening | #849 closed and carried by #885 (`091cfa85`); #847's remaining items salvaged by #904 (`08f52ac4`); #847 still open | Fixed on `main`. Residual: FA-11, FA-12; close #847 (FA-13) | nonblocking |
+| D-11 | CI flakes under watch | #292, #508, #512, #516, #524, #558, #583, #649, #653, #700 (`RELEASE_READINESS.md`); #892 (open) | Open | nonblocking |
 
-**Release-blocking items for Windows Foundation:** D-1, D-2 and D-5, and through them rows W-4 and
-W-10.
+**Blockers for Windows Foundation:** D-1 (row W-5) and D-2 (row W-10). D-2 closes when #886 merges; D-1
+needs a cause, a fix, or the founder's written acceptance.
