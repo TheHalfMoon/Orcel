@@ -39,6 +39,36 @@ Request fields are the `/1` fields (`hwnd`, `expected_pid`, `expected_start_gene
 - **Client check:** the adapter accepts a subtree reply only if its single root element is the requested runtime id. A host that ignored the field and answered with the whole window is refused.
 - **macOS and Linux native host:** it does not serve subtrees and refuses `observe_window` with `element_runtime_id` (`capability_denied`). The adapter never sends one to it.
 
+`x`, `y`, `frame_width` and `frame_height` (SG-000036 bounded execution, Windows computer host only) are a point of one capture frame of the bound window and that frame's size. All four are always given together, and the point must lie inside the frame (`invalid_request` otherwise). They appear on exactly two shapes.
+
+**Mapping the point.** The host maps the point to the screen with the origin of the capture that produced a frame of that size:
+- a Windows Graphics Capture frame covers the window's DWM extended frame bounds (`DWMWA_EXTENDED_FRAME_BOUNDS`, without the invisible resize border);
+- a PrintWindow or GDI frame covers `GetWindowRect`.
+
+A frame whose size matches neither is refused, because its origin is unknown. Every geometry read (the DPI checks, `GetWindowRect`, the DWM frame bounds, `ElementFromPoint` and the element's bounding rectangle) runs on a thread made per-monitor-aware-v2 for its duration and restored afterwards. If the thread's awareness cannot be set, the request is refused. The request is also refused unless the system DPI and the effective DPI of every monitor are 96. A DPI-unaware host would otherwise mix logical and physical coordinates. Scaled and mixed-DPI desktops stay unsupported until scaling is handled.
+
+**Point read:** `observe_window` with the four fields, and no `element_runtime_id` and no `ref_tree`. It is read only.
+- The host hit-tests the mapped point with UIA `ElementFromPoint`, using the hit only to name the element.
+- The element it reports is the one found by that runtime id inside the bound window's own tree with the bounded search above. It must be of the bound process, and its bounding rectangle must contain the point. An overlapping window, another process, or a rectangle that misses the point is `target_stale`. An unknown origin, a scaled or mixed-DPI desktop, or a thread that cannot be made per-monitor aware is `capability_denied`.
+- The answer is exactly one element, with no children and with `bounds` (its rectangle in frame coordinates). Its `patterns` also name `ExpandCollapse` when the element supports it. `bounds` appears on no other element.
+- The adapter refuses a reply that is not exactly one childless element whose `bounds` contain the point. The kernel then requires the whole proposed region the point was derived from to lie inside `bounds`. A proposal that straddles two elements, or a point that landed on a neighbour, never binds an element.
+
+**Point-bound semantic action:** `semantic_action` with the four fields, `element_runtime_id` and `expected_element` (required: `invalid_request` without it). Only `invoke`, `toggle`, `select` and `expand_collapse` may be point-bound, and `expand_collapse` exists only point-bound. The worker:
+1. calls the human-priority hook (`semanticHumanPriorityHold`, a marked no-op until the founder confirms the PR #888 rule for semantic actions), so every check below runs after any hold;
+2. checks the window binding;
+3. finds the named element by its runtime id;
+4. maps and hit-tests the point again, and requires the element there to be the named element (inside the bound window and process, containing the point);
+5. compares `expected_element`;
+6. calls only the one named pattern.
+
+`expand_collapse` expands a collapsed or partly expanded element and collapses an expanded one; a leaf node is `target_stale`. Any refusal of a point-bound action, including an unknown origin, a scaled desktop or an awareness failure, is `target_stale`, with nothing called. Only the point read reports those geometry refusals as `capability_denied`. No pointer, keyboard or other synthetic input is ever sent, and there is no coordinate fallback.
+
+**Residuals.**
+- Steps 4 to 6 are not atomic. An application that moves the approved element between them still gets the pattern call on that same element, never on another one.
+- A UIA runtime id is unique only while its element lives, so an application that reuses the approved element's id for a new element at the same point, with the same identity, passes the checks. That is still confined to the bound window of the approved process.
+
+The macOS and Linux native host serves neither shape. The adapter refuses both with `capability_denied` before sending anything.
+
 Under `/2` the host refuses an unknown field with `invalid_request`. Under `/1` it keeps ignoring unknown fields, as it always did. In particular, a `/1` frame that carries `window` has that field ignored, whatever its JSON type: the `/1` request shape has no `window` field, and only the strict `/2` path decodes it.
 
 ### 2.2 Response frame
@@ -273,6 +303,9 @@ The `background_*` codes come from the Cua Driver action-result contract (`libs/
 | Negotiation picks `/2` and stores the table | Rust `host_protocol::tests::negotiation_picks_v2_and_stores_the_capability_table` |
 | Omitted or unknown capability is unavailable | Rust `omitted_or_unknown_capability_is_unavailable` |
 | `/1` host still works | Rust `v1_host_that_refuses_v2_as_invalid_request_still_works` |
+| SG-000036 point read and point-bound semantic action: the point and the frame size all or none, the point inside the frame, frame sizes on these two shapes only, only activation patterns point-bound and always with `expected_element`, `expand_collapse` only point-bound, no subtree root or ref tree on a point read, no raw-input tick, strict `/2` decoding, `bounds` only on a point read | Go `TestPointReadNeedsAFramePointAndNothingElse`, `TestOnlyActivationPatternsArePointBound`, `TestBoundedClickNeedsNoRawInputTickAndIsNeverPointerInput`, `TestFramePointFieldsDecodeStrictlyAndBoundsAreOptional` |
+| SG-000036 adapter frames: a point read carries only the bound window, the point and the frame size; a reply that is not exactly one childless element whose `bounds` contain the point is refused; a bounded click names its pattern, element, identity, point and frame size and is never `input_*`; native hosts, unbound windows and points outside their frame get no frame. Kernel: the whole proposed region must lie inside the element's `bounds` | Rust `computer_host::tests::sg000036_*`, `sg000036_tests::a_proposal_that_is_not_wholly_on_the_element_never_binds_it` |
+| SG-000036 live, with points measured on the captured frame: a button Invoke changes what the window shows, a text field's Value is set, a click on a text field is refused at resolution as a text field, and a click whose element was replaced at the same point (the approved element still alive elsewhere) is refused by the point check (`target_stale`) with the window unchanged | Rust `crates/orcel-provider-uia/tests/uia_execute_live.rs` against the freshly built Go host and a disposable Windows Forms window (Windows CI with `ORCEL_UIA_EXECUTE_LIVE=1`) |
 | Fallback only on `invalid_request` | Rust `other_refusals_never_fall_back_to_v1` |
 | Host crash during hello is unavailable, no retry | Rust `host_crash_during_hello_is_unavailable_without_retry` |
 | Identity, platform and backend checks; bounds | Rust `v2_hello_must_match_identity_platform_and_backend`, `capability_table_and_reasons_are_bounded` |

@@ -111,6 +111,11 @@ type hostRequest struct {
 	SnapshotID string `json:"snapshot_id,omitempty"`
 	ExpectedElement *semantic.Expectation `json:"expected_element,omitempty"`
 	LayoutFrameID string `json:"layout_frame_id,omitempty"`
+	// SG-000036: the size of the capture frame a point read's or a
+	// point-bound action's x and y are relative to. The host maps the point
+	// with the origin of the capture that produced a frame of that size.
+	FrameWidth  int `json:"frame_width,omitempty"`
+	FrameHeight int `json:"frame_height,omitempty"`
 }
 
 // v2Frame is the strict /2 request shape. The window reference lives only
@@ -158,6 +163,17 @@ type elementFact struct {
 	Value *string `json:"value,omitempty"`
 	ValueIsPassword bool `json:"value_is_password"`
 	Children []elementFact `json:"children"`
+	// SG-000036: only a point read sets it: the element's bounding
+	// rectangle in the coordinates of the frame the point was given in.
+	Bounds *boundsFact `json:"bounds,omitempty"`
+}
+
+// boundsFact is a rectangle relative to a capture frame's origin.
+type boundsFact struct {
+	X int `json:"x"`
+	Y int `json:"y"`
+	Width int `json:"width"`
+	Height int `json:"height"`
 }
 
 type captureFact struct {
@@ -358,6 +374,25 @@ func requiresWindowBinding(op string) bool {
 		isMutationOperation(op)
 }
 
+// validateFramePoint checks the SG-000036 point fields: x, y, frame_width
+// and frame_height all together, the point inside the frame, and only on a
+// point read or a point-bound semantic action.
+func validateFramePoint(req hostRequest) *hostError {
+	if req.X == nil && req.Y == nil && req.FrameWidth == 0 && req.FrameHeight == 0 {
+		return nil
+	}
+	if req.X == nil || req.Y == nil || req.FrameWidth <= 0 || req.FrameHeight <= 0 {
+		return &hostError{Code: "invalid_request", Message: "a frame point needs x, y, frame_width and frame_height together"}
+	}
+	if req.FrameWidth > maxCaptureWidth || req.FrameHeight > maxCaptureHeight {
+		return &hostError{Code: "invalid_request", Message: "frame size exceeds the capture bounds"}
+	}
+	if *req.X < 0 || *req.Y < 0 || *req.X >= req.FrameWidth || *req.Y >= req.FrameHeight {
+		return &hostError{Code: "invalid_request", Message: "the point lies outside the frame"}
+	}
+	return nil
+}
+
 func validateRequest(req hostRequest) *hostError {
 	if req.Protocol != protocolGeneration && req.Protocol != protocolGenerationV2 {
 		return &hostError{Code: "invalid_request", Message: "protocol generation mismatch"}
@@ -396,6 +431,11 @@ func validateRequest(req hostRequest) *hostError {
 	if req.ElementRuntimeID != "" && req.Op != "semantic_action" && req.Op != "observe_window" {
 		return &hostError{Code: "invalid_request", Message: "element runtime id is accepted only by semantic_action and observe_window"}
 	}
+	// SG-000036: frame sizes belong to a point read or a point-bound
+	// semantic action only.
+	if (req.FrameWidth != 0 || req.FrameHeight != 0) && req.Op != "observe_window" && req.Op != "semantic_action" {
+		return &hostError{Code: "invalid_request", Message: "frame_width and frame_height are accepted only by a point read or a point-bound semantic action"}
+	}
 	if isMutationOperation(req.Op) && req.Op != "semantic_action" && req.ExpectedLastInputTick == nil {
 		return &hostError{Code: "invalid_request", Message: "raw input requires a fresh human-input tick binding"}
 	}
@@ -406,14 +446,41 @@ func validateRequest(req hostRequest) *hostError {
 		default:
 			return &hostError{Code: "invalid_request", Message: "unknown window action"}
 		}
+	case "observe_window":
+		// SG-000036: x and y make observe_window a point read of the bound
+		// window, which answers with exactly one element and nothing else.
+		if problem := validateFramePoint(req); problem != nil {
+			return problem
+		}
+		if req.X != nil && (req.ElementRuntimeID != "" || req.RefTree) {
+			return &hostError{Code: "invalid_request", Message: "a point read takes no subtree root and no ref tree"}
+		}
 	case "semantic_action":
 		switch req.SemanticAction {
-		case "invoke", "set_value", "select", "toggle", "scroll":
+		case "invoke", "set_value", "select", "toggle", "scroll", "expand_collapse":
 		default:
 			return &hostError{Code: "invalid_request", Message: "unknown semantic action"}
 		}
 		if req.ElementRuntimeID == "" {
 			return &hostError{Code: "invalid_request", Message: "exact element runtime id is required"}
+		}
+		// SG-000036 bounded execution: x and y bind the action to the
+		// element at that window-relative point. Only an activation pattern
+		// is point-bound, and expand_collapse exists only point-bound.
+		if problem := validateFramePoint(req); problem != nil {
+			return problem
+		}
+		if req.X != nil {
+			switch req.SemanticAction {
+			case "invoke", "toggle", "select", "expand_collapse":
+			default:
+				return &hostError{Code: "invalid_request", Message: "only an activation pattern is point-bound"}
+			}
+			if req.ExpectedElement == nil {
+				return &hostError{Code: "invalid_request", Message: "a point-bound semantic action needs the approved element's identity (expected_element)"}
+			}
+		} else if req.SemanticAction == "expand_collapse" {
+			return &hostError{Code: "invalid_request", Message: "expand_collapse is served only point-bound"}
 		}
 		if req.SemanticAction == "scroll" && (req.ScrollX < -maxScrollTicks || req.ScrollX > maxScrollTicks || req.ScrollY < -maxScrollTicks || req.ScrollY > maxScrollTicks) {
 			return &hostError{Code: "invalid_request", Message: "semantic scroll exceeds the bounded limit"}
