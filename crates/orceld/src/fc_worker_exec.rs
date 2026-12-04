@@ -234,14 +234,47 @@ fn open_held(path: &Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
-/// The Git installations' folders (`...\Git` above each `cmd\git.exe`
-/// candidate) that exist, resolved. Nothing under them runs through `run`.
-fn git_install_folders() -> Vec<PathBuf> {
-    git_candidates()
-        .iter()
-        .filter_map(|candidate| candidate.parent()?.parent().map(Path::to_path_buf))
-        .filter_map(|folder| std::fs::canonicalize(folder).ok())
-        .collect()
+/// The Git installations' folders that exist, resolved. Nothing under them
+/// runs through `run`. Review of #885: on Windows, the pinned program's
+/// installation and the `Git` folders under the Program Files folders and the
+/// user's own programs folder, all as Windows knows them (never from an
+/// environment variable); elsewhere, the folders above the fixed Git paths.
+pub(crate) fn git_install_folders() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    let folders: Vec<PathBuf> = {
+        let mut folders: Vec<PathBuf> = Vec::new();
+        if let Some(install) = orcel_provider_git::git_program()
+            .ok()
+            .and_then(|program| program.parent()?.parent())
+        {
+            folders.push(install.to_path_buf());
+        }
+        folders.extend(
+            orcel_platform::paths::program_files_folders()
+                .into_iter()
+                .chain(orcel_platform::paths::user_program_files_folder())
+                .map(|base| base.join("Git")),
+        );
+        folders
+    };
+    #[cfg(not(windows))]
+    let folders: Vec<PathBuf> = [
+        "/usr/bin/git",
+        "/usr/local/bin/git",
+        "/opt/homebrew/bin/git",
+    ]
+    .into_iter()
+    .filter_map(|program| Path::new(program).parent()?.parent().map(Path::to_path_buf))
+    .collect();
+    let mut resolved: Vec<PathBuf> = Vec::new();
+    for folder in folders {
+        if let Ok(folder) = std::fs::canonicalize(folder) {
+            if !resolved.contains(&folder) {
+                resolved.push(folder);
+            }
+        }
+    }
+    resolved
 }
 
 impl ResolvedProgram {
@@ -291,7 +324,7 @@ pub(crate) fn resolve_program(
             return Err(failure(
                 FailureCode::CapabilityDenied,
                 format!(
-                    "{stem}.exe is a shell, script host, launcher or Git; Full Control does not run it as a program"
+                    "{stem}.exe is a shell, script host, launcher or Git; Full Control runs it only through its own operation"
                 ),
             ));
         }
@@ -308,7 +341,7 @@ pub(crate) fn resolve_program(
     {
         return Err(failure(
             FailureCode::CapabilityDenied,
-            "programs under the Git installation do not run through run",
+            "programs under the Git installation run only through the git operations",
         ));
     }
     let file = open_held(&resolved).map_err(|error| io_failure("open the program", &error))?;
@@ -547,54 +580,14 @@ pub(crate) fn run_program(
     }))
 }
 
-/// Where the worker looks for Git: the Git for Windows launcher under the
-/// Program Files folders (administrator-installed), then a per-user
-/// install; on other systems the usual absolute locations. No program
-/// search through PATH and nothing from the request.
-pub(crate) fn git_candidates() -> Vec<PathBuf> {
-    #[cfg(windows)]
-    {
-        let mut candidates = Vec::new();
-        for (variable, tail) in [
-            ("ProgramW6432", r"Git\cmd\git.exe"),
-            ("ProgramFiles", r"Git\cmd\git.exe"),
-            ("ProgramFiles(x86)", r"Git\cmd\git.exe"),
-            ("LOCALAPPDATA", r"Programs\Git\cmd\git.exe"),
-        ] {
-            if let Some(base) = std::env::var_os(variable) {
-                let base = PathBuf::from(base);
-                if base.is_absolute() {
-                    candidates.push(base.join(tail));
-                }
-            }
-        }
-        candidates
-    }
-    #[cfg(not(windows))]
-    {
-        [
-            "/usr/bin/git",
-            "/usr/local/bin/git",
-            "/opt/homebrew/bin/git",
-        ]
-        .into_iter()
-        .map(PathBuf::from)
-        .collect()
-    }
-}
-
-/// The Git program the git operations run (the first candidate that is a
-/// file).
+/// The Git program the git operations run: the provider's pinned program
+/// (`orcel_provider_git::git_program`), the one every Orcel Git command
+/// runs. A per-user install is never run, only refused by `run`.
+#[cfg(all(test, windows))]
 pub(crate) fn git_program() -> Result<PathBuf, ProviderError> {
-    git_candidates()
-        .into_iter()
-        .find(|candidate| candidate.is_file())
-        .ok_or_else(|| {
-            failure(
-                FailureCode::ProviderUnavailable,
-                "Git is not installed in a known location (Program Files\\Git)",
-            )
-        })
+    orcel_provider_git::git_program()
+        .map(Path::to_path_buf)
+        .map_err(git_error)
 }
 
 pub(crate) fn git_error(error: GitProviderError) -> ProviderError {
@@ -639,7 +632,7 @@ fn git_provider(
     } else {
         relative
     };
-    let provider = GitProvider::with_program(&root, git_program()?).map_err(git_error)?;
+    let provider = GitProvider::new(&root).map_err(git_error)?;
     Ok((provider, relative))
 }
 

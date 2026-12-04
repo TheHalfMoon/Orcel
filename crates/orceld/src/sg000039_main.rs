@@ -137,6 +137,9 @@ mod fs_mutation;
 mod full_control_dispatch;
 #[cfg(test)]
 mod full_control_dispatch_tests;
+// Founder decision of 2026-12-02: Git in separately authorized operation
+// classes; the class gate and the execution evidence in the audit chain.
+mod git_classes;
 mod git_fetch;
 mod git_mutation;
 mod git_push;
@@ -497,8 +500,10 @@ fn app_api_capabilities(approval_available: bool) -> Vec<Value> {
     };
     vec![
         json!({ "id": "fs", "state": "available", "reason": null }),
-        match orcel_provider_git::confinement::require() {
-            Ok(()) => json!({ "id": "git", "state": "available", "reason": null }),
+        // Review of #885: Git is available only when the pinned Git program
+        // is found.
+        match orcel_provider_git::git_program() {
+            Ok(_) => json!({ "id": "git", "state": "available", "reason": null }),
             Err(error) => json!({ "id": "git", "state": "unavailable", "reason": error.message }),
         },
         json!({ "id": "clipboard", "state": "available", "reason": null }),
@@ -626,6 +631,14 @@ fn handle_envelope(
     // SG132_SLICE8.md: Full Control requests (`fc.*`) are local only. A
     // remote one is refused here, before any remote-session lease, policy
     // or dispatch step, and no `fc.*` request reaches the Safe dispatcher.
+    // Founder decision of 2026-12-02: a Git request (`git.*`, `fc.git`)
+    // whose class is not offered, or that names no Git operation Orcel
+    // offers, is refused here, before any remote-session lease, policy,
+    // approval or journal step.
+    if let Some(Err(error)) = git_classes::gate(&request) {
+        let _ = audit.record(&request, POLICY_REVISION, "DENIED");
+        return ResponseEnvelope::failure(request.request_id, error.code, error.message);
+    }
     if fc_requests::is_request(&request.capability) {
         return handle_full_control(
             policy,
@@ -635,16 +648,6 @@ fn handle_envelope(
             remote.is_some(),
             profile.as_deref(),
         );
-    }
-    // Founder decision of 2026-11-23: Git is off until it runs confined. A
-    // Git request, local or remote, is refused before any remote-session
-    // lease, policy, approval or journal step (`fc.git` above, by its own
-    // argument check; the provider refuses again for every other path).
-    if request.capability.starts_with("git.") {
-        if let Err(error) = orcel_provider_git::confinement::require() {
-            let _ = audit.record(&request, POLICY_REVISION, "DENIED");
-            return ResponseEnvelope::failure(request.request_id, error.code, error.message);
-        }
     }
     // SG-000108 slice 3c: a live shape the gate admitted (local,
     // `browser_structured`) is authorized in its live form and dispatched to
@@ -1259,6 +1262,23 @@ fn finish(
     policy_revision: &str,
     result: Result<Value, ProviderError>,
 ) -> ResponseEnvelope {
+    // Founder decision of 2026-12-02: what a Git request did (its class and
+    // the refs and object ids Git reported) goes to the audit chain before
+    // its outcome record. A success whose evidence cannot be written is
+    // answered as an audit failure.
+    if let Some(Ok(class)) = git_classes::gate(&request) {
+        let written = audit
+            .chain()
+            .append(git_classes::evidence(&request, class, &result));
+        if let (Err(error), Ok(_)) = (&written, &result) {
+            let _ = audit.record(&request, policy_revision, "AUDIT_REFUSED");
+            return ResponseEnvelope::failure(
+                request.request_id,
+                FailureCode::InternalError,
+                format!("audit write of the Git execution evidence failed: {error}"),
+            );
+        }
+    }
     match result {
         Ok(value) => {
             if let Err(error) = audit.record(&request, policy_revision, "SUCCESS") {
@@ -2354,26 +2374,6 @@ mod tests {
                     .any(|line| line.contains(&noted) && line.contains("DISPATCHED_UNRECORDED")),
                 "{id} is not noted unrecorded: {plain_text}"
             );
-        }
-    }
-
-    /// Founder decision of 2026-11-23: Git is off until it runs confined.
-    #[test]
-    fn app_api_reports_git_unavailable() {
-        for approval_available in [false, true] {
-            let rows = app_api_capabilities(approval_available);
-            let git: Vec<_> = rows.iter().filter(|row| row["id"] == "git").collect();
-            assert_eq!(
-                git,
-                [&json!({
-                    "id": "git",
-                    "state": "unavailable",
-                    "reason": "Git is off until it runs confined",
-                })]
-            );
-            assert!(rows
-                .iter()
-                .any(|row| row["id"] == "fs" && row["state"] == "available"));
         }
     }
 

@@ -140,8 +140,15 @@ impl LeaseScope {
                 shells,
             } => {
                 let names: Vec<String> = executors.iter().map(|e| executor_name(*e)).collect();
+                // Founder decision of 2026-12-02 ("Yes, reads covered"): the
+                // person sees that files include Git reads in the roots.
+                let git = if executors.contains(&ExecutorClass::Filesystem) {
+                    "; files include Git reads in the roots, every Git change asks"
+                } else {
+                    ""
+                };
                 format!(
-                    "desktop Full User: executors [{}]; roots [{}]; shells {}",
+                    "desktop Full User: executors [{}]; roots [{}]; shells {}{git}",
                     names.join(", "),
                     if roots.is_empty() {
                         "none".to_owned()
@@ -661,6 +668,21 @@ mod tests {
         assert!(!scope.admits(ExecutorClass::ShellProcess));
         assert!(!scope.admits(ExecutorClass::Filesystem));
         assert!(!scope.admits(ExecutorClass::Admin));
+    }
+
+    /// Founder decision of 2026-12-02: the confirmation says a files lease
+    /// includes Git reads, and only when it grants files.
+    #[test]
+    fn the_confirmation_says_files_include_git_reads() {
+        let files = LeaseScope::DesktopFullUser {
+            executors: vec![ExecutorClass::Filesystem],
+            roots: vec![r"C:\work".to_owned()],
+            shells: false,
+        };
+        assert!(files
+            .describe()
+            .ends_with("; files include Git reads in the roots, every Git change asks"));
+        assert!(!LeaseScope::narrow_default().describe().contains("Git"));
     }
 
     #[test]

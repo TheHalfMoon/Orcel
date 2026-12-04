@@ -6,7 +6,8 @@
 
 use super::*;
 use crate::core::standing::{
-    pin_program, PinnedProgram, StandingApproval, StandingScope, INDICATOR_HEARTBEAT_MS,
+    pin_program, Cover, PinnedProgram, StandingApproval, StandingScope, GIT_NEVER_STANDING,
+    INDICATOR_HEARTBEAT_MS, STANDING_OPERATIONS,
 };
 use crate::protocol::StandingClaim;
 
@@ -38,7 +39,7 @@ fn lease_scope() -> LeaseScope {
 fn standing_scope() -> StandingScope {
     StandingScope {
         executors: vec![ExecutorClass::ShellProcess],
-        operations: vec!["run".to_owned(), "git_commit".to_owned()],
+        operations: vec!["run".to_owned()],
         roots: vec![REPO.to_owned()],
         origins: Vec::new(),
         commands: vec![pin(TOOL)],
@@ -241,7 +242,8 @@ fn standing_is_issued_with_its_lease_through_the_owner_gate() -> Result<(), Stri
         "STANDING APPROVAL",
         &client_ref(),
         TASK,
-        "operations [run, git_commit]",
+        "operations [run]",
+        "Git changes are never covered",
         REPO,
         TOOL,
         "Standing approval expires: 30 minutes",
@@ -430,13 +432,71 @@ fn standing_scope_must_fit_its_lease_and_one_identified_client() -> Result<(), S
     Ok(())
 }
 
+/// Founder decision of 2026-12-02: the service itself refuses a standing
+/// approval that names a Git change, and never lets one cover it.
+#[test]
+fn standing_never_names_or_covers_a_git_change() {
+    for git in ["git_add", "git_unstage", "git_commit", "git_branch_create"] {
+        for operations in [vec![git], vec!["run", git]] {
+            let mut scope = standing_scope();
+            scope.operations = operations.iter().map(|op| (*op).to_owned()).collect();
+            let refused = scope.validate(&lease_scope(), &client_ref(), 30).err();
+            assert!(
+                refused
+                    .as_ref()
+                    .is_some_and(|error| error.message.contains(GIT_NEVER_STANDING)),
+                "{operations:?}: {refused:?}"
+            );
+        }
+    }
+    assert_eq!(STANDING_OPERATIONS, ["run"]);
+    // A record from before the decision that names a Git change covers none.
+    let old = StandingApproval {
+        contract: crate::core::standing::STANDING_CONTRACT.to_owned(),
+        id: format!("sa-{}", "1".repeat(32)),
+        lease_id: format!("al-{}", "1".repeat(32)),
+        principal_id: client_ref(),
+        task: TASK.to_owned(),
+        executors: vec![ExecutorClass::ShellProcess, ExecutorClass::Filesystem],
+        operations: vec!["run".to_owned(), "git_commit".to_owned()],
+        roots: vec![REPO.to_owned()],
+        origins: Vec::new(),
+        commands: vec![pin(TOOL)],
+        issued_at_ms: 1,
+        expires_at_ms: u64::MAX,
+    };
+    let paths = vec![REPO.to_owned()];
+    for executor in [ExecutorClass::ShellProcess, ExecutorClass::Filesystem] {
+        let refused = old
+            .check_cover(&Cover {
+                lease_id: &old.lease_id,
+                principal_id: &old.principal_id,
+                task: &old.task,
+                executor,
+                capability: "fc.git",
+                operation: "git_commit",
+                paths: &paths,
+                program: None,
+                origin: None,
+                now_ms: 2,
+            })
+            .err();
+        assert!(
+            refused
+                .as_ref()
+                .is_some_and(|error| error.message.contains(GIT_NEVER_STANDING)),
+            "{refused:?}"
+        );
+    }
+}
+
 #[test]
 fn standing_covers_only_its_scope_client_and_task() -> Result<(), String> {
     let dir = temp_dir("standing-cover")?;
     let events = Events::default();
     let mut core = open_enrolled(&dir, &events)?;
     let (lease, standing, _) = grant_standing(&mut core, standing_scope())?;
-    // Covered: the named program in its folder, and a commit there.
+    // Covered: the named program in its folder (and never a Git change).
     let run = ok(covered(
         &mut core,
         &lease,
@@ -446,15 +506,6 @@ fn standing_covers_only_its_scope_client_and_task() -> Result<(), String> {
         Some(TOOL),
     ))?;
     assert_eq!(run["standing_id"], Value::String(standing.id.clone()));
-    let commit = ok(covered(
-        &mut core,
-        &lease,
-        ExecutorClass::ShellProcess,
-        git_claims("git_commit", REPO),
-        &standing.id,
-        None,
-    ))?;
-    assert_eq!(commit["standing_id"], Value::String(standing.id.clone()));
     assert!(audit_text(&dir)?.contains(&format!("\"standing_id\":\"{}\"", standing.id)));
     // Not covered: another program, a folder outside, another operation, a
     // capability that does not match, another client, another task, a
@@ -474,6 +525,11 @@ fn standing_covers_only_its_scope_client_and_task() -> Result<(), String> {
             ExecutorClass::ShellProcess,
             run_claims(other_program),
             Some(other_program),
+        ),
+        (
+            ExecutorClass::ShellProcess,
+            git_claims("git_commit", REPO),
+            None,
         ),
         (
             ExecutorClass::ShellProcess,

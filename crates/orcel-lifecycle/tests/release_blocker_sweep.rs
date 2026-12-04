@@ -1761,16 +1761,6 @@ const TRANSIENT_TEMP_USES: &[(&str, &str, &str)] = &[
         "uninstall moves the running CLI out of the install root so the root can be removed",
     ),
     (
-        "crates/orcel-provider-git/src/mutation.rs",
-        "let path = std::env::temp_dir().join(format!(",
-        "empty hooks directory, created exclusively per git invocation and removed on drop",
-    ),
-    (
-        "crates/orcel-provider-git/src/push.rs",
-        "let path = std::env::temp_dir().join(format!(",
-        "empty hooks directory, created exclusively per push and removed on drop",
-    ),
-    (
         "crates/orcel-provider-git/src/push.rs",
         "let dir = std::env::temp_dir().join(format!(",
         "per-push askpass directory, created exclusively and removed on drop",
@@ -2129,6 +2119,10 @@ const STATE_ROOT_RESOLVERS: &[(&str, &str)] = &[
     (
         "crates/orceld/src/document_parse.rs",
         "document parsing's scratch",
+    ),
+    (
+        "crates/orcel-provider-git/src/hooks.rs",
+        "the empty Git hooks folders",
     ),
     (
         "crates/orceld/src/mutation_journal.rs",

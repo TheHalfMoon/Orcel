@@ -68,14 +68,19 @@ pub(crate) enum Family {
 }
 
 impl Family {
-    /// The lease executor class the family needs. Process and git run
-    /// programs, so they need the shell/process executor (granted only with
-    /// `shells`); git also names its repository, inside the roots.
+    /// The lease executor class the family needs. A process run needs the
+    /// shell/process executor (granted only with `shells`). Git gets no shell
+    /// authority: it runs only the Git provider's own fixed commands on a
+    /// repository inside the roots, so it needs the filesystem executor, and
+    /// a lease that grants Git grants no program runs. Founder decision of
+    /// 2026-12-02 ("Yes, reads covered"): a files-only lease therefore covers
+    /// Git reads without asking; each Git change still asks in the Windows
+    /// dialog, and no lease covers a remote action.
     pub(crate) fn executor(self) -> ExecutorClass {
         match self {
             Self::DesktopInput => ExecutorClass::DesktopInput,
-            Self::Filesystem => ExecutorClass::Filesystem,
-            Self::Process | Self::Git => ExecutorClass::ShellProcess,
+            Self::Filesystem | Self::Git => ExecutorClass::Filesystem,
+            Self::Process => ExecutorClass::ShellProcess,
         }
     }
 
@@ -643,7 +648,9 @@ pub(crate) fn covering_standing<'a>(
     pinned: Option<&PinnedProgram>,
     now_ms: u64,
 ) -> Option<&'a StandingApproval> {
-    if remote || !op.needs_approval() {
+    // Founder decision of 2026-12-02: nothing stands in for the approval of
+    // a Git class; every Git change asks in the Windows dialog.
+    if remote || !op.needs_approval() || op.family() == Family::Git {
         return None;
     }
     let principal = principal_id?;
