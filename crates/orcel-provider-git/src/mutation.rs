@@ -1,10 +1,9 @@
-use super::{CommandOutput, GitProvider, GitProviderError};
+use super::{CommandOutput, GitOperationClass, GitProvider, GitProviderError};
 use orcel_contracts::FailureCode;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Component, Path};
 
 const MAX_MUTATION_PATHS: usize = 128;
 const MAX_MUTATION_PATH_BYTES: usize = 4_096;
@@ -55,50 +54,6 @@ pub fn normalized_commit_message(message: &str) -> String {
         lines.pop();
     }
     lines.join("\n")
-}
-
-pub(crate) struct DisabledHooksDir(PathBuf);
-
-impl DisabledHooksDir {
-    pub(crate) fn create() -> Result<Self, GitProviderError> {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| provider_error(format!("read clock for hooks isolation: {error}")))?
-            .as_nanos();
-        for attempt in 0..16u32 {
-            let path = std::env::temp_dir().join(format!(
-                "orcel-git-disabled-hooks-{}-{nonce}-{attempt}",
-                std::process::id()
-            ));
-            match fs::create_dir(&path) {
-                Ok(()) => {
-                    let path = fs::canonicalize(&path).map_err(|error| {
-                        provider_error(format!("canonicalize disabled hooks directory: {error}"))
-                    })?;
-                    return Ok(Self(path));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => {
-                    return Err(provider_error(format!(
-                        "create disabled hooks directory: {error}"
-                    )))
-                }
-            }
-        }
-        Err(provider_error(
-            "could not allocate a unique disabled hooks directory",
-        ))
-    }
-
-    pub(crate) fn display(&self) -> String {
-        self.0.to_string_lossy().into_owned()
-    }
-}
-
-impl Drop for DisabledHooksDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir(&self.0);
-    }
 }
 
 impl GitProvider {
@@ -175,8 +130,63 @@ impl GitProvider {
         self.ensure_supported_repository_state(&repo)?;
         let current = self.base_state(&repo, String::new())?;
         require_state(&current, expected)?;
-        self.run_secure_git(&repo, &["check-ref-format", "--branch", branch])?;
-        self.run_secure_git(&repo, &["switch", "-c", branch, expected.head.as_str()])?;
+        // `--branch` also expands `@{-1}`: the name must come back as given.
+        let named = self.run_secure_git(
+            &repo,
+            &["check-ref-format", "--branch", branch],
+            GitOperationClass::Read,
+        )?;
+        if named.stdout.trim_end_matches(['\r', '\n']) != branch {
+            return Err(invalid("Git branch name is not a plain branch name"));
+        }
+        self.refuse_branch_collision(&repo, branch)?;
+        // Review of #847: no checkout. `switch -c` re-applies a sparse
+        // checkout, writing and deleting working tree files (through a
+        // junction too); the branch starts at HEAD, so nothing in the
+        // working tree or the index changes. The ref is made only if it
+        // does not exist, then HEAD names it.
+        let head = expected.head.as_str();
+        let full = format!("refs/heads/{branch}");
+        let absent = "0".repeat(head.len());
+        let created = format!("branch: Created from {head}");
+        self.run_secure_git(
+            &repo,
+            &[
+                "update-ref",
+                "--no-deref",
+                "--create-reflog",
+                "-m",
+                created.as_str(),
+                full.as_str(),
+                head,
+                absent.as_str(),
+            ],
+            GitOperationClass::WorkspaceModification,
+        )?;
+        let moved = format!(
+            "checkout: moving from {} to {branch}",
+            current.branch.as_deref().unwrap_or(head)
+        );
+        // Review of #885: the gate admits these two steps only for the
+        // branch just created, at the commit it was created at.
+        let made = Some((full.as_str(), head));
+        let switched = self.run_secure_bound(
+            &repo,
+            &["symbolic-ref", "-m", moved.as_str(), "HEAD", full.as_str()],
+            GitOperationClass::WorkspaceModification,
+            made,
+        );
+        if let Err(error) = switched {
+            // HEAD still names what it did; the ref just made goes, only
+            // while it still holds the commit it was made at.
+            let _ = self.run_secure_bound(
+                &repo,
+                &["update-ref", "--no-deref", "-d", full.as_str(), head],
+                GitOperationClass::WorkspaceModification,
+                made,
+            );
+            return Err(error);
+        }
         let result = self.base_state(&repo, String::new())?;
         if result.head != expected.head || result.branch.as_deref() != Some(branch) {
             return Err(postcondition(
@@ -208,7 +218,7 @@ impl GitProvider {
         let literal = literal_pathspecs(&paths);
         let mut args = vec!["add".to_owned(), "--".to_owned()];
         args.extend(literal);
-        self.run_secure_owned(&repo, &args)?;
+        self.run_secure_owned(&repo, &args, GitOperationClass::WorkspaceModification)?;
         let result = self.index_evidence(&repo, &paths)?;
         Ok(json!({
             "repository_root": self.relative_display(&repo),
@@ -234,7 +244,7 @@ impl GitProvider {
         let literal = literal_pathspecs(&paths);
         let mut args = vec!["restore".to_owned(), "--staged".to_owned(), "--".to_owned()];
         args.extend(literal);
-        self.run_secure_owned(&repo, &args)?;
+        self.run_secure_owned(&repo, &args, GitOperationClass::WorkspaceModification)?;
         let result = self.index_evidence(&repo, &paths)?;
         Ok(json!({
             "repository_root": self.relative_display(&repo),
@@ -264,6 +274,7 @@ impl GitProvider {
         self.run_secure_git(
             &repo,
             &["commit", "--no-gpg-sign", "--no-verify", "-m", message],
+            GitOperationClass::Commit,
         )?;
         let new_head = self.head(&repo)?;
         if new_head == expected.head {
@@ -292,6 +303,33 @@ impl GitProvider {
             "branch": result_branch,
             "parent": parent,
         }))
+    }
+
+    /// Review of #849: no branch exists that is `branch` in another case, or
+    /// that one of the two would be a folder of: on a file system that
+    /// ignores case they are one loose ref, whatever is packed.
+    fn refuse_branch_collision(&self, repo: &Path, branch: &str) -> Result<(), GitProviderError> {
+        let refs = self.run_git(
+            repo,
+            &["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"],
+        )?;
+        if refs.stdout_truncated {
+            return Err(provider_error("Git ref evidence exceeded its bound"));
+        }
+        let wanted = branch.to_lowercase();
+        let below = |name: &str, folder: &str| {
+            name.strip_prefix(folder)
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
+        if refs.stdout.lines().any(|existing| {
+            let existing = existing.to_lowercase();
+            existing == wanted || below(&existing, &wanted) || below(&wanted, &existing)
+        }) {
+            return Err(invalid(
+                "a branch of that name exists already, perhaps in another case or as a folder of one",
+            ));
+        }
+        Ok(())
     }
 
     /// The tip of `refs/heads/<branch>` in the repository at `relative`;
@@ -516,27 +554,52 @@ impl GitProvider {
         Ok(())
     }
 
+    /// One command of `class`, the class of the request it serves.
     fn run_secure_git(
         &self,
         repo: &Path,
         args: &[&str],
+        class: GitOperationClass,
+    ) -> Result<CommandOutput, GitProviderError> {
+        self.run_secure_bound(repo, args, class, None)
+    }
+
+    /// [`GitProvider::run_secure_git`] for a step that acts on the branch
+    /// this operation has just created ([`crate::Bound::created`]).
+    fn run_secure_bound(
+        &self,
+        repo: &Path,
+        args: &[&str],
+        class: GitOperationClass,
+        created: Option<(&str, &str)>,
     ) -> Result<CommandOutput, GitProviderError> {
         let args = args
             .iter()
             .map(|value| (*value).to_owned())
             .collect::<Vec<_>>();
-        self.run_secure_owned(repo, &args)
+        self.run_secure_full(repo, &args, class, created)
     }
 
     fn run_secure_owned(
         &self,
         repo: &Path,
         subcommand: &[String],
+        class: GitOperationClass,
     ) -> Result<CommandOutput, GitProviderError> {
-        let hooks = DisabledHooksDir::create()?;
+        self.run_secure_full(repo, subcommand, class, None)
+    }
+
+    /// The command with the signing, credential and prompt overrides; the
+    /// empty hooks folder is named by [`crate::neutralizing_args`] for every
+    /// command.
+    fn run_secure_full(
+        &self,
+        repo: &Path,
+        subcommand: &[String],
+        class: GitOperationClass,
+        created: Option<(&str, &str)>,
+    ) -> Result<CommandOutput, GitProviderError> {
         let mut args = vec![
-            "-c".to_owned(),
-            format!("core.hooksPath={}", hooks.display()),
             "-c".to_owned(),
             "commit.gpgSign=false".to_owned(),
             "-c".to_owned(),
@@ -547,7 +610,8 @@ impl GitProvider {
             "core.askPass=".to_owned(),
         ];
         args.extend(subcommand.iter().cloned());
-        self.run_owned(repo, &args)
+        let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+        self.run_git_with(repo, &refs, class, created)
     }
 
     fn run_owned(&self, repo: &Path, args: &[String]) -> Result<CommandOutput, GitProviderError> {
@@ -659,6 +723,14 @@ fn require_exact_names(repo: &Path, paths: &[String]) -> Result<(), GitProviderE
                 {
                     folded = true;
                 }
+            }
+            // Review of #847: not through a link or junction (Git for
+            // Windows would stage what lies behind it).
+            if exact && crate::is_link(&folder.join(part)) {
+                return Err(GitProviderError::new(
+                    FailureCode::PathEscape,
+                    "a Git path leads through a link or junction",
+                ));
             }
             if !exact {
                 if folded || folder.join(part).exists() {

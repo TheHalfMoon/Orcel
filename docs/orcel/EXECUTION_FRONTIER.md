@@ -66,4 +66,5 @@ Qodo is out of the workflow (founder directive, 2026-11-04): no purchase, and no
 The consolidated list, with the smallest decision for each, is `docs/orcel/FOUNDER_DECISIONS.md`.
 
 - Founder: production release decision, signing/distribution, hosted AI infrastructure budget, written model and Firecrawl rights records.
+- Founder: OS-level confinement for Git (a restricted token, AppContainer or equivalent the owner sets up on the machine) before the merge and destructive Git classes can be offered. It does not block Git reads, workspace modifications, commits or pushes, which are on since the founder decision of 2026-12-02 (`crates/orcel-provider-git/src/classes.rs`).
 - External: real hosted inference, second and third Windows machines for multi-device journeys.

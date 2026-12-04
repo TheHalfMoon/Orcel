@@ -1723,7 +1723,7 @@ fn the_parser_caller_scan_catches_the_shapes_it_claims() {
 }
 
 #[test]
-fn workflow_set_is_exactly_the_governed_quartet() {
+fn workflow_set_is_exactly_the_governed_five() {
     let root = repo_root();
     let dir = root.join(".github/workflows");
     let mut names: Vec<String> = fs::read_dir(&dir)
@@ -1733,7 +1733,13 @@ fn workflow_set_is_exactly_the_governed_quartet() {
     names.sort();
     assert_eq!(
         names,
-        vec!["ci.yml", "pages.yml", "release.yml", "review-gates.yml"]
+        vec![
+            "ci.yml",
+            "pages.yml",
+            "release.yml",
+            "review-gate-request.yml",
+            "review-gate.yml"
+        ]
     );
 }
 
@@ -1753,16 +1759,6 @@ const TRANSIENT_TEMP_USES: &[(&str, &str, &str)] = &[
         "crates/orcel-lifecycle/src/install.rs",
         "orcel-uninstalled-",
         "uninstall moves the running CLI out of the install root so the root can be removed",
-    ),
-    (
-        "crates/orcel-provider-git/src/mutation.rs",
-        "let path = std::env::temp_dir().join(format!(",
-        "empty hooks directory, created exclusively per git invocation and removed on drop",
-    ),
-    (
-        "crates/orcel-provider-git/src/push.rs",
-        "let path = std::env::temp_dir().join(format!(",
-        "empty hooks directory, created exclusively per push and removed on drop",
     ),
     (
         "crates/orcel-provider-git/src/push.rs",
@@ -2123,6 +2119,10 @@ const STATE_ROOT_RESOLVERS: &[(&str, &str)] = &[
     (
         "crates/orceld/src/document_parse.rs",
         "document parsing's scratch",
+    ),
+    (
+        "crates/orcel-provider-git/src/hooks.rs",
+        "the empty Git hooks folders",
     ),
     (
         "crates/orceld/src/mutation_journal.rs",
@@ -2795,7 +2795,7 @@ fn the_app_api_client_crate_reaches_no_release_binary() {
 /// published. Exactly one job, `control-room-shell` in `ci.yml`, builds it, and it uploads
 /// nothing; no other job names `src-tauri` or the shell binary; only that job and the headless
 /// `control-room` job (in its `npm --prefix` commands alone) name `apps/orcel-control-room`; no
-/// upload step in any of the four workflows has a path covering `apps/orcel-control-room/**`;
+/// upload step in any of the five workflows has a path covering `apps/orcel-control-room/**`;
 /// and nothing under `distribution/` names any of them. Upload paths are decided, never
 /// guessed: each line of a block path, `${{ env.NAME }}` expanded from the step, job and
 /// workflow `env`, `${{ github.workspace }}` read as the checkout root, `${{ runner.temp }}`
@@ -2808,7 +2808,13 @@ fn the_control_room_shell_is_never_published() {
     let mut shell_jobs = Vec::new();
     let mut decided = Vec::new();
     let mut hits = Vec::new();
-    for workflow in ["ci.yml", "pages.yml", "release.yml", "review-gates.yml"] {
+    for workflow in [
+        "ci.yml",
+        "pages.yml",
+        "release.yml",
+        "review-gate-request.yml",
+        "review-gate.yml",
+    ] {
         let text = read_lf(&root.join(".github/workflows").join(workflow));
         let parsed = WorkflowJobs::parse(&text);
         for (number, code) in &parsed.head {

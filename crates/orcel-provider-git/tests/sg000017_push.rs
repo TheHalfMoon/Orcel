@@ -1,10 +1,10 @@
-use crate::fetch::{DnsResolver, SystemResolver};
-use crate::push::{
+use orcel_provider_git::fetch::{DnsResolver, SystemResolver};
+use orcel_provider_git::push::{
     parse_push_destination, push_tracking_ref, ApprovedPush, CredentialResolver,
     GitPushDestination, HardenedPushTransport, PushOperation, PushSecret, PushTransport,
     RemoteQuery, ResolvedCredential,
 };
-use crate::{GitProvider, GitProviderError};
+use orcel_provider_git::{GitProvider, GitProviderError};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -632,7 +632,7 @@ fn push_rejects_unsafe_config_set_outside_the_local_file() {
             &[
                 "config",
                 "--worktree",
-                "url.https://evil.invalid.pushInsteadOf",
+                "url.https://sample.invalid.pushInsteadOf",
                 "https://example.com/",
             ],
         ],
@@ -646,13 +646,13 @@ fn push_rejects_unsafe_config_set_outside_the_local_file() {
             "config",
             "--local",
             "remote.https://example.com/repo.git.pushurl",
-            "https://evil.invalid/",
+            "https://sample.invalid/",
         ]],
         &[&[
             "config",
             "--local",
             "remote.https://example.com/repo.git.url",
-            "https://evil.invalid/",
+            "https://sample.invalid/",
         ]],
     ];
     for setup in cases {
@@ -709,7 +709,10 @@ fn push_rejects_unsafe_config_set_outside_the_local_file() {
 #[test]
 fn push_rejects_unsafe_repository_local_config() {
     for (key, value) in [
-        ("url.https://evil.invalid.insteadOf", "https://example.com/"),
+        (
+            "url.https://sample.invalid.insteadOf",
+            "https://example.com/",
+        ),
         ("http.proxy", "http://proxy.invalid"),
         ("http.extraHeader", "Authorization: Bearer x"),
         ("credential.helper", "store"),
@@ -812,8 +815,8 @@ fn real_https_push_transport_is_exercised_but_success_remains_unproven() {
         .resolve(&destination.hostname)
         .expect("resolve github.com");
     assert!(!resolved.is_empty());
-    let pinned = crate::push::select_pinned_push_address(&resolved).expect("pinned");
-    assert!(crate::fetch::is_public_address(&pinned));
+    let pinned = orcel_provider_git::push::select_pinned_push_address(&resolved).expect("pinned");
+    assert!(orcel_provider_git::fetch::is_public_address(&pinned));
 
     let (work, _remote) = work_repository_with_remote();
     let base = work.parent().unwrap().to_path_buf();
@@ -870,7 +873,7 @@ fn sg000015_mutation_and_sg000016_fetch_regressions_remain_green() {
     let log = provider.log(".", 5).expect("read-only log");
     assert_eq!(log["commits"].as_array().unwrap().len(), 1);
     let fetch_destination =
-        crate::fetch::parse_destination("test-origin", "https://example.com/repo.git")
+        orcel_provider_git::fetch::parse_destination("test-origin", "https://example.com/repo.git")
             .expect("fetch destination");
     let fetch_preview = provider
         .fetch_preview(".", "test-origin", "main", &fetch_destination)

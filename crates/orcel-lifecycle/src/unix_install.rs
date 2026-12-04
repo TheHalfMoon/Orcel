@@ -708,9 +708,12 @@ mod macos {
         fn check_lifecycle_supported(&self) -> Result<(), LifecycleError> {
             Ok(())
         }
-        /// No Full User runtime session exists on macOS (the macOS Full
-        /// User lease, MAC-M2-01, is not built), so an MCP session starts
-        /// without one: nothing is written and no session id is passed on.
+        /// Inert until the macOS activation spec: the macOS Full User lease
+        /// is built in the library (MAC-M2-01 slice 1) and the trait's
+        /// default would now open a real runtime session, so this override
+        /// keeps macOS off. An MCP session starts without a session:
+        /// nothing is written, no lease is touched and no session id is
+        /// passed on (`macos_opens_no_runtime_session_until_activation`).
         fn begin_runtime_session(
             &self,
             _layout: &Layout,
@@ -1044,6 +1047,50 @@ mod tests {
         for bad in ["", "x.1", "-15.0", " .1"] {
             assert!(parse_macos_major(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// MAC-M2-01 review: the override is the only thing keeping the now
+    /// real default (`full_control::begin_runtime_session`) off on macOS.
+    /// It opens no session, writes no session record, and touches neither
+    /// the authority key nor a lease already in force.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_opens_no_runtime_session_until_activation() {
+        use crate::platform::Platform;
+        use orcel_policy::full_control_store;
+        let layout = crate::layout::Layout::new(temp_dir("macos-inert-session"));
+        let key_path = full_control_store::authority_key_path(&layout.root);
+        let store_path = full_control_store::authority_store_path(&layout.root);
+        let platform = MacosPlatform::without_agent();
+        // Nothing there: nothing is created.
+        assert!(platform.begin_runtime_session(&layout).unwrap().is_none());
+        assert!(!crate::full_control::session_record_path(&layout).exists());
+        assert!(!layout.run_dir().exists());
+        assert!(!full_control_store::authority_dir(&layout.root).exists());
+        // A lease in force (as a later activation would leave one) is not
+        // invalidated, as opening a real session would.
+        let key = full_control_store::ensure_key(&key_path).unwrap();
+        let lease = full_control_store::grant_local(
+            &store_path,
+            &key,
+            orcel_policy::full_control::AuthorityMode::FullUser,
+            60_000,
+            "macos-uid-501".into(),
+            100_001,
+            "orcel-session-42-0000000000001234-0123456789abcdef0123456789abcdef".into(),
+            1_000,
+        )
+        .unwrap();
+        let store_before = std::fs::read(&store_path).unwrap();
+        assert!(platform.begin_runtime_session(&layout).unwrap().is_none());
+        assert!(!crate::full_control::session_record_path(&layout).exists());
+        assert_eq!(std::fs::read(&store_path).unwrap(), store_before);
+        let status = full_control_store::load_store(&store_path, &key).unwrap();
+        assert_eq!(status.lease, Some(lease));
+        println!(
+            "MAC-M2-01-EVIDENCE inert begin_runtime_session=none session_record=absent lease_untouched=true"
+        );
+        let _ = std::fs::remove_dir_all(&layout.root);
     }
 
     #[cfg(target_os = "macos")]
