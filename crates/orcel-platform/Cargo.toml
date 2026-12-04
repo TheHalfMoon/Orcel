@@ -6,6 +6,11 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+# Tests of other crates take an opportunistic lock that is never let go
+# (`deadline::oplock_holder`), on Windows.
+oplock-holder = []
+
 [dependencies]
 # The copy of a file kept where there are no hard links is compared by
 # content before it is replaced.
