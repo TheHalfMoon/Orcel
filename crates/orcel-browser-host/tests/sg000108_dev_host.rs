@@ -253,7 +253,9 @@ fn a_development_host_runs_only_its_pinned_runtime_on_one_public_destination() {
         return;
     }
     let pinned = match reply {
-        WorkerHostReply::Opened { lifetime, pinned } => {
+        WorkerHostReply::Opened {
+            lifetime, pinned, ..
+        } => {
             assert_eq!(lifetime.len(), 32);
             pinned
         }
