@@ -613,7 +613,7 @@ fn chain_logger_records_keep_their_fields_and_no_secret() -> TestResult {
     assert_eq!(denied.kind, AuditEventKind::Decision);
     assert_eq!(denied.caller_pid, Some(77));
     assert_eq!(denied.caller_image.as_deref(), Some("caller.exe"));
-    assert_eq!(denied.detail["caller"]["start_generation"], 5);
+    assert_eq!(denied.detail["caller"]["start_generation"], "5");
     assert_eq!(denied.detail["caller"]["executable_name"], "caller.exe");
     assert_eq!(denied.detail["target"]["label"], "path");
     assert!(!chain_text.contains("alice-profile"));
@@ -623,6 +623,126 @@ fn chain_logger_records_keep_their_fields_and_no_secret() -> TestResult {
     assert_eq!(plain_text.lines().count(), 2);
     assert!(plain_text.contains("\"outcome\":\"SUCCESS\""));
     assert!(!plain_text.contains("ARGUMENT-SECRET"));
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+/// A caller's start generation past canonical JSON's integer range (a
+/// Windows process creation time, about 1.3e17, and the largest `u64`)
+/// encodes as a decimal string: the dispatch and the outcome are appended,
+/// the string gives back the exact value, and the chain verifies. The plain
+/// log keeps the number.
+#[test]
+fn chain_a_windows_sized_caller_start_generation_encodes_and_verifies() -> TestResult {
+    let dir = sandbox("caller-generation")?;
+    let plain = dir.join("audit.jsonl");
+    let logger = AuditLogger::new(&plain).map_err(|e| e.to_string())?;
+    let generations = [0x01dc_5a00_0000_0001_u64, u64::MAX];
+    for generation in generations {
+        assert!(generation > orcel_contracts::canonical::MAX_SAFE_INTEGER);
+        let caller = crate::AuditCaller {
+            pid: 4242,
+            start_generation: generation,
+            generation_source: "win32-creation-time".into(),
+            executable: Ok(r"C:\Tools\caller.exe".into()),
+        };
+        logger
+            .record_dispatch_with_caller(&request("src/lib.rs"), "p1", Some(&caller))
+            .map_err(|e| e.to_string())?;
+        logger
+            .record_with_caller(&request("src/lib.rs"), "p1", "SUCCESS", &caller)
+            .map_err(|e| e.to_string())?;
+    }
+    let events = events(logger.chain().path())?;
+    // The opening record, then a dispatch and an outcome per generation.
+    assert_eq!(events.len(), 1 + 2 * generations.len());
+    for (pair, generation) in events[1..].chunks(2).zip(generations) {
+        assert_eq!(pair[0].kind, AuditEventKind::Dispatch);
+        assert_eq!(pair[0].detail["phase"], "before_dispatch");
+        assert_eq!(pair[1].kind, AuditEventKind::Request);
+        assert_eq!(pair[1].detail["outcome"], "SUCCESS");
+        for event in pair {
+            assert_eq!(event.caller_pid, Some(4242));
+            let text = event.detail["caller"]["start_generation"]
+                .as_str()
+                .ok_or("the start generation is a string")?;
+            assert_eq!(text.parse::<u64>().map_err(|e| e.to_string())?, generation);
+            assert_eq!(text, generation.to_string());
+        }
+    }
+    let report = verify_file(logger.chain().path()).map_err(|e| e.to_string())?;
+    assert_eq!(
+        (report.verdict, report.events),
+        (Verdict::Intact, events.len() as u64),
+        "{report:?}"
+    );
+    // The plain log is unchanged: the outcomes, the generation a number.
+    let plain_text = std::fs::read_to_string(&plain).map_err(|e| e.to_string())?;
+    let plain_records: Vec<Value> = plain_text
+        .lines()
+        .map(|line| serde_json::from_str(line).map_err(|e| e.to_string()))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(plain_records.len(), generations.len());
+    for (record, generation) in plain_records.iter().zip(generations) {
+        assert_eq!(record["caller"]["start_generation"], generation);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+/// A chain written before the start generation became a string, whose
+/// caller records hold it as a JSON number, still verifies, alone and with
+/// records in the new form appended after it.
+#[test]
+fn chain_an_older_numeric_caller_start_generation_still_verifies() -> TestResult {
+    let dir = sandbox("caller-generation-old")?;
+    let plain = dir.join("audit.jsonl");
+    let chain = crate::chain_path_for(&plain);
+    {
+        let writer = ChainWriter::open(&chain, ORCELD_LOG).map_err(|e| e.to_string())?;
+        // The caller detail exactly as the earlier logger wrote it.
+        writer
+            .append(EventDraft {
+                request_id: Some("old-1".into()),
+                capability: Some("app_api".into()),
+                operation: Some("task.stop".into()),
+                caller_pid: Some(77),
+                caller_image: Some("caller".into()),
+                ..EventDraft::new(
+                    AuditEventKind::Dispatch,
+                    json!({
+                        "source": ORCELD_LOG,
+                        "phase": "before_dispatch",
+                        "caller": {
+                            "pid": 77,
+                            "start_generation": 1_786_000_000_123_456_u64,
+                            "generation_source": "macos-proc-pidinfo",
+                            "executable_name": "caller",
+                        },
+                    }),
+                )
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    let report = verify_file(&chain).map_err(|e| e.to_string())?;
+    assert_eq!((report.verdict, report.events), (Verdict::Intact, 2));
+
+    let logger = AuditLogger::new(&plain).map_err(|e| e.to_string())?;
+    let caller = crate::AuditCaller {
+        pid: 78,
+        start_generation: 0x01dc_5a00_0000_0002,
+        generation_source: "win32-creation-time".into(),
+        executable: Err("access denied".into()),
+    };
+    logger
+        .record_with_caller(&request("a"), "p1", "SUCCESS", &caller)
+        .map_err(|e| e.to_string())?;
+    let events = events(&chain)?;
+    assert_eq!(events.len(), 3);
+    assert!(events[1].detail["caller"]["start_generation"].is_u64());
+    assert!(events[2].detail["caller"]["start_generation"].is_string());
+    let report = verify_file(&chain).map_err(|e| e.to_string())?;
+    assert_eq!((report.verdict, report.events), (Verdict::Intact, 3));
     let _ = std::fs::remove_dir_all(dir);
     Ok(())
 }
