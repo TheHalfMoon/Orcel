@@ -1,25 +1,14 @@
-pub mod confinement;
+pub mod classes;
 pub mod fetch;
+mod hooks;
+mod index;
 mod mutation;
 mod nested;
+mod program;
 pub mod push;
 mod repo_config;
 
-// These were integration tests; Git is off (`confinement`) for everything
-// but this crate's own unit tests.
-#[cfg(test)]
-mod nested_gitfile_tests;
-#[cfg(test)]
-mod review824_config_gate_tests;
-#[cfg(test)]
-mod sg000015_mutation_tests;
-#[cfg(test)]
-mod sg000016_fetch_tests;
-#[cfg(test)]
-mod sg000017_push_tests;
-#[cfg(test)]
-mod worker_operations_tests;
-
+pub use classes::{admit_argv, admit_for, request_class, Bound, ClassApproval, GitOperationClass};
 pub use fetch::{
     destination_ref, parse_destination, source_ref, ApprovedFetch, FetchPreview,
     GitFetchDestination, SystemResolver,
@@ -28,6 +17,7 @@ pub use mutation::{
     normalized_commit_message, validate_branch_input, validate_commit_message,
     validate_mutation_paths, BranchTip, GitMutationState,
 };
+pub use program::git_program;
 
 use orcel_contracts::FailureCode;
 use serde_json::{json, Value};
@@ -60,8 +50,8 @@ impl GitProviderError {
 #[derive(Debug, Clone)]
 pub struct GitProvider {
     workspace_root: PathBuf,
-    /// The Git program: `git` (found by the OS's program search) unless
-    /// [`GitProvider::with_program`] named an absolute path.
+    /// The pinned Git program ([`program::git_program`]): an absolute path,
+    /// never a program search.
     program: PathBuf,
 }
 
@@ -73,7 +63,6 @@ struct CommandOutput {
 
 impl GitProvider {
     pub fn new(workspace_root: impl AsRef<Path>) -> Result<Self, GitProviderError> {
-        confinement::require()?;
         let root = std::fs::canonicalize(workspace_root.as_ref()).map_err(|error| {
             GitProviderError::new(
                 FailureCode::WorkspaceDenied,
@@ -88,28 +77,7 @@ impl GitProvider {
         }
         Ok(Self {
             workspace_root: root,
-            program: PathBuf::from("git"),
-        })
-    }
-
-    /// As [`GitProvider::new`], running the Git program at `program`, an
-    /// absolute path to an existing file, so no program search happens
-    /// (SG-000132's `orceld fc-worker` resolves the program itself).
-    pub fn with_program(
-        workspace_root: impl AsRef<Path>,
-        program: impl Into<PathBuf>,
-    ) -> Result<Self, GitProviderError> {
-        confinement::require()?;
-        let program = program.into();
-        if !program.is_absolute() || !program.is_file() {
-            return Err(GitProviderError::new(
-                FailureCode::ProviderUnavailable,
-                "the Git program is an absolute path to an existing file",
-            ));
-        }
-        Ok(Self {
-            program,
-            ..Self::new(workspace_root)?
+            program: program::git_program()?.to_path_buf(),
         })
     }
 
@@ -205,14 +173,9 @@ impl GitProvider {
             ));
         }
 
+        let checked = repo_config::check_repository(&self.workspace_root, &candidate)?;
         let output = self.run_git_raw(&candidate, &["rev-parse", "--show-toplevel"])?;
-        let reported = output.stdout.trim();
-        if reported.is_empty() {
-            return Err(GitProviderError::new(
-                FailureCode::InvalidRequest,
-                "Git did not report a repository root",
-            ));
-        }
+        let [reported] = reported_folders(&output.stdout)?;
         let repo = std::fs::canonicalize(reported).map_err(|error| {
             GitProviderError::new(
                 FailureCode::InvalidRequest,
@@ -232,38 +195,54 @@ impl GitProvider {
                 "--git-common-dir",
             ],
         )?;
-        let mut seen = 0;
-        let mut common = None;
-        for dir in dirs.stdout.lines().filter(|line| !line.trim().is_empty()) {
-            let dir = std::fs::canonicalize(dir.trim()).map_err(|error| {
+        let [git_dir, common_dir] = reported_folders(&dirs.stdout)?;
+        let resolve = |folder: &Path| {
+            std::fs::canonicalize(folder).map_err(|error| {
                 GitProviderError::new(
                     FailureCode::InvalidRequest,
                     format!("resolve the repository's Git directory: {error}"),
                 )
-            })?;
-            if dir != self.workspace_root && !dir.starts_with(&self.workspace_root) {
+            })
+        };
+        let (git_dir, common) = (
+            resolve(Path::new(git_dir))?,
+            resolve(Path::new(common_dir))?,
+        );
+        for dir in [&git_dir, &common] {
+            if dir != &self.workspace_root && !dir.starts_with(&self.workspace_root) {
                 return Err(GitProviderError::new(
                     FailureCode::PathEscape,
                     "the repository's Git data is outside the trusted workspace",
                 ));
             }
-            seen += 1;
-            common = Some(dir);
         }
-        if seen != 2 {
+        // Review of #849: the repository Git uses is the one the gate read.
+        let same = match &checked {
+            Some(checked) => {
+                resolve(&checked.top_level)? == repo
+                    && resolve(&checked.git_dir)? == git_dir
+                    && resolve(&checked.common_dir)? == common
+            }
+            None => false,
+        };
+        if !same {
             return Err(GitProviderError::new(
-                FailureCode::InvalidRequest,
-                "Git did not report the repository's Git directories",
+                FailureCode::PathEscape,
+                "Git resolved another repository than the one that was checked",
             ));
         }
+        // Review of #847: its refs, logs and objects are its own.
+        repo_config::check_git_folder(&git_dir)?;
+        if common != git_dir {
+            repo_config::check_git_folder(&common)?;
+        }
         // Alternates make Git read objects from another store, anywhere.
-        if common.is_some_and(|common| {
-            common
-                .join("objects")
-                .join("info")
-                .join("alternates")
-                .exists()
-        }) {
+        if common
+            .join("objects")
+            .join("info")
+            .join("alternates")
+            .exists()
+        {
             return Err(GitProviderError::new(
                 FailureCode::PathEscape,
                 "the repository borrows objects from another store (objects/info/alternates)",
@@ -271,13 +250,56 @@ impl GitProvider {
         }
         // Follow-up to #824: no untracked nested folder's `.git` may lead
         // Git to a share, a device, a link or out of the workspace.
+        let index = self.check_index(&repo)?;
         nested::check_nested(
             &self.workspace_root,
             &repo,
             &mut |dirs| self.ignored_dirs(&repo, dirs),
-            &mut |dirs| self.tracked_dirs(&repo, dirs),
+            &mut |dirs| Ok(index.tracked(dirs)),
         )?;
         Ok(repo)
+    }
+
+    /// Reviews of #847 and #849: every name in the index is a plain path in
+    /// the working tree ([`index`]), checked over the whole index before
+    /// anything compares it with the working tree; a larger one than the
+    /// bound is refused. On Windows, where Git follows a junction as a
+    /// folder, no folder above an entry (under the name the index gives it)
+    /// is a link or junction, and neither is a nested repository's own.
+    fn check_index(&self, repo: &Path) -> Result<index::IndexFolders, GitProviderError> {
+        repo_config::check_repository(&self.workspace_root, repo)?;
+        let ceiling = self.workspace_root.parent();
+        let neutral = neutralizing_args_with(&self.program, ceiling, repo)?;
+        let mut args: Vec<&str> = neutral.args.iter().map(String::as_str).collect();
+        args.extend(["ls-files", "--stage", "-z"]);
+        let (listing, truncated) = run_plain_bytes(
+            &self.program,
+            ceiling,
+            repo,
+            &args,
+            None,
+            index::MAX_INDEX_BYTES,
+            GitOperationClass::Read,
+            neutral.bound(),
+        )?;
+        if truncated {
+            return Err(GitProviderError::new(
+                FailureCode::CapabilityDenied,
+                "Git's index is too large to check; Orcel does not run Git in the repository",
+            ));
+        }
+        let folders = index::IndexFolders::parse(&listing)?;
+        if cfg!(windows) {
+            for path in folders.folders().chain(folders.gitlinks()) {
+                if is_link(&repo.join(path)) {
+                    return Err(GitProviderError::new(
+                        FailureCode::PathEscape,
+                        "a tracked folder is now a link or junction; Orcel does not run Git in the repository",
+                    ));
+                }
+            }
+        }
+        Ok(folders)
     }
 
     /// Which of `dirs` (repository-relative, `/`-separated) the
@@ -386,7 +408,15 @@ impl GitProvider {
         let neutral = neutralizing_args_with(&self.program, ceiling, cwd)?;
         let mut all: Vec<&str> = neutral.args.iter().map(String::as_str).collect();
         all.extend_from_slice(args);
-        run_plain_full(&self.program, ceiling, cwd, &all, Some(input))
+        run_plain_full(
+            &self.program,
+            ceiling,
+            cwd,
+            &all,
+            Some(input),
+            GitOperationClass::Read,
+            neutral.bound(),
+        )
     }
 
     fn ensure_within(&self, candidate: &Path) -> Result<(), GitProviderError> {
@@ -406,11 +436,37 @@ impl GitProvider {
             .to_string()
     }
 
+    /// A read: the gate admits only a command of the read class here.
     fn run_git(&self, repo: &Path, args: &[&str]) -> Result<CommandOutput, GitProviderError> {
         self.run_git_raw(repo, args)
     }
 
+    /// A read: the gate admits only a command of the read class here.
     fn run_git_raw(&self, cwd: &Path, args: &[&str]) -> Result<CommandOutput, GitProviderError> {
+        self.run_git_as(cwd, args, GitOperationClass::Read)
+    }
+
+    /// A command of `class`, the class of the request it serves; the gate
+    /// refuses a command of any other class.
+    fn run_git_as(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        class: GitOperationClass,
+    ) -> Result<CommandOutput, GitProviderError> {
+        self.run_git_with(cwd, args, class, None)
+    }
+
+    /// [`GitProvider::run_git_as`] for a step of a branch creation:
+    /// `created` is the branch the operation has just created and the
+    /// commit it was created at ([`Bound::created`]).
+    fn run_git_with(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        class: GitOperationClass,
+        created: Option<(&str, &str)>,
+    ) -> Result<CommandOutput, GitProviderError> {
         // Review of #824: the repository's own configuration files are
         // read and checked before any Git command runs in it (hooks defined
         // in configuration, includes, command-valued keys, shares).
@@ -419,8 +475,40 @@ impl GitProvider {
         let neutral = neutralizing_args_with(&self.program, ceiling, cwd)?;
         let mut all: Vec<&str> = neutral.args.iter().map(String::as_str).collect();
         all.extend_from_slice(args);
-        run_plain_with(&self.program, ceiling, cwd, &all)
+        let bound = Bound {
+            created,
+            ..neutral.bound()
+        };
+        run_plain_full(&self.program, ceiling, cwd, &all, None, class, bound)
     }
+}
+
+/// Exactly `N` folders `rev-parse` printed, one per line, as printed: only
+/// the line ends are removed.
+fn reported_folders<const N: usize>(stdout: &str) -> Result<[&str; N], GitProviderError> {
+    let unusable = || {
+        GitProviderError::new(
+            FailureCode::InvalidRequest,
+            "Git did not report the repository's folders",
+        )
+    };
+    let body = stdout.strip_suffix('\n').ok_or_else(unusable)?;
+    let lines: Vec<&str> = body
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
+    if lines
+        .iter()
+        .any(|line| line.is_empty() || line.contains('\u{FFFD}'))
+    {
+        return Err(unusable());
+    }
+    <[&str; N]>::try_from(lines).map_err(|_| unusable())
+}
+
+/// Whether `path` itself is a link or junction.
+pub(crate) fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
 }
 
 /// Lists the configuration Git applies to a command here, with the scope of each entry.
@@ -459,7 +547,7 @@ pub(crate) fn repository_config_keys(listed: &str) -> Vec<String> {
 /// in that window is not seen. Closing it needs one Git process for
 /// both, which Git does not offer.
 pub(crate) fn neutralizing_args(cwd: &Path) -> Result<Neutralized, GitProviderError> {
-    neutralizing_args_with(Path::new("git"), None, cwd)
+    neutralizing_args_with(program::git_program()?, None, cwd)
 }
 
 /// [`neutralizing_args`] with the Git program at `program`.
@@ -470,11 +558,14 @@ fn neutralizing_args_with(
 ) -> Result<Neutralized, GitProviderError> {
     // Includes are never followed (the gate refuses them); every entry is
     // checked again against the gate's rules, as Git itself read it.
-    let listed = run_plain_with(
+    let listed = run_plain_full(
         program,
         ceiling,
         cwd,
         &["config", "--list", "--show-scope", "--no-includes", "-z"],
+        None,
+        GitOperationClass::Read,
+        Bound::default(),
     )?;
     if listed.stdout_truncated {
         return Err(GitProviderError::new(
@@ -483,18 +574,27 @@ fn neutralizing_args_with(
         ));
     }
     repo_config::check_listed(&listed.stdout)?;
-    // An empty directory this process just created: no hook is found, and
-    // nothing in the workspace can name or fill it.
-    let hooks = mutation::DisabledHooksDir::create()?;
+    // An empty folder just created for this command in Orcel's private
+    // state: no hook is found, and nothing a lease root or the workspace
+    // can reach can name or fill it.
+    let hooks = hooks::HooksDir::create()?;
     let mut args = vec![
         "-c".to_owned(),
-        format!("core.hooksPath={}", hooks.display()),
+        format!("core.hooksPath={}", hooks.value()),
         "-c".to_owned(),
         "gc.auto=0".to_owned(),
         "-c".to_owned(),
         "maintenance.auto=false".to_owned(),
         "-c".to_owned(),
         "core.alternateRefsCommand=".to_owned(),
+        // Reviews of #849: no recorded resolution is replayed into the
+        // working tree, and no cached folder names are walked.
+        "-c".to_owned(),
+        "rerere.enabled=false".to_owned(),
+        "-c".to_owned(),
+        "rerere.autoUpdate=false".to_owned(),
+        "-c".to_owned(),
+        "core.untrackedCache=false".to_owned(),
     ];
     let mut drivers: Vec<&str> = Vec::new();
     let mut fields = listed.stdout.split('\0');
@@ -536,73 +636,81 @@ fn neutralizing_args_with(
             args.push(format!("filter.{driver}.{variable}={value}"));
         }
     }
-    Ok(Neutralized {
-        args,
-        _hooks: hooks,
-    })
+    Ok(Neutralized { args, hooks })
 }
 
-/// [`neutralizing_args`]' overrides; the empty hooks directory they name
+/// [`neutralizing_args`]' overrides; the empty hooks folder they name
 /// lives as long as this value.
 pub(crate) struct Neutralized {
     pub(crate) args: Vec<String>,
-    _hooks: mutation::DisabledHooksDir,
+    hooks: hooks::HooksDir,
+}
+
+impl Neutralized {
+    /// What the spawn gate must know of these overrides: the hooks folder
+    /// made for this command.
+    pub(crate) fn bound(&self) -> Bound<'_> {
+        Bound {
+            hooks: Some(self.hooks.value()),
+            ..Bound::default()
+        }
+    }
 }
 
 /// Runs Git with the hardened environment only; callers add
 /// [`neutralizing_args`] unless they are reading the configuration itself.
-fn run_plain_with(
-    program: &Path,
-    ceiling: Option<&Path>,
-    cwd: &Path,
-    args: &[&str],
-) -> Result<CommandOutput, GitProviderError> {
-    run_plain_full(program, ceiling, cwd, args, None)
-}
-
-/// [`run_plain_with`], with `input` written to Git's stdin and exit code 1
-/// accepted too (`check-ignore` exits 1 when nothing is ignored).
+/// With `input`, it is written to Git's stdin and exit code 1 is accepted
+/// too (`check-ignore` exits 1 when nothing is ignored). `class` is the
+/// class of the request the command serves, and `bound` the values Orcel
+/// made for this command.
+#[allow(clippy::too_many_arguments)]
 fn run_plain_full(
     program: &Path,
     ceiling: Option<&Path>,
     cwd: &Path,
     args: &[&str],
     input: Option<Vec<u8>>,
+    class: GitOperationClass,
+    bound: Bound<'_>,
 ) -> Result<CommandOutput, GitProviderError> {
-    confinement::require()?;
+    let (stdout, stdout_truncated) = run_plain_bytes(
+        program,
+        ceiling,
+        cwd,
+        args,
+        input,
+        MAX_STDOUT_BYTES,
+        class,
+        bound,
+    )?;
+    Ok(CommandOutput {
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stdout_truncated,
+    })
+}
+
+/// [`run_plain_full`]: the bytes of stdout, at most `most`, and whether there
+/// were more.
+#[allow(clippy::too_many_arguments)]
+fn run_plain_bytes(
+    program: &Path,
+    ceiling: Option<&Path>,
+    cwd: &Path,
+    args: &[&str],
+    input: Option<Vec<u8>>,
+    most: usize,
+    class: GitOperationClass,
+    bound: Bound<'_>,
+) -> Result<(Vec<u8>, bool), GitProviderError> {
+    let mut full: Vec<&str> = HARDENING_ARGS.to_vec();
+    full.extend_from_slice(args);
+    // The whole argument list as it starts, and only a command of the
+    // class of the request it serves.
+    classes::admit_for(&full, class, &bound)?;
     let accept_one = input.is_some();
     let mut command = Command::new(program);
     command
-        .args([
-            // A bare repository is used only when named explicitly (never
-            // found by discovery, where the gate would not look).
-            "-c",
-            "safe.bareRepository=explicit",
-            // Never enter a nested repository a gitlink names (its own
-            // configuration is outside the gate): no submodule diff,
-            // status or recursion.
-            "-c",
-            "diff.ignoreSubmodules=all",
-            "-c",
-            "status.submoduleSummary=false",
-            "-c",
-            "submodule.recurse=false",
-            // Follow-up to #824: an untracked-file walk opens the `.git`
-            // file of every untracked nested folder and the folder its
-            // `gitdir:` names (verified in every untracked mode but `no`).
-            // Only `status` asks for one (after the nested scan); every
-            // other command (commit's own status) walks none.
-            "-c",
-            "status.showUntrackedFiles=no",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.pager=cat",
-            // Repository config must not make a read run a program.
-            "-c",
-            "log.showSignature=false",
-        ])
-        .args(args)
+        .args(&full)
         .current_dir(cwd)
         .stdin(if accept_one {
             Stdio::piped()
@@ -612,14 +720,8 @@ fn run_plain_full(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_clear();
-
-    copy_env_if_present(&mut command, "PATH");
-    copy_env_if_present(&mut command, "Path");
-    copy_env_if_present(&mut command, "PATHEXT");
-    copy_env_if_present(&mut command, "SystemRoot");
-    copy_env_if_present(&mut command, "WINDIR");
-    copy_env_if_present(&mut command, "TEMP");
-    copy_env_if_present(&mut command, "TMP");
+    // A fixed PATH and system folders, never the caller's.
+    program::apply_env(&mut command, program);
     // Discovery stops at the workspace root: Git never looks for a
     // repository (or its configuration) above it.
     if let Some(ceiling) = ceiling {
@@ -637,7 +739,53 @@ fn run_plain_full(
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GCM_INTERACTIVE", "Never")
         .env("GIT_OPTIONAL_LOCKS", "0");
+    spawn_bounded(command, input, accept_one, most)
+}
 
+/// The `-c` overrides every provider command starts with.
+pub(crate) const HARDENING_ARGS: [&str; 20] = [
+    // A bare repository is used only when named explicitly (never found by
+    // discovery, where the gate would not look).
+    "-c",
+    "safe.bareRepository=explicit",
+    // Never enter a nested repository a gitlink names (its own
+    // configuration is outside the gate): no submodule diff, status or
+    // recursion.
+    "-c",
+    "diff.ignoreSubmodules=all",
+    "-c",
+    "status.submoduleSummary=false",
+    "-c",
+    "submodule.recurse=false",
+    // Follow-up to #824: an untracked-file walk opens the `.git` file of
+    // every untracked nested folder and the folder its `gitdir:` names
+    // (verified in every untracked mode but `no`). Only `status` asks for
+    // one (after the nested scan); every other command (commit's own
+    // status) walks none.
+    "-c",
+    "status.showUntrackedFiles=no",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.pager=cat",
+    // Repository config must not make a read run a program.
+    "-c",
+    "log.showSignature=false",
+    // Review of #885: no path Windows or macOS would read as `.git` (or
+    // another reserved name) is written, whatever the repository says.
+    "-c",
+    "core.protectNTFS=true",
+    "-c",
+    "core.protectHFS=true",
+];
+
+/// Starts the prepared Git command and reads its output, bounded.
+fn spawn_bounded(
+    mut command: Command,
+    input: Option<Vec<u8>>,
+    accept_one: bool,
+    most: usize,
+) -> Result<(Vec<u8>, bool), GitProviderError> {
     let mut child = command.spawn().map_err(|error| {
         GitProviderError::new(
             FailureCode::ProviderUnavailable,
@@ -658,7 +806,7 @@ fn run_plain_full(
             let _ = stdin.write_all(&input);
         });
     }
-    let stdout_thread = thread::spawn(move || read_bounded(stdout, MAX_STDOUT_BYTES));
+    let stdout_thread = thread::spawn(move || read_bounded(stdout, most));
     let stderr_thread = thread::spawn(move || read_bounded(stderr, MAX_STDERR_BYTES));
 
     let deadline = Instant::now() + COMMAND_TIMEOUT;
@@ -698,7 +846,6 @@ fn run_plain_full(
         GitProviderError::new(FailureCode::InternalError, "git stderr reader panicked")
     })??;
 
-    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
     let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
 
     if !status.success() && !(accept_one && status.code() == Some(1)) {
@@ -714,10 +861,7 @@ fn run_plain_full(
         ));
     }
 
-    Ok(CommandOutput {
-        stdout,
-        stdout_truncated,
-    })
+    Ok((stdout_bytes, stdout_truncated))
 }
 
 fn read_bounded(reader: impl Read, max_bytes: usize) -> Result<(Vec<u8>, bool), GitProviderError> {
@@ -766,12 +910,6 @@ fn plain_path(path: &Path) -> OsString {
     match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => OsString::from(rest),
         _ => path.as_os_str().to_owned(),
-    }
-}
-
-fn copy_env_if_present(command: &mut Command, name: &str) {
-    if let Some(value) = std::env::var_os(name) {
-        command.env(name, value);
     }
 }
 
@@ -856,8 +994,16 @@ mod tests {
         // The gate refuses include.path (review of #824); the listing's
         // parsing is checked here with Git run directly.
         let _ = provider;
-        let listed =
-            run_plain_with(Path::new("git"), None, &root, &REPOSITORY_CONFIG_ARGS).unwrap();
+        let listed = run_plain_full(
+            git_program().unwrap(),
+            None,
+            &root,
+            &REPOSITORY_CONFIG_ARGS,
+            None,
+            GitOperationClass::Read,
+            Bound::default(),
+        )
+        .unwrap();
         let keys = repository_config_keys(&listed.stdout);
         assert!(keys.contains(&"include.path".to_owned()), "{keys:?}");
         assert!(
@@ -906,22 +1052,16 @@ mod tests {
         // isolated invocation must still run and see no user configuration.
         let root = repository();
         let provider = GitProvider::new(&root).unwrap();
-        let global = provider
-            .run_git_raw(&root, &["config", "--global", "--list"])
+        let listed = provider
+            .run_git_raw(&root, &REPOSITORY_CONFIG_ARGS)
             .expect("isolated git accepts its null global config");
-        assert_eq!(global.stdout.trim(), "");
-        let origins = provider
-            .run_git_raw(&root, &["config", "--list", "--show-origin"])
-            .expect("list effective config");
-        assert!(
-            origins
-                .stdout
-                .lines()
-                .all(|line| line.starts_with("file:.git/config")
-                    || line.starts_with("command line:")),
-            "only repository and command-line config may apply:\n{}",
-            origins.stdout
-        );
+        let mut fields = listed.stdout.split('\0');
+        while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
+            assert!(
+                matches!(scope, "local" | "worktree" | "command"),
+                "only repository and command-line config may apply: {scope} {entry}"
+            );
+        }
 
         // A real global config that git would otherwise read (control run)
         // is ignored under NULL_GIT_CONFIG.
@@ -970,7 +1110,7 @@ mod tests {
         let root = repository();
         let marker = root.join("marker");
         let marker_text = marker.to_string_lossy().replace('\\', "/");
-        let program = root.join("evil.sh");
+        let program = root.join("helper.sh");
         fs::write(
             &program,
             format!("#!/bin/sh\necho ran >> '{marker_text}'\ncat\n"),
@@ -993,11 +1133,11 @@ mod tests {
         fs::create_dir_all(root.join(".git").join("info")).unwrap();
         fs::write(
             root.join(".git").join("info").join("attributes"),
-            "a.txt filter=evil\nb.txt filter=other.name\n",
+            "a.txt filter=one\nb.txt filter=other.name\n",
         )
         .unwrap();
-        git(&root, &["config", "filter.evil.clean", &program_text]);
-        git(&root, &["config", "filter.evil.process", &program_text]);
+        git(&root, &["config", "filter.one.clean", &program_text]);
+        git(&root, &["config", "filter.one.process", &program_text]);
         // Review of #824: includes are refused now, so the second driver is
         // in the repository's own file.
         git(&root, &["config", "filter.other.name.clean", &program_text]);
@@ -1031,8 +1171,28 @@ mod tests {
         provider.log(".", 5).unwrap();
         provider.branch_tip(".", "control").unwrap();
         let repo = provider.repository_root(".").unwrap();
+        let head = provider
+            .run_git(&repo, &["rev-parse", "--verify", "HEAD"])
+            .unwrap()
+            .stdout
+            .trim()
+            .to_owned();
+        let absent = "0".repeat(head.len());
         provider
-            .run_git(&repo, &["update-ref", "refs/heads/evidence", "HEAD"])
+            .run_git_as(
+                &repo,
+                &[
+                    "update-ref",
+                    "--no-deref",
+                    "--create-reflog",
+                    "-m",
+                    "evidence",
+                    "refs/heads/evidence",
+                    head.as_str(),
+                    absent.as_str(),
+                ],
+                GitOperationClass::WorkspaceModification,
+            )
             .unwrap();
         assert!(
             !marker.exists(),
@@ -1099,12 +1259,12 @@ mod tests {
         );
         git(&root, &["commit", "-q", "-m", "add submodule"]);
         let marker = root.join("marker");
-        let program = marker_program(&root, &marker, "subevil");
+        let program = marker_program(&root, &marker, "subsample");
         let sub = root.join("sub");
-        git(&sub, &["config", "filter.subevil.clean", &program]);
+        git(&sub, &["config", "filter.subsample.clean", &program]);
         let attributes = root.join(".git").join("modules").join("sub").join("info");
         fs::create_dir_all(&attributes).unwrap();
-        fs::write(attributes.join("attributes"), "a.txt filter=subevil\n").unwrap();
+        fs::write(attributes.join("attributes"), "a.txt filter=subsample\n").unwrap();
         touch_later(&sub.join("a.txt"));
         git(&root, &["status", "--porcelain"]);
         assert!(
@@ -1135,17 +1295,17 @@ mod tests {
     fn a_commit_runs_no_filter() {
         let root = repository();
         let marker = root.join("marker");
-        let program = marker_program(&root, &marker, "evil");
+        let program = marker_program(&root, &marker, "sample");
         fs::write(root.join("b.txt"), "b\n").unwrap();
         git(&root, &["add", "b.txt"]);
         git(&root, &["commit", "-q", "-m", "b"]);
         fs::create_dir_all(root.join(".git").join("info")).unwrap();
         fs::write(
             root.join(".git").join("info").join("attributes"),
-            "b.txt filter=evil\n",
+            "b.txt filter=sample\n",
         )
         .unwrap();
-        git(&root, &["config", "filter.evil.clean", &program]);
+        git(&root, &["config", "filter.sample.clean", &program]);
         fs::write(root.join("a.txt"), "two\n").unwrap();
         git(&root, &["add", "a.txt"]);
         // Positive control, then a fresh timestamp for the provider.
@@ -1245,7 +1405,7 @@ mod tests {
         let signed = output(&["hash-object", "-t", "commit", "-w", "signed-commit.txt"]);
         git(&root, &["update-ref", "refs/heads/signed", signed.as_str()]);
         let marker = root.join("marker");
-        let program = root.join("evil.sh");
+        let program = root.join("helper.sh");
         let marker_text = marker.to_string_lossy().replace('\\', "/");
         fs::write(
             &program,

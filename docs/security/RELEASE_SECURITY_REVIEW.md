@@ -41,7 +41,7 @@ Recorded under SG-000046 against the repository at its activation base:
 - **Dead code**: the 24 snapshot files `crates/orceld/src/sg000015_main.rs` through `sg000038_main.rs` were never compiled (`orceld` builds only `src/sg000039_main.rs`, which includes `src/main.rs`) and are removed; the compiled `orceld` test set is unchanged.
 - **Test reliability**: two timing- and naming-dependent test races found in CI were repaired without weakening assertions (SG-000013 output limits in PR #125; `orcel-tunnel` shared temporary directories in PR #132).
 - **Test-only code**: `orcel-approval`'s `test-support` module is referenced only from `#[cfg(test)]` modules.
-- **Workflows and scripts**: `ci.yml`, `review-gates.yml`, and the draft-only `release.yml`, two composite actions, and five release scripts, all in use; no temporary qualification workflow is committed.
+- **Workflows and scripts**: `ci.yml`, `review-gates.yml`, and the draft-only `release.yml`, two composite actions, and five release scripts, all in use; no temporary qualification workflow is committed. (Historical, as of this review: on 2026-12-03 `review-gates.yml` was replaced by `review-gate-request.yml` and the trusted `review-gate.yml`; see `docs/governance/2026-12-03-trusted-review-gate.md`.)
 - **Versions**: the Cargo workspace, root `package.json`, and `apps/orcel-mcp/package.json` are all `0.1.0`; Rust 1.97.1 is pinned by `rust-toolchain.toml` and Node.js 24.19.0 by the workflows.
 - **Pull requests**: the owner-authored PR #115 (donor-pattern plan) and PR #130 (agent context policy) are open and not part of the canonical state; they were not acted on. Merged feature branches remain on the remote; deleting them is left to the owner.
 

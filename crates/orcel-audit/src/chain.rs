@@ -50,7 +50,11 @@
 //! writers too.
 //!
 //! Appending takes an OS lock on `<chain>.lock` (several orcelds append to
-//! one file), waiting for it at most [`LOCK_WAIT`] (opening the lock or the
+//! one file), waiting for it until [`LOCK_WAIT`] passes in which no writer
+//! in this process let go of it, and at most [`LOCK_WAIT_MOST`] (writers in
+//! one process line up for it first and are served in the order they came,
+//! see `FairTurn`, so a line that keeps moving is not taken for a stuck
+//! holder; opening the lock or the
 //! chain file is not bounded: a program running as the same user can make
 //! it wait without limit with an opportunistic lock it never lets go; so can
 //! [`prepare_reset`] and [`move_aside`], also at the link, the rename and
@@ -111,8 +115,65 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const MAX_EVENT_BYTES: usize = 16 * 1024;
 /// The longest line a reader accepts.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
-/// How long an append waits for another writer's lock.
-const LOCK_WAIT: Duration = Duration::from_secs(10);
+/// How long an append waits for another writer's lock while no writer in
+/// this process lets go of it (see [`patience_ends`]).
+pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(10);
+/// How long an append waits for the lock at most, also while writers ahead
+/// of it in this process keep letting go of it (a slow disk, a long line).
+pub(crate) const LOCK_WAIT_MOST: Duration = Duration::from_secs(60);
+/// How long the dispatch record of something that takes authority away
+/// waits for the lock at most ([`LockWait::Brief`]).
+pub(crate) const BRIEF_WAIT: Duration = Duration::from_secs(1);
+
+/// How long one record waits for the chain's lock at most, over every
+/// attempt it makes to take it (an append takes the lock two or three
+/// times: the opening check, the record, an anchor when one is due), all
+/// counted from when the record began. An anchor marker that a record
+/// makes due is written within the same record's wait: for a record that
+/// takes authority away, within what is left of its short wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockWait {
+    /// While the line of writers in this process keeps moving, up to
+    /// [`LOCK_WAIT_MOST`] (60 s): an ordinary dispatch, which is refused
+    /// when its record is not written.
+    Patient,
+    /// [`LOCK_WAIT`] (10 s) from when it began, however the line moves: a
+    /// record of something that takes authority away (a revoke, a task
+    /// stop), which must not wait long behind ordinary records.
+    Prompt,
+    /// [`BRIEF_WAIT`] (1 s) from when it began: the dispatch record of
+    /// something that takes authority away and runs whether or not it is
+    /// recorded, so that a busy chain delays it by about a second at most.
+    /// It is still written first whenever the lock is free.
+    Brief,
+}
+
+impl LockWait {
+    fn most(self) -> Duration {
+        match self {
+            Self::Patient => LOCK_WAIT_MOST,
+            Self::Prompt => LOCK_WAIT,
+            Self::Brief => BRIEF_WAIT,
+        }
+    }
+}
+
+/// One record's wait for the chain's lock: every attempt it makes shares
+/// this start and this longest wait.
+#[derive(Clone, Copy)]
+struct Budget {
+    started: Instant,
+    most: Duration,
+}
+
+impl Budget {
+    fn from_now(wait: LockWait) -> Self {
+        Self {
+            started: Instant::now(),
+            most: wait.most(),
+        }
+    }
+}
 /// How long a writer waits for the holder to hold a reset file's opening.
 pub const OPENING_ANCHOR_WAIT: Duration = Duration::from_secs(3);
 /// How long a writer that asked already waits for what the holder holds: the
@@ -193,7 +254,12 @@ pub const RECOVERY_HINT: &str = "run `orceld audit-verify` to see where; \
 pub enum ChainError {
     /// The file could not be read or written.
     Io(String),
-    /// Another writer held the lock past [`LOCK_WAIT`].
+    /// The lock was not had in time: [`LOCK_WAIT`] passed in which no
+    /// writer in this process let go of it, or the writer's longest wait
+    /// was over ([`LOCK_WAIT_MOST`], 60 s, for an ordinary record; for one
+    /// that takes authority away, [`LOCK_WAIT`] from when it began, see
+    /// [`LockWait`]). Both bounds are per record, over the two or three
+    /// times one append takes the lock.
     Busy,
     /// The file on disk does not verify at `seq`; nothing was appended.
     Broken { seq: u64, reason: String },
@@ -788,6 +854,9 @@ pub struct ChainWriter {
     path: PathBuf,
     lock_path: PathBuf,
     log: String,
+    /// Threads sharing this writer wait here first, in the order they came,
+    /// before they take the cursor.
+    entry: FairTurn,
     cursor: Mutex<Cursor>,
     anchorer: RwLock<Arc<dyn Anchorer>>,
     /// Where the answer of an ask that took too long comes.
@@ -809,52 +878,291 @@ fn lock_path_of(path: &Path) -> PathBuf {
     PathBuf::from(lock_name)
 }
 
-/// Writers of one chain in this process take their turn here first, so
-/// the OS lock is contended by one thread per process and no thread
-/// starves polling it. One mutex per chain path, made once and kept for
-/// the process's life.
-fn process_turn(lock_path: &Path) -> &'static Mutex<()> {
-    type Turns = Mutex<std::collections::HashMap<PathBuf, &'static Mutex<()>>>;
+/// A first-come-first-served turn with a bounded wait: the waiters are
+/// served in the order they asked, so a writer that lets go and asks again
+/// at once goes behind everyone already waiting, and one that waits gives
+/// up only when its own deadline passes. The inner mutex is held only to
+/// take a place, leave it or check it, never while anything else is waited
+/// for, so it is never part of a lock order.
+pub(crate) struct FairTurn {
+    queue: Mutex<Queue>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct Queue {
+    /// The next waiter's number.
+    next: u64,
+    /// Who waits, in the order they asked; the first is served next.
+    waiting: std::collections::VecDeque<u64>,
+    /// Whether someone has the turn.
+    taken: bool,
+}
+
+/// One's turn, given back when dropped (also when unwinding from a panic,
+/// so a panic while it is had never leaves it taken).
+pub(crate) struct Turn<'a>(&'a FairTurn);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.queue().taken = false;
+        self.0.changed.notify_all();
+    }
+}
+
+impl FairTurn {
+    pub(crate) fn new() -> Self {
+        Self {
+            queue: Mutex::new(Queue::default()),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    /// The queue. Nothing panics while it is held, but a poisoned one is
+    /// still whole (every change to it is one step), so it is used anyway.
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Waits in line for the turn until `deadline`, then gives up with
+    /// [`ChainError::Busy`] and leaves the line.
+    #[cfg(test)]
+    pub(crate) fn take(&self, deadline: Instant) -> Result<Turn<'_>, ChainError> {
+        self.take_until(|| deadline)
+    }
+
+    /// Waits in line as `take` does, with a deadline that may move:
+    /// `deadline` is asked again each time this waiter wakes, never while the
+    /// queue is held.
+    fn take_until(&self, deadline: impl Fn() -> Instant) -> Result<Turn<'_>, ChainError> {
+        let me = {
+            let mut queue = self.queue();
+            let me = queue.next;
+            queue.next = queue.next.wrapping_add(1);
+            queue.waiting.push_back(me);
+            me
+        };
+        loop {
+            let deadline = deadline();
+            let mut queue = self.queue();
+            if !queue.taken && queue.waiting.front() == Some(&me) {
+                queue.waiting.pop_front();
+                queue.taken = true;
+                return Ok(Turn(self));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                queue.waiting.retain(|waiter| *waiter != me);
+                // Whoever is first now may be free to go.
+                drop(queue);
+                self.changed.notify_all();
+                return Err(ChainError::Busy);
+            }
+            // Whatever changed meanwhile is checked again above, so no
+            // wake-up is lost while the queue is not held.
+            drop(
+                self.changed
+                    .wait_timeout(queue, deadline - now)
+                    .map(|(queue, _)| queue)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner().0),
+            );
+        }
+    }
+
+    /// How many wait in line (not counting who has the turn).
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.queue().waiting.len()
+    }
+}
+
+/// How long after this process let go of the OS lock taking it again counts
+/// as passing it straight on: about as long as another process's writer
+/// sleeps between tries.
+const HANDOFF: Duration = Duration::from_millis(3);
+/// How long this process passes the OS lock straight on from writer to
+/// writer before it leaves it free for a moment, so writers in other
+/// processes (which poll it) get it too. This process cannot tell whether
+/// anyone else is waiting, so the pause is paid whether or not anyone is:
+/// a writer appending back to back, even a single thread in a tight loop,
+/// loses about 4 to 6 ms in every 50 ms (roughly 10%).
+const PASS_ON_BUDGET: Duration = Duration::from_millis(50);
+
+/// One chain's turn in this process, and how this process has been passing
+/// its OS lock on.
+struct PathTurn {
+    turn: FairTurn,
+    /// Changed only by whoever has `turn`; also read by writers waiting for
+    /// it, for when to give up (see [`Patience`]).
+    passing: Mutex<Passing>,
+}
+
+#[derive(Default)]
+struct Passing {
+    /// When this process last let go of the OS lock.
+    released: Option<Instant>,
+    /// Since when it has been passing it straight on, if it has.
+    since: Option<Instant>,
+}
+
+impl PathTurn {
+    fn passing(&self) -> MutexGuard<'_, Passing> {
+        self.passing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Writers of one chain in this process take their turn here first, in the
+/// order they came, so the OS lock is contended by one thread per process
+/// and no thread starves waiting for it. One turn per chain path, made once
+/// and kept for the process's life.
+fn process_turn(lock_path: &Path) -> &'static PathTurn {
+    type Turns = Mutex<std::collections::HashMap<PathBuf, &'static PathTurn>>;
     static TURNS: std::sync::OnceLock<Turns> = std::sync::OnceLock::new();
     let turns = TURNS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     let mut turns = turns
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    turns
-        .entry(lock_path.to_path_buf())
-        .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
+    turns.entry(lock_path.to_path_buf()).or_insert_with(|| {
+        Box::leak(Box::new(PathTurn {
+            turn: FairTurn::new(),
+            passing: Mutex::new(Passing::default()),
+        }))
+    })
+}
+
+/// How many wait for the turn at `lock_path` in this process.
+#[cfg(test)]
+pub(crate) fn waiting_for_turn(lock_path: &Path) -> usize {
+    process_turn(lock_path).turn.waiting()
+}
+
+/// When a writer that began to wait for the chain's lock at `started` gives
+/// up with [`ChainError::Busy`], if this process last let go of the lock at
+/// `released`: [`LOCK_WAIT`] after it began or after the lock was last let go
+/// of, whichever is later, and never later than `most` after it began
+/// ([`LockWait`]). A line of writers in this process that keeps moving,
+/// however slowly each append goes (a slow disk syncing every line), is not
+/// a stuck holder; one that holds the lock and does not let go is, and so
+/// is a writer in another process that does not. A time past what an
+/// `Instant` can hold gives up at once (fail closed).
+pub(crate) fn patience_ends(
+    started: Instant,
+    released: Option<Instant>,
+    most: Duration,
+) -> Instant {
+    let moved = released
+        .filter(|released| *released > started)
+        .unwrap_or(started);
+    let last = started.checked_add(most).unwrap_or(started);
+    moved.checked_add(LOCK_WAIT).unwrap_or(started).min(last)
+}
+
+/// How long one attempt to take the chain's lock waits, see
+/// [`patience_ends`]; it counts from when its record began.
+#[derive(Clone, Copy)]
+struct Patience {
+    path_turn: &'static PathTurn,
+    started: Instant,
+    most: Duration,
+}
+
+impl Patience {
+    fn new(lock_path: &Path, budget: Budget) -> Self {
+        Self {
+            path_turn: process_turn(lock_path),
+            started: budget.started,
+            most: budget.most,
+        }
+    }
+
+    /// When to give up, as things are now: later each time a writer in this
+    /// process lets go of the lock.
+    fn deadline(&self) -> Instant {
+        let released = self.path_turn.passing().released;
+        patience_ends(self.started, released, self.most)
+    }
 }
 
 /// The chain's lock: this process's turn, then the file's OS lock, waiting
-/// up to [`LOCK_WAIT`] for both together (so a writer queued behind others in
-/// this process can get [`ChainError::Busy`] too); released when dropped, including
+/// for both together as [`Patience`] says (so a writer queued behind others
+/// in this process can get [`ChainError::Busy`] too, but only once the line
+/// stopped moving or its longest wait is over: the turn is served in
+/// order); released when dropped, including
 /// when the process dies. On Windows the lock file is open to nobody who
 /// would delete or rename it meanwhile, so no other lock file can take its
 /// name while it is held.
 struct Held {
     file: File,
-    _turn: MutexGuard<'static, ()>,
+    path_turn: &'static PathTurn,
+    _turn: Turn<'static>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // The OS lock goes with `file`, just after this and before the turn
+        // is given back.
+        self.path_turn.passing().released = Some(Instant::now());
+    }
 }
 
 fn lock(lock_path: &Path) -> Result<Held, ChainError> {
-    lock_until(lock_path, Instant::now() + LOCK_WAIT)
+    lock_until(
+        lock_path,
+        Patience::new(lock_path, Budget::from_now(LockWait::Patient)),
+    )
 }
 
-/// [`lock`], giving up with [`ChainError::Busy`] at `deadline`.
-fn lock_until(lock_path: &Path, deadline: Instant) -> Result<Held, ChainError> {
-    let turns = process_turn(lock_path);
-    let turn = loop {
-        match turns.try_lock() {
-            Ok(turn) => break turn,
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            Err(std::sync::TryLockError::WouldBlock) => return Err(ChainError::Busy),
-        }
+/// [`lock`], giving up with [`ChainError::Busy`] as `patience` says.
+fn lock_until(lock_path: &Path, patience: Patience) -> Result<Held, ChainError> {
+    let path_turn = patience.path_turn;
+    let turn = path_turn.turn.take_until(|| patience.deadline())?;
+    // Nobody in this process lets go of the lock while this has the turn, so
+    // from here the deadline stays where it is.
+    let deadline = patience.deadline();
+    // The OS lock is not served in order: a writer here that takes it the
+    // moment the last one let go wins against writers in other processes,
+    // which poll it. So after passing it straight on for a while, this
+    // process leaves it free for longer than they sleep between tries,
+    // also when nobody else is waiting (see PASS_ON_BUDGET).
+    let passed_on = {
+        let passing = path_turn.passing();
+        passing.released.is_some_and(|at| at.elapsed() < HANDOFF)
+            && passing
+                .since
+                .is_some_and(|since| since.elapsed() >= PASS_ON_BUDGET)
     };
+    if passed_on {
+        let pause = Duration::from_millis(POLL_MAX_MS + 1 + jitter_ms(2));
+        std::thread::sleep(pause.min(deadline.saturating_duration_since(Instant::now())));
+    }
     let file = os_lock(lock_path, deadline)?;
-    Ok(Held { file, _turn: turn })
+    {
+        let mut passing = path_turn.passing();
+        let straight_on = !passed_on && passing.released.is_some_and(|at| at.elapsed() < HANDOFF);
+        if !straight_on {
+            passing.since = Some(Instant::now());
+        }
+    }
+    Ok(Held {
+        file,
+        path_turn,
+        _turn: turn,
+    })
+}
+
+/// The longest sleep between tries of the OS lock, in ms.
+const POLL_MAX_MS: u64 = 3;
+
+/// A number of ms from 0 to `most`, different from call to call, so that
+/// writers in several processes do not try in step.
+fn jitter_ms(most: u64) -> u64 {
+    use std::hash::BuildHasher;
+    let random = std::collections::hash_map::RandomState::new().hash_one(Instant::now());
+    random % (most + 1)
 }
 
 fn os_lock(lock_path: &Path, deadline: Instant) -> Result<File, ChainError> {
@@ -872,7 +1180,10 @@ fn os_lock(lock_path: &Path, deadline: Instant) -> Result<File, ChainError> {
         match fs4::FileExt::try_lock(&file) {
             Ok(()) => return Ok(file),
             Err(fs4::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(2));
+                // 1 to POLL_MAX_MS ms: as often as before on average, but
+                // not in step with another process's writer.
+                let pause = Duration::from_millis(1 + jitter_ms(POLL_MAX_MS - 1));
+                std::thread::sleep(pause.min(deadline.saturating_duration_since(Instant::now())));
             }
             Err(fs4::TryLockError::WouldBlock) => return Err(ChainError::Busy),
             Err(fs4::TryLockError::Error(error)) => return Err(io_error("lock the chain", error)),
@@ -1332,6 +1643,7 @@ impl ChainWriter {
             lock_path: lock_path_of(&path),
             path,
             log: log.to_owned(),
+            entry: FairTurn::new(),
             cursor: Mutex::new(Cursor::empty()),
             anchorer: RwLock::new(Arc::new(LocalMarker)),
             late: Mutex::new(None),
@@ -1357,11 +1669,23 @@ impl ChainWriter {
         }
     }
 
-    /// The cursor and the chain's lock, waiting for both together at most
-    /// [`LOCK_WAIT`], so that every thread sharing this writer gives up with
-    /// [`ChainError::Busy`] after about that long.
-    fn cursor_and_lock(&self) -> Result<(MutexGuard<'_, Cursor>, Held), ChainError> {
-        let deadline = Instant::now() + LOCK_WAIT;
+    /// The cursor and the chain's lock, waiting for both together as
+    /// [`Patience`] says, so that every thread sharing this writer gives up
+    /// with [`ChainError::Busy`] about [`LOCK_WAIT`] after the lock was last
+    /// let go of in this process (or after it began, if later), and none
+    /// while the line keeps moving, nor ever after more than
+    /// [`LOCK_WAIT_MOST`]: they line up at the writer's entry first, so only
+    /// the first in line tries the cursor (which only the short
+    /// [`Self::cursor`] takes otherwise). The order is entry, cursor, this
+    /// process's turn, OS lock; the entry is let go once the cursor is had.
+    /// Every attempt of one record shares its `budget`, so its bound holds
+    /// for the whole record, not for each attempt.
+    fn cursor_and_lock(
+        &self,
+        budget: Budget,
+    ) -> Result<(MutexGuard<'_, Cursor>, Held), ChainError> {
+        let patience = Patience::new(&self.lock_path, budget);
+        let entry = self.entry.take_until(|| patience.deadline())?;
         let cursor = loop {
             match self.cursor.try_lock() {
                 Ok(cursor) => break cursor,
@@ -1371,13 +1695,16 @@ impl ChainWriter {
                     cursor.verified = false;
                     break cursor;
                 }
-                Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                Err(std::sync::TryLockError::WouldBlock)
+                    if Instant::now() < patience.deadline() =>
+                {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 Err(std::sync::TryLockError::WouldBlock) => return Err(ChainError::Busy),
             }
         };
-        let lock = lock_until(&self.lock_path, deadline)?;
+        drop(entry);
+        let lock = lock_until(&self.lock_path, patience)?;
         Ok((cursor, lock))
     }
 
@@ -1423,8 +1750,20 @@ impl ChainWriter {
     /// is due an anchor, asks the anchorer (outside the file lock) and
     /// records its answer as an `anchor` event.
     pub fn append(&self, draft: EventDraft) -> Result<Appended, ChainError> {
-        self.anchor_opening_if_due()?;
-        let (mut appended, link, reset) = self.append_one(draft, None)?;
+        self.append_waiting(draft, LockWait::Patient)
+    }
+
+    /// [`Self::append`], waiting for the chain's lock as `wait` says, over
+    /// every attempt this record makes to take it, from now: an anchor
+    /// marker it makes due gets only what is left of that wait.
+    pub fn append_waiting(
+        &self,
+        draft: EventDraft,
+        wait: LockWait,
+    ) -> Result<Appended, ChainError> {
+        let budget = Budget::from_now(wait);
+        self.anchor_opening_if_due(budget)?;
+        let (mut appended, link, reset) = self.append_one(draft, None, budget)?;
         if anchor_due(&appended.event) {
             let outcome = self
                 .anchorer()
@@ -1442,7 +1781,7 @@ impl ChainWriter {
             }
             let refused = refused.then(|| appended.at.clone());
             appended.anchor = Some(
-                self.append_one(marker, refused.as_ref())
+                self.append_one(marker, refused.as_ref(), budget)
                     .map(|_| outcome)
                     .map_err(|error| error.to_string()),
             );
@@ -1456,9 +1795,10 @@ impl ChainWriter {
         &self,
         draft: EventDraft,
         refused: Option<&AnchorRef>,
+        budget: Budget,
     ) -> Result<(Appended, Option<ChainLink>, Option<String>), ChainError> {
         let record_refusal = refused.is_some();
-        let (mut cursor, _lock) = self.cursor_and_lock()?;
+        let (mut cursor, _lock) = self.cursor_and_lock(budget)?;
         match refused {
             Some(refused) => self.sync_to_record(&mut cursor, refused)?,
             None => self.sync(&mut cursor)?,
@@ -1490,9 +1830,9 @@ impl ChainWriter {
     /// other writers or this one for long. A refusal fails the chain closed;
     /// no answer in time, or an unavailable holder, refuses this append and
     /// the next one tries again.
-    fn anchor_opening_if_due(&self) -> Result<(), ChainError> {
+    fn anchor_opening_if_due(&self, budget: Budget) -> Result<(), ChainError> {
         let pending = {
-            let (mut cursor, _lock) = self.cursor_and_lock()?;
+            let (mut cursor, _lock) = self.cursor_and_lock(budget)?;
             self.sync(&mut cursor)?;
             match (&cursor.file_id, cursor.opening_unanchored, &cursor.refused) {
                 (Some(file_id), true, None) => Some((file_id.clone(), cursor.reset.clone())),
@@ -1515,7 +1855,7 @@ impl ChainWriter {
                  holder did not hold it: {reason}"
             )));
         }
-        let (mut cursor, _lock) = self.cursor_and_lock()?;
+        let (mut cursor, _lock) = self.cursor_and_lock(budget)?;
         match &outcome {
             AnchorOutcome::Refused { .. } => self.sync_to_record(&mut cursor, &at)?,
             _ => self.sync(&mut cursor)?,
@@ -1888,9 +2228,11 @@ impl ChainWriter {
 
     fn write_event(&self, cursor: &mut Cursor, draft: EventDraft) -> Result<Appended, ChainError> {
         let (event, line) = event_line(draft, cursor.next_seq, &cursor.head)?;
-        let written = crate::open_options()
-            .open(&self.path)
-            .and_then(|mut file| file.write_all(&line).and_then(|()| file.sync_data()));
+        let written = crate::open_options().open(&self.path).and_then(|mut file| {
+            step("writing")
+                .and_then(|()| file.write_all(&line))
+                .and_then(|()| file.sync_data())
+        });
         if let Err(error) = written {
             // Part of the line may be on disk: read the file again next time.
             cursor.verified = false;
