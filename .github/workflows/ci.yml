@@ -223,6 +223,16 @@ jobs:
         env:
           ORCEL_W201_NATIVE_TESTS: ${{ runner.os == 'Windows' && '1' || '' }}
           ORCEL_W201_SEMANTIC_ACTIONS: ${{ runner.os == 'Windows' && '1' || '' }}
+          # The three-second rule: install and remove the low-level input
+          # hooks once on the runner (observe only; nothing is injected).
+          ORCEL_TAKEOVER_HOOK_TEST: ${{ runner.os == 'Windows' && '1' || '' }}
+          # One mouse move to the pointer's own position on the idle runner: the
+          # hook must count it as Orcel's own (its liveness canary), never
+          # as the person's.
+          ORCEL_TAKEOVER_INJECT_LIVE: ${{ runner.os == 'Windows' && '1' || '' }}
+          # Moving the focus between two disposable windows must leave the
+          # last-input tick where it was, and the guarded path must not hold.
+          ORCEL_TAKEOVER_FOCUS_LIVE: ${{ runner.os == 'Windows' && '1' || '' }}
         run: |
           set -euo pipefail
           cd apps/orcel-computer-host
@@ -230,7 +240,7 @@ jobs:
           # gofmt reports every file on Windows, where checkout converts to
           # CRLF; formatting is checked on the other two runners.
           if [ "$RUNNER_OS" != "Windows" ]; then
-            unformatted="$(gofmt -l third_party semantic_supervisor.go semantic_supervisor_test.go native_semantic_windows.go native_semantic_windows_test.go)"
+            unformatted="$(gofmt -l third_party semantic_supervisor.go semantic_supervisor_test.go native_semantic_windows.go native_semantic_windows_test.go user_activity.go user_activity_test.go user_activity_windows.go user_activity_windows_test.go)"
             if [ -n "$unformatted" ]; then echo "gofmt: $unformatted"; exit 1; fi
           fi
           go vet ./...
@@ -239,6 +249,9 @@ jobs:
           grep -q -- "--- PASS: TestStaleSnapshotTargetIsRefusedBeforeDispatch" "$RUNNER_TEMP/go-host.log"
           if [ "$RUNNER_OS" = "Windows" ]; then
             grep -q -- "--- PASS: TestW201RefTreeAgainstDisposableWindow" "$RUNNER_TEMP/go-host.log"
+            grep -q -- "--- PASS: TestPersonInputHookInstallsAndStops" "$RUNNER_TEMP/go-host.log"
+            grep -q -- "--- PASS: TestOrcelsMarkedInjectionIsNotThePersonsLive" "$RUNNER_TEMP/go-host.log"
+            grep -q -- "--- PASS: TestFocusMoveLeavesTheLastInputTickLive" "$RUNNER_TEMP/go-host.log"
           fi
       # XP-08 (follow-up from the #348 judge): the Rust adapter's /2
       # negotiation test against the freshly built Go host, not a script. The
