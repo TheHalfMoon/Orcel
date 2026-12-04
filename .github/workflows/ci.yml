@@ -1299,17 +1299,18 @@ jobs:
         run: npm test
       # D-1 (report only, never a check): repeat the confined lifetime and two engine-only arms
       # (the same argv, and the same with the engine's known UDP users off) and print every
-      # non-loopback endpoint any of their processes holds as D1-EVIDENCE lines. Only on a manual
-      # dispatch or a browser/d1-* pull request branch, so it costs main nothing. Remove it when
-      # D-1 is classified.
+      # non-loopback endpoint any of their processes holds as D1-EVIDENCE lines. 12 lifetimes of
+      # 90 s each, the endpoint test's window. Only on a browser/d1-* pull request branch or a
+      # manual dispatch (on any branch, main included); pushes to main and other pull requests
+      # skip it. Remove it when D-1 is classified.
       - name: D-1 socket diagnostic (Windows, report only)
         if: ${{ !cancelled() && runner.os == 'Windows' && (github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'browser/d1-')) }}
         continue-on-error: true
         timeout-minutes: 50
         shell: pwsh
         env:
-          ORCEL_D1_DIAG_RUNS: "30"
-          ORCEL_D1_DIAG_IDLE_SECONDS: "20"
+          ORCEL_D1_DIAG_RUNS: "12"
+          ORCEL_D1_DIAG_IDLE_SECONDS: "90"
         run: |
           $env:ORCEL_SG108_NODE = (node -p "process.execPath")
           $env:ORCEL_SG108_WORKER_MAIN = Join-Path $PWD "apps/orcel-browser-worker/dist/main.js"
