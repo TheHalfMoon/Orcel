@@ -15,8 +15,9 @@
 // produced the frame: a Windows Graphics Capture frame covers the window's
 // DWM extended frame bounds (no invisible resize border); a PrintWindow or
 // GDI frame covers GetWindowRect. A frame whose size matches neither is
-// refused. A display that is not at 96 DPI is refused until scaling is
-// handled, so screen, capture and UIA coordinates are all the same pixels.
+// refused. Every geometry read runs on a thread made per-monitor-aware-v2
+// for its duration (physical pixels), and a desktop whose system DPI or any
+// monitor is not at 96 DPI is refused until scaling is handled.
 
 package main
 
@@ -25,6 +26,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -33,13 +35,11 @@ import (
 const (
 	// IUIAutomation::ElementFromPoint, IUIAutomationExpandCollapsePattern
 	// ::Expand and ::Collapse, DWMWA_EXTENDED_FRAME_BOUNDS,
-	// MONITOR_DEFAULTTONEAREST, MDT_EFFECTIVE_DPI, and the only DPI bounded
-	// execution maps points at.
+	// MDT_EFFECTIVE_DPI, and the only DPI bounded execution maps points at.
 	uiaSlotElementFromPoint    = 7
 	expandCollapseSlotExpand   = 3
 	expandCollapseSlotCollapse = 4
 	dwmwaExtendedFrameBounds   = 9
-	monitorDefaultToNearest    = 2
 	mdtEffectiveDPI            = 0
 	unscaledDPI                = 96
 )
@@ -47,7 +47,8 @@ const (
 var (
 	shcore                           = windows.NewLazySystemDLL("shcore.dll")
 	procGetDpiForMonitor             = shcore.NewProc("GetDpiForMonitor")
-	procMonitorFromWindow            = user32.NewProc("MonitorFromWindow")
+	procGetDpiForSystem              = user32.NewProc("GetDpiForSystem")
+	procEnumDisplayMonitors          = user32.NewProc("EnumDisplayMonitors")
 	procSetThreadDpiAwarenessContext = user32.NewProc("SetThreadDpiAwarenessContext")
 )
 
@@ -55,33 +56,76 @@ var (
 // ((DPI_AWARENESS_CONTEXT)-4).
 var dpiAwarenessPerMonitorV2 = ^uintptr(3)
 
-// monitorDPI reads the effective DPI of the monitor the window is on. The
-// calling thread is made per-monitor aware for the read (and restored), so
-// a DPI-unaware host is not told 96 on a scaled display. Only this thread's
-// awareness changes; no system or process setting is touched.
-func monitorDPI(hwnd windows.HWND) (int, error) {
+// withPerMonitorAwareV2 runs fn on the current OS thread made
+// per-monitor-aware-v2, and restores the thread's previous context
+// afterwards. Every bounded-execution geometry read (the DPI checks,
+// GetWindowRect, the DWM frame bounds, ElementFromPoint and the element's
+// bounding rectangle) runs inside it, so they are all physical pixels: a
+// DPI-unaware host would otherwise get virtualized (logical) values from some
+// calls and physical values from others. If the context cannot be set, it
+// refuses rather than read geometry in a mixed space. Only this thread's
+// awareness changes, for the duration of fn; no system or process setting is
+// touched.
+func withPerMonitorAwareV2(fn func() error) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	if procSetThreadDpiAwarenessContext.Find() == nil {
-		previous, _, _ := procSetThreadDpiAwarenessContext.Call(dpiAwarenessPerMonitorV2)
-		if previous != 0 {
-			defer procSetThreadDpiAwarenessContext.Call(previous)
-		}
+	if procSetThreadDpiAwarenessContext.Find() != nil {
+		return errors.New("SetThreadDpiAwarenessContext is unavailable; bounded execution does not read geometry without per-monitor DPI awareness")
 	}
-	monitor, _, _ := procMonitorFromWindow.Call(uintptr(hwnd), monitorDefaultToNearest)
-	if monitor == 0 {
-		return 0, errors.New("the window's monitor is unreadable")
+	previous, _, _ := procSetThreadDpiAwarenessContext.Call(dpiAwarenessPerMonitorV2)
+	if previous == 0 {
+		return errors.New("the thread could not be made per-monitor DPI aware; bounded execution does not read geometry without it")
 	}
-	if procGetDpiForMonitor.Find() != nil {
-		return 0, errors.New("the monitor DPI is unreadable")
-	}
+	defer procSetThreadDpiAwarenessContext.Call(previous)
+	return fn()
+}
+
+// monitorDPIs collects the effective DPI of every display monitor during one
+// EnumDisplayMonitors call. The caller holds the lock for the whole call; the
+// callback runs synchronously on the caller's thread and does not lock.
+var monitorDPIs struct {
+	sync.Mutex
+	values []uint32
+	failed bool
+}
+
+var enumMonitorDPI = windows.NewCallback(func(monitor, hdc, rect, data uintptr) uintptr {
 	var dpiX, dpiY uint32
 	hr, _, _ := procGetDpiForMonitor.Call(monitor, mdtEffectiveDPI,
 		uintptr(unsafe.Pointer(&dpiX)), uintptr(unsafe.Pointer(&dpiY)))
 	if int32(hr) < 0 {
-		return 0, fmt.Errorf("GetDpiForMonitor failed: 0x%08x", uint32(hr))
+		monitorDPIs.failed = true
+		return 0
 	}
-	return int(dpiX), nil
+	monitorDPIs.values = append(monitorDPIs.values, dpiX, dpiY)
+	return 1
+})
+
+// requireUnscaledDesktop refuses unless the system DPI and the effective DPI
+// of every monitor are 96. It must run inside withPerMonitorAwareV2, where
+// these reads are not virtualized. Scaled and mixed-DPI desktops stay
+// refused until scaling is handled.
+func requireUnscaledDesktop() error {
+	if procGetDpiForSystem.Find() != nil || procGetDpiForMonitor.Find() != nil || procEnumDisplayMonitors.Find() != nil {
+		return errors.New("the desktop DPI is unreadable")
+	}
+	if system, _, _ := procGetDpiForSystem.Call(); system != unscaledDPI {
+		return fmt.Errorf("the system DPI is %d; bounded execution maps points only on a desktop at 96 DPI until scaling is handled", system)
+	}
+	monitorDPIs.Lock()
+	defer monitorDPIs.Unlock()
+	monitorDPIs.values = monitorDPIs.values[:0]
+	monitorDPIs.failed = false
+	ok, _, _ := procEnumDisplayMonitors.Call(0, 0, enumMonitorDPI, 0)
+	if ok == 0 || monitorDPIs.failed || len(monitorDPIs.values) == 0 {
+		return errors.New("the monitors' DPI is unreadable")
+	}
+	for _, dpi := range monitorDPIs.values {
+		if dpi != unscaledDPI {
+			return fmt.Errorf("a monitor is at %d DPI; bounded execution maps points only on a desktop at 96 DPI until scaling is handled", dpi)
+		}
+	}
+	return nil
 }
 
 // extendedFrameBounds reads the window's DWM extended frame bounds, the
@@ -94,20 +138,21 @@ func extendedFrameBounds(hwnd windows.HWND) (windowRect, bool) {
 }
 
 // frameOrigin is the screen position of the frame's (0, 0): the origin of
-// the capture that produced a frame of this size. It refuses a scaled
-// display and a frame whose size matches no capture origin of the window.
-func frameOrigin(req hostRequest, rect windowRect) (int, int, error) {
-	hwnd := windows.HWND(uintptr(req.HWND))
-	dpi, err := monitorDPI(hwnd)
-	if err != nil {
+// the capture that produced a frame of this size. It refuses a scaled or
+// mixed-DPI desktop and a frame whose size matches no capture origin of the
+// window. It must run inside withPerMonitorAwareV2.
+func frameOrigin(req hostRequest) (int, int, error) {
+	if err := requireUnscaledDesktop(); err != nil {
 		return 0, 0, err
 	}
-	if dpi != unscaledDPI {
-		return 0, 0, fmt.Errorf("the window's display is at %d DPI; bounded execution maps points only at 96 DPI until scaling is handled", dpi)
-	}
+	hwnd := windows.HWND(uintptr(req.HWND))
 	if bounds, ok := extendedFrameBounds(hwnd); ok &&
 		int(bounds.Right-bounds.Left) == req.FrameWidth && int(bounds.Bottom-bounds.Top) == req.FrameHeight {
 		return int(bounds.Left), int(bounds.Top), nil
+	}
+	rect, ok := getWindowRect(hwnd)
+	if !ok {
+		return 0, 0, errors.New("window geometry is unreadable")
 	}
 	if int(rect.Right-rect.Left) == req.FrameWidth && int(rect.Bottom-rect.Top) == req.FrameHeight {
 		return int(rect.Left), int(rect.Top), nil
@@ -145,7 +190,7 @@ type pointElement struct {
 // tree, of the bound process, whose bounding rectangle contains the point.
 // An overlapping window, a popup of another process, or an element whose
 // rectangle does not contain the point is refused. It runs on the UIA
-// thread; the caller releases the element.
+// thread inside withPerMonitorAwareV2; the caller releases the element.
 func boundPointElement(req hostRequest, originX, originY int, root uiaElement, walker unsafe.Pointer) (pointElement, error) {
 	if req.X == nil || req.Y == nil || req.ExpectedPID == nil {
 		return pointElement{}, errors.New("a point read needs a point and an exact window binding")
@@ -174,11 +219,12 @@ func boundPointElement(req hostRequest, originX, originY int, root uiaElement, w
 		inside.release()
 		return pointElement{}, errors.New("the element at the point has no readable bounding rectangle")
 	}
+	// The smallest whole-pixel rectangle that covers the element.
 	bounds := boundsFact{
 		X:      int(math.Floor(left)) - originX,
 		Y:      int(math.Floor(top)) - originY,
-		Width:  int(math.Ceil(width)),
-		Height: int(math.Ceil(height)),
+		Width:  int(math.Ceil(left+width) - math.Floor(left)),
+		Height: int(math.Ceil(top+height) - math.Floor(top)),
 	}
 	if *req.X < bounds.X || *req.Y < bounds.Y || *req.X >= bounds.X+bounds.Width || *req.Y >= bounds.Y+bounds.Height {
 		inside.release()
@@ -188,39 +234,40 @@ func boundPointElement(req hostRequest, originX, originY int, root uiaElement, w
 }
 
 // checkPointTarget refuses a point-bound semantic action unless the element
-// at the point is, right now, the element the action names.
-func checkPointTarget(req hostRequest, rect windowRect, root uiaElement, walker unsafe.Pointer) error {
-	originX, originY, err := frameOrigin(req, rect)
-	if err != nil {
-		return err
-	}
-	at, err := boundPointElement(req, originX, originY, root, walker)
-	if err != nil {
-		return err
-	}
-	defer at.element.release()
-	if at.element.runtimeIdKey() != req.ElementRuntimeID {
-		return errors.New("the element at the approved point is no longer the approved element; it is stale")
-	}
-	return nil
+// at the point is, right now, the element the action names. Its geometry
+// reads run per-monitor-aware-v2. Every refusal here, an unknown origin or a
+// scaled desktop included, is reported by the caller as target_stale.
+func checkPointTarget(req hostRequest, root uiaElement, walker unsafe.Pointer) error {
+	return withPerMonitorAwareV2(func() error {
+		originX, originY, err := frameOrigin(req)
+		if err != nil {
+			return err
+		}
+		at, err := boundPointElement(req, originX, originY, root, walker)
+		if err != nil {
+			return err
+		}
+		defer at.element.release()
+		if at.element.runtimeIdKey() != req.ElementRuntimeID {
+			return errors.New("the element at the approved point is no longer the approved element; it is stale")
+		}
+		return nil
+	})
 }
 
 // nativeObserveAtPoint is the read-only point read: exactly one element, no
 // children, with its bounding rectangle in frame coordinates. Its patterns
 // add ExpandCollapse, which tree observation does not report, so orceld can
-// choose the click's pattern.
+// choose the click's pattern. An unknown capture origin, a scaled or
+// mixed-DPI desktop, or a thread that cannot be made per-monitor aware is
+// capability_denied; an element that is not there is target_stale.
 func nativeObserveAtPoint(req hostRequest) hostResponse {
-	_, rect, err := validateBoundWindow(req)
-	if err != nil {
+	if _, _, err := validateBoundWindow(req); err != nil {
 		return errorResponse(req.ID, err)
 	}
-	originX, originY, err := frameOrigin(req, rect)
-	if err != nil {
-		return failure(req.ID, "capability_denied", err.Error())
-	}
 	var fact elementFact
-	var operationErr error
-	err = uiaOnThread(func() {
+	var geometryErr, operationErr error
+	err := uiaOnThread(func() {
 		root, bindErr := uiaElementFromHandle(int64(req.HWND))
 		if bindErr != nil {
 			operationErr = bindErr
@@ -233,9 +280,25 @@ func nativeObserveAtPoint(req hostRequest) hostResponse {
 			return
 		}
 		defer oleRelease(walker)
-		at, hitErr := boundPointElement(req, originX, originY, root, walker)
-		if hitErr != nil {
-			operationErr = hitErr
+		var at pointElement
+		awareErr := withPerMonitorAwareV2(func() error {
+			originX, originY, originErr := frameOrigin(req)
+			if originErr != nil {
+				geometryErr = originErr
+				return nil
+			}
+			found, hitErr := boundPointElement(req, originX, originY, root, walker)
+			if hitErr != nil {
+				operationErr = hitErr
+				return nil
+			}
+			at = found
+			return nil
+		})
+		if awareErr != nil {
+			geometryErr = awareErr
+		}
+		if geometryErr != nil || operationErr != nil {
 			return
 		}
 		defer at.element.release()
@@ -249,6 +312,9 @@ func nativeObserveAtPoint(req hostRequest) hostResponse {
 	})
 	if err != nil {
 		return failure(req.ID, "provider_unavailable", err.Error())
+	}
+	if geometryErr != nil {
+		return failure(req.ID, "capability_denied", geometryErr.Error())
 	}
 	if operationErr != nil {
 		return failure(req.ID, "target_stale", operationErr.Error())

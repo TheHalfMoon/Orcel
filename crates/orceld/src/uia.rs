@@ -1545,26 +1545,46 @@ fn resolve_execute_target(
     resolved.map_err(|error| ProviderError::new(error.code, error.message))
 }
 
+/// The Unicode general category Cf (format characters: bidirectional
+/// controls, zero-width and invisible characters, tags), as of Unicode 15.1,
+/// plus the line and paragraph separators (Zl, Zp) and U+180E.
+const PROMPT_HIDDEN_RANGES: &[(char, char)] = &[
+    ('\u{00AD}', '\u{00AD}'),
+    ('\u{0600}', '\u{0605}'),
+    ('\u{061C}', '\u{061C}'),
+    ('\u{06DD}', '\u{06DD}'),
+    ('\u{070F}', '\u{070F}'),
+    ('\u{0890}', '\u{0891}'),
+    ('\u{08E2}', '\u{08E2}'),
+    ('\u{180E}', '\u{180E}'),
+    ('\u{200B}', '\u{200F}'),
+    ('\u{2028}', '\u{202E}'),
+    ('\u{2060}', '\u{2064}'),
+    ('\u{2066}', '\u{206F}'),
+    ('\u{FEFF}', '\u{FEFF}'),
+    ('\u{FFF9}', '\u{FFFB}'),
+    ('\u{110BD}', '\u{110BD}'),
+    ('\u{110CD}', '\u{110CD}'),
+    ('\u{13430}', '\u{1343F}'),
+    ('\u{1BCA0}', '\u{1BCA3}'),
+    ('\u{1D173}', '\u{1D17A}'),
+    ('\u{E0001}', '\u{E0001}'),
+    ('\u{E0020}', '\u{E007F}'),
+];
+
 /// The element's name as the approval prompt shows it: bounded, with
-/// control characters, line and paragraph separators and bidirectional or
-/// invisible formatting characters replaced by a space, so a long or crafted
-/// name cannot add lines to the prompt or reorder what it shows. The prompt
-/// quotes it (`{:?}`), which escapes quotes and backslashes. The digest binds
-/// the full name.
+/// control characters, line and paragraph separators and every format
+/// character (category Cf: bidirectional, invisible, tag) replaced by a
+/// space, so a long or crafted name cannot add lines to the prompt or
+/// reorder or hide what it shows. The prompt quotes it (`{:?}`), which
+/// escapes quotes and backslashes. The digest binds the full name.
 fn prompt_element_name(name: &str) -> String {
     const MAX: usize = 120;
     fn hidden(ch: char) -> bool {
         ch.is_control()
-            || matches!(
-                ch,
-                '\u{061C}'
-                    | '\u{180E}'
-                    | '\u{200B}'..='\u{200F}'
-                    | '\u{2028}'..='\u{202E}'
-                    | '\u{2060}'..='\u{2069}'
-                    | '\u{FEFF}'
-                    | '\u{FFF9}'..='\u{FFFB}'
-            )
+            || PROMPT_HIDDEN_RANGES
+                .iter()
+                .any(|&(low, high)| (low..=high).contains(&ch))
     }
     let shown: String = name
         .chars()
@@ -2477,11 +2497,21 @@ mod sg000036_prompt_tests {
     #[test]
     fn element_names_cannot_reshape_the_prompt() {
         let crafted =
-            "Save\u{202E}\"evil\"\nline2\r\u{2028}\u{2066}x\u{2069}\u{200B}\u{061C}\t\\end";
+            "Save\u{202E}\"evil\"\nline2\r\u{2028}\u{2066}x\u{2069}\u{200B}\u{061C}\t\\end\u{00AD}\u{E0041}\u{2029}";
         let shown = prompt_element_name(crafted);
         for hidden in [
-            '\u{202E}', '\n', '\r', '\u{2028}', '\u{2066}', '\u{2069}', '\u{200B}', '\u{061C}',
+            '\u{202E}',
+            '\n',
+            '\r',
+            '\u{2028}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{200B}',
+            '\u{061C}',
             '\t',
+            '\u{00AD}',
+            '\u{E0041}',
+            '\u{2029}',
         ] {
             assert!(!shown.contains(hidden), "{hidden:?} reached the prompt");
         }

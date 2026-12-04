@@ -4892,7 +4892,9 @@ impl UiaRegistry {
         })?;
         // HUMAN-PRIORITY HOOK (PR #888, founder confirmation pending): the
         // 3-second hold after the person's last input is applied by the
-        // computer host right before the pattern call
+        // computer host first, before every target check it makes (window
+        // binding, runtime-id lookup, point check, identity check), so the
+        // checks see the window as it is after any hold
         // (`semanticHumanPriorityHold` in apps/orcel-computer-host). It is
         // a no-op until the founder confirms the rule for semantic actions.
         let point = self.lease_frame_point(&snapshot)?;

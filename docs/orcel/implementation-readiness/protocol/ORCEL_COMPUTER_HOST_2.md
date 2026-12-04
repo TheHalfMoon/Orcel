@@ -45,11 +45,11 @@ Request fields are the `/1` fields (`hwnd`, `expected_pid`, `expected_start_gene
 - a Windows Graphics Capture frame covers the window's DWM extended frame bounds (`DWMWA_EXTENDED_FRAME_BOUNDS`, without the invisible resize border);
 - a PrintWindow or GDI frame covers `GetWindowRect`.
 
-A frame whose size matches neither is refused, because its origin is unknown. A window on a display whose effective DPI is not 96 is refused (read per monitor, on a thread made per-monitor aware only for the read) until scaling is handled. So screen, capture and UIA coordinates are always the same pixels.
+A frame whose size matches neither is refused, because its origin is unknown. Every geometry read (the DPI checks, `GetWindowRect`, the DWM frame bounds, `ElementFromPoint` and the element's bounding rectangle) runs on a thread made per-monitor-aware-v2 for its duration and restored afterwards. If the thread's awareness cannot be set, the request is refused. The request is also refused unless the system DPI and the effective DPI of every monitor are 96. A DPI-unaware host would otherwise mix logical and physical coordinates. Scaled and mixed-DPI desktops stay unsupported until scaling is handled.
 
 **Point read:** `observe_window` with the four fields, and no `element_runtime_id` and no `ref_tree`. It is read only.
 - The host hit-tests the mapped point with UIA `ElementFromPoint`, using the hit only to name the element.
-- The element it reports is the one found by that runtime id inside the bound window's own tree with the bounded search above. It must be of the bound process, and its bounding rectangle must contain the point. An overlapping window, another process, or a rectangle that misses the point is `target_stale`; an unknown origin or a scaled display is `capability_denied`.
+- The element it reports is the one found by that runtime id inside the bound window's own tree with the bounded search above. It must be of the bound process, and its bounding rectangle must contain the point. An overlapping window, another process, or a rectangle that misses the point is `target_stale`. An unknown origin, a scaled or mixed-DPI desktop, or a thread that cannot be made per-monitor aware is `capability_denied`.
 - The answer is exactly one element, with no children and with `bounds` (its rectangle in frame coordinates). Its `patterns` also name `ExpandCollapse` when the element supports it. `bounds` appears on no other element.
 - The adapter refuses a reply that is not exactly one childless element whose `bounds` contain the point. The kernel then requires the whole proposed region the point was derived from to lie inside `bounds`. A proposal that straddles two elements, or a point that landed on a neighbour, never binds an element.
 
@@ -61,7 +61,7 @@ A frame whose size matches neither is refused, because its origin is unknown. A 
 5. compares `expected_element`;
 6. calls only the one named pattern.
 
-`expand_collapse` expands a collapsed or partly expanded element and collapses an expanded one; a leaf node is `target_stale`. A mismatch at any step is `target_stale` (or `capability_denied` for an unknown origin or a scaled display) with nothing called. No pointer, keyboard or other synthetic input is ever sent, and there is no coordinate fallback.
+`expand_collapse` expands a collapsed or partly expanded element and collapses an expanded one; a leaf node is `target_stale`. Any refusal of a point-bound action, including an unknown origin, a scaled desktop or an awareness failure, is `target_stale`, with nothing called. Only the point read reports those geometry refusals as `capability_denied`. No pointer, keyboard or other synthetic input is ever sent, and there is no coordinate fallback.
 
 **Residuals.**
 - Steps 4 to 6 are not atomic. An application that moves the approved element between them still gets the pattern call on that same element, never on another one.

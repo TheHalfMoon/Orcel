@@ -210,13 +210,12 @@ func nativeSemanticAction(req hostRequest) hostResponse {
 	if holdErr := semanticHumanPriorityHold(req); holdErr != nil {
 		return failure(req.ID, "target_stale", holdErr.Error())
 	}
-	_, rect, err := validateBoundWindow(req)
-	if err != nil {
+	if _, _, err := validateBoundWindow(req); err != nil {
 		return failure(req.ID, "target_stale", err.Error())
 	}
 
 	var operationErr error
-	err = uiaOnThread(func() {
+	err := uiaOnThread(func() {
 		root, bindErr := uiaElementFromHandle(int64(req.HWND))
 		if bindErr != nil {
 			operationErr = bindErr
@@ -242,7 +241,7 @@ func nativeSemanticAction(req hostRequest) hostResponse {
 		// hit-tested now, must still be the approved element, inside the
 		// bound window and its process. No coordinate is ever clicked.
 		if req.X != nil && req.Y != nil {
-			if pointErr := checkPointTarget(req, rect, root, walker); pointErr != nil {
+			if pointErr := checkPointTarget(req, root, walker); pointErr != nil {
 				operationErr = pointErr
 				return
 			}
