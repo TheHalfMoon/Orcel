@@ -68,6 +68,9 @@ struct FakeExecuteState {
     clicked_targets: Vec<ExecuteTarget>,
     point_reads: Vec<(u64, u64, u64)>,
     element_at_point: Option<NativeElement>,
+    /// The element's rectangle a point read reports; `None` covers the
+    /// whole 8x6 fake frame.
+    element_bounds: Option<FrameRect>,
     fail_execute: bool,
     stale_execute: bool,
 }
@@ -126,6 +129,10 @@ impl FakeExecuteAdapter {
         self.state.borrow_mut().element_at_point = element;
     }
 
+    fn set_element_bounds(&self, bounds: FrameRect) {
+        self.state.borrow_mut().element_bounds = Some(bounds);
+    }
+
     fn click_count(&self) -> usize {
         self.state.borrow().clicks.len()
     }
@@ -168,22 +175,33 @@ impl UiaAdapter for FakeExecuteAdapter {
             })
     }
 
-    fn element_at_point(&self, hwnd: u64, x: u64, y: u64) -> Result<NativeElement, UiaError> {
+    fn element_at_point(&self, hwnd: u64, point: FramePoint) -> Result<PointElement, UiaError> {
         let mut state = self.state.borrow_mut();
-        state.point_reads.push((hwnd, x, y));
-        state
-            .element_at_point
-            .clone()
-            .ok_or_else(|| UiaError::new(FailureCode::TargetStale, "fake: no element at the point"))
+        state.point_reads.push((hwnd, point.x, point.y));
+        assert_eq!(
+            (point.frame_width, point.frame_height),
+            (8, 6),
+            "the point carries its frame's size"
+        );
+        let bounds = state.element_bounds.unwrap_or(FrameRect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 6,
+        });
+        let element = state.element_at_point.clone().ok_or_else(|| {
+            UiaError::new(FailureCode::TargetStale, "fake: no element at the point")
+        })?;
+        Ok(PointElement { element, bounds })
     }
 
     fn execute_click(
         &self,
         hwnd: u64,
-        x: u64,
-        y: u64,
+        point: FramePoint,
         target: &ExecuteTarget,
     ) -> Result<(), UiaError> {
+        let (x, y) = (point.x, point.y);
         let mut state = self.state.borrow_mut();
         if state.fail_execute {
             return Err(UiaError::new(
@@ -709,12 +727,18 @@ fn native_adapter_reports_execution_unavailable_without_fabrication() {
         name: "OK".to_owned(),
         pattern: ActivationPattern::Invoke,
     };
+    let point = FramePoint {
+        x: 3,
+        y: 2,
+        frame_width: 8,
+        frame_height: 6,
+    };
     let error = adapter
-        .execute_click(12345, 3, 2, &target)
+        .execute_click(12345, point, &target)
         .expect_err("headless execution must fail closed");
     assert_eq!(error.code, FailureCode::ProviderUnavailable);
     let error = adapter
-        .element_at_point(12345, 3, 2)
+        .element_at_point(12345, point)
         .expect_err("headless resolution must fail closed");
     assert_eq!(error.code, FailureCode::ProviderUnavailable);
 }
@@ -934,4 +958,70 @@ fn execution_evidence_names_the_pattern_but_not_the_runtime_id() {
     assert_eq!(result["element_control_type"], "Button");
     let text = result.to_string();
     assert!(!text.contains("42.100.7"), "runtime ids stay in orceld");
+}
+
+#[test]
+fn a_proposal_that_is_not_wholly_on_the_element_never_binds_it() {
+    // setup_coord proposes the region x 1..5, y 1..4 of the 8x6 frame.
+    for bounds in [
+        // The element under the centre ends before the region does.
+        FrameRect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 6,
+        },
+        FrameRect {
+            x: 2,
+            y: 0,
+            width: 6,
+            height: 6,
+        },
+        FrameRect {
+            x: 0,
+            y: 2,
+            width: 8,
+            height: 4,
+        },
+        // An empty rectangle contains nothing.
+        FrameRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 6,
+        },
+    ] {
+        let (adapter, mut registry, coord_id, derivation_generation) = setup_coord();
+        adapter.set_element_bounds(bounds);
+        let binding = grant_unresolved(&mut registry, &coord_id, derivation_generation);
+        let error = registry
+            .resolve_input_target(&adapter, &binding.lease_id, WORKSPACE, POLICY, NOW)
+            .unwrap_err();
+        assert_eq!(error.code, FailureCode::TargetStale, "{bounds:?}");
+        assert!(error.message.contains("wholly inside"), "{error:?}");
+        let error = registry
+            .execute_input(&adapter, &binding.lease_id, WORKSPACE, POLICY, NOW + 1)
+            .unwrap_err();
+        assert_eq!(error.code, FailureCode::CapabilityDenied);
+        assert_eq!(adapter.click_count(), 0);
+    }
+    // Exactly the region's edges still count as inside.
+    let exact = FrameRect {
+        x: 1,
+        y: 1,
+        width: 4,
+        height: 3,
+    };
+    assert!(exact.contains_region(VisualRegion {
+        x: 1,
+        y: 1,
+        width: 4,
+        height: 3
+    }));
+    assert!(!exact.contains_region(VisualRegion {
+        x: u64::MAX,
+        y: 1,
+        width: 1,
+        height: 1
+    }));
 }

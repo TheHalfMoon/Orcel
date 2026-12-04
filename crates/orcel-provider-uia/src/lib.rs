@@ -600,6 +600,56 @@ pub const MAX_EXECUTE_RUNTIME_ID_BYTES: usize = 512;
 /// Upper bound of a resolved element's name, as observation bounds it.
 pub const MAX_EXECUTE_NAME_CHARS: usize = 1024;
 
+/// A point of one capture frame of a bound window, with that frame's size.
+/// The host maps it to the screen with the origin of the capture that
+/// produced a frame of this size (the DWM frame bounds for a Windows Graphics
+/// Capture frame, the window rectangle for a PrintWindow or GDI frame) and
+/// refuses a size that matches neither, and a scaled display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FramePoint {
+    pub x: u64,
+    pub y: u64,
+    pub frame_width: u32,
+    pub frame_height: u32,
+}
+
+/// A rectangle in the coordinates of a capture frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameRect {
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+}
+
+impl FrameRect {
+    /// Whether `region` (frame coordinates) lies wholly inside this rectangle.
+    pub fn contains_region(&self, region: VisualRegion) -> bool {
+        let (Ok(x), Ok(y), Ok(width), Ok(height)) = (
+            i64::try_from(region.x),
+            i64::try_from(region.y),
+            i64::try_from(region.width),
+            i64::try_from(region.height),
+        ) else {
+            return false;
+        };
+        self.width > 0
+            && self.height > 0
+            && x >= self.x
+            && y >= self.y
+            && x.saturating_add(width) <= self.x.saturating_add(self.width)
+            && y.saturating_add(height) <= self.y.saturating_add(self.height)
+    }
+}
+
+/// The element a point read found, with its bounding rectangle in the
+/// coordinates of the frame the point was given in.
+#[derive(Debug, Clone)]
+pub struct PointElement {
+    pub element: NativeElement,
+    pub bounds: FrameRect,
+}
+
 /// The element a bounded click acts on, resolved from the lease's exact
 /// window and coordinates before the approval and bound into it. At
 /// execution the host must find this same element (same runtime id, same
@@ -1264,20 +1314,23 @@ pub trait UiaAdapter {
             "window-scoped screenshot capture requires an interactive session broker and is unavailable in this context",
         ))
     }
-    /// Read only: the one UI Automation element at the given
-    /// window-relative coordinates of the exact bound window, without
-    /// children. Adapters must report only an element that belongs to that
-    /// window and its process, and must refuse otherwise (an overlapping
-    /// window, a point outside the window). The default implementation
-    /// fails closed as unavailable.
-    fn element_at_point(&self, _hwnd: u64, _x: u64, _y: u64) -> Result<NativeElement, UiaError> {
+    /// Read only: the one UI Automation element at the given point of a
+    /// capture frame of the exact bound window, without children, with its
+    /// bounding rectangle in that frame's coordinates. Adapters must map the
+    /// point with the origin of the capture that produced the frame, report
+    /// only an element that belongs to that window and its process and whose
+    /// rectangle contains the point, and refuse otherwise (an overlapping
+    /// window, an unknown capture origin, a scaled display). The default
+    /// implementation fails closed as unavailable.
+    fn element_at_point(&self, _hwnd: u64, _point: FramePoint) -> Result<PointElement, UiaError> {
         Err(UiaError::new(
             FailureCode::ProviderUnavailable,
             "resolving the element at a coordinate requires the Windows computer host and is unavailable in this context",
         ))
     }
     /// Perform one bounded click confined to the exact owning window at
-    /// the given window-relative coordinates, as the approved UI
+    /// the given frame point (mapped as for `element_at_point`), as the
+    /// approved UI
     /// Automation pattern on the approved element (`target`). The registry
     /// revalidates every binding and consumes an explicit single-use input
     /// lease before calling this method. Adapters must check, immediately
@@ -1290,8 +1343,7 @@ pub trait UiaAdapter {
     fn execute_click(
         &self,
         _hwnd: u64,
-        _x: u64,
-        _y: u64,
+        _point: FramePoint,
         _target: &ExecuteTarget,
     ) -> Result<(), UiaError> {
         Err(UiaError::new(
@@ -4567,9 +4619,10 @@ impl UiaRegistry {
     }
 
     /// Resolve, once, the element a granted lease's click acts on: the
-    /// element at the lease's exact window-relative coordinates inside its
-    /// exact bound window (read only, through the adapter), and the control
-    /// pattern the click is carried out with
+    /// element at the lease's exact frame point inside its exact bound
+    /// window (read only, through the adapter, which maps the point with the
+    /// capture's origin), whose bounding rectangle must hold the whole
+    /// proposed region, and the control pattern the click is carried out with
     /// ([`select_activation_pattern`]). The whole identity chain is
     /// revalidated first, as at execution. The resolved target is stored on
     /// the lease and returned so dispatch binds it into the approval digest
@@ -4599,14 +4652,26 @@ impl UiaRegistry {
                 "input lease element is already resolved; a lease names exactly one element",
             ));
         }
-        let element = adapter
-            .element_at_point(snapshot.hwnd, snapshot.x, snapshot.y)
+        let point = self.lease_frame_point(&snapshot)?;
+        let region = self.lease_region(&snapshot)?;
+        let found = adapter
+            .element_at_point(snapshot.hwnd, point)
             .map_err(|error| {
                 UiaError::new(
                     error.code,
                     format!("bounded input target resolution failed: {}", error.message),
                 )
             })?;
+        // The whole proposed region, not only its centre, must be on the
+        // element: a proposal that straddles two elements, or a point that
+        // landed on a neighbour, never binds an element.
+        if !found.bounds.contains_region(region) {
+            return Err(UiaError::new(
+                FailureCode::TargetStale,
+                "the proposed region is not wholly inside the element at its centre; propose a region on one element",
+            ));
+        }
+        let element = found.element;
         let pattern = select_activation_pattern(&element)?;
         let target = ExecuteTarget {
             runtime_id: element.runtime_id,
@@ -4619,6 +4684,38 @@ impl UiaRegistry {
             stored.target = Some(target.clone());
         }
         Ok(target)
+    }
+
+    /// The lease's point with the size of the frame it was derived on.
+    fn lease_frame_point(&self, lease: &LeaseRecord) -> Result<FramePoint, UiaError> {
+        let frame = self.frames.get(&lease.frame_id).ok_or_else(|| {
+            UiaError::new(
+                FailureCode::TargetStale,
+                "input lease lost its owning frame",
+            )
+        })?;
+        Ok(FramePoint {
+            x: lease.x,
+            y: lease.y,
+            frame_width: frame.width,
+            frame_height: frame.height,
+        })
+    }
+
+    /// The proposed region the lease's point was derived from.
+    fn lease_region(&self, lease: &LeaseRecord) -> Result<VisualRegion, UiaError> {
+        let proposal = self.proposals.get(&lease.proposal_id).ok_or_else(|| {
+            UiaError::new(
+                FailureCode::TargetStale,
+                "input lease lost its owning proposal",
+            )
+        })?;
+        Ok(VisualRegion {
+            x: proposal.region_x,
+            y: proposal.region_y,
+            width: proposal.region_width,
+            height: proposal.region_height,
+        })
     }
 
     /// Revalidates one live lease and its entire identity chain (lease,
@@ -4798,8 +4895,9 @@ impl UiaRegistry {
         // computer host right before the pattern call
         // (`semanticHumanPriorityHold` in apps/orcel-computer-host). It is
         // a no-op until the founder confirms the rule for semantic actions.
+        let point = self.lease_frame_point(&snapshot)?;
         adapter
-            .execute_click(snapshot.hwnd, snapshot.x, snapshot.y, &target)
+            .execute_click(snapshot.hwnd, point, &target)
             .map_err(|error| {
                 UiaError::new(
                     error.code,

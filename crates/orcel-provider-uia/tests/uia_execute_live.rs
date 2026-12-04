@@ -7,11 +7,21 @@
 //!
 //! Runs only with `ORCEL_UIA_EXECUTE_LIVE=1`, and then fails rather than
 //! skips. CI sets it on the Windows runner (a disposable machine); it calls
-//! UIA patterns on the test's own window and nothing else.
+//! UIA patterns on the test's own window and nothing else. It drives the
+//! registry and adapter directly, as the service route does after its gate;
+//! orceld's deprecated route (no service) actuates nothing.
+//!
+//! Points are measured on the captured frame: the window reports its
+//! controls in screen coordinates together with both capture origins it
+//! has (the DWM extended frame bounds a Windows Graphics Capture frame
+//! covers, and the window rectangle a PrintWindow frame covers), and the
+//! test converts with the origin whose size equals the frame the registry
+//! captured.
 //!
 //! What it shows, each step printing one `SG36-LIVE` evidence line:
-//! - a click on a text field is refused before any approval would be asked
-//!   (the element has only ValuePattern; no coordinate click, no typing);
+//! - a click on a text field is refused at resolution, before any approval
+//!   would be asked (the element has only ValuePattern; no coordinate
+//!   click, no typing);
 //! - a click on a button resolves to that button and InvokePattern, and
 //!   executing it changes what the window shows (`clicks=1`);
 //! - the text field's value is set through the element value action;
@@ -40,6 +50,18 @@ const POLICY: &str = "sg-000036-live";
 const HELPER: &str = r#"
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class SG36Geometry {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+  [DllImport("dwmapi.dll")]
+  public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out RECT rect, int size);
+  [DllImport("user32.dll")]
+  public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+}
+'@
 $global:clicks = 0
 $global:form = New-Object System.Windows.Forms.Form
 $global:form.Text = '__TITLE__'
@@ -89,30 +111,68 @@ $global:form.Controls.Add($global:replace)
 $global:form.Controls.Add($global:text)
 $global:form.Controls.Add($global:label)
 $global:form.Add_Shown({
-  $origin = $global:form.Bounds
+  $handle = $global:form.Handle
+  $w = New-Object SG36Geometry+RECT
+  [void][SG36Geometry]::GetWindowRect($handle, [ref]$w)
+  $d = New-Object SG36Geometry+RECT
+  [void][SG36Geometry]::DwmGetWindowAttribute($handle, 9, [ref]$d, 16)
   $t = $global:target.PointToScreen((New-Object System.Drawing.Point(150, 40)))
   $e = $global:text.PointToScreen((New-Object System.Drawing.Point(150, 8)))
-  [Console]::Out.WriteLine(('READY:{0}:{1}:{2}:{3}:{4}' -f $global:form.Handle.ToInt64(), ($t.X - $origin.Left), ($t.Y - $origin.Top), ($e.X - $origin.Left), ($e.Y - $origin.Top)))
+  $fields = @($handle.ToInt64(), $t.X, $t.Y, $e.X, $e.Y, $w.Left, $w.Top, $w.Right, $w.Bottom, $d.Left, $d.Top, $d.Right, $d.Bottom)
+  [Console]::Out.WriteLine('READY:' + ($fields -join ':'))
   [Console]::Out.Flush()
 })
 [System.Windows.Forms.Application]::Run($global:form)
 "#;
 
-/// The disposable window: its handle and two window-relative points (the
-/// centre of the target button and a point inside the text field), as the
-/// window itself measured them.
+/// A screen rectangle: left, top, right, bottom.
+type ScreenRect = [i64; 4];
+
+/// The disposable window: its handle, the screen positions of the target
+/// button's centre and of a point inside the text field, and the two capture
+/// origins it has, all as the window itself measured them.
 struct Helper {
     child: Child,
     title: String,
     hwnd: u64,
-    target: (u64, u64),
-    text: (u64, u64),
+    target: (i64, i64),
+    text: (i64, i64),
+    window_rect: ScreenRect,
+    dwm_bounds: ScreenRect,
 }
 
 impl Drop for Helper {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+impl Helper {
+    /// Converts a screen point into the coordinates of a captured frame of
+    /// this window: the frame's origin is the capture origin whose size is
+    /// the frame's size (WGC: the DWM bounds; PrintWindow: the window
+    /// rectangle). Also names which one it was.
+    fn on_frame(&self, screen: (i64, i64), width: u64, height: u64) -> ((u64, u64), &'static str) {
+        let size = |rect: &ScreenRect| (rect[2] - rect[0], rect[3] - rect[1]);
+        let frame = (width as i64, height as i64);
+        let (origin, kind) = if size(&self.dwm_bounds) == frame {
+            (&self.dwm_bounds, "dwm-frame-bounds")
+        } else if size(&self.window_rect) == frame {
+            (&self.window_rect, "window-rect")
+        } else {
+            panic!(
+                "frame {width}x{height} matches neither the DWM bounds {:?} nor the window rectangle {:?}",
+                self.dwm_bounds, self.window_rect
+            );
+        };
+        let x = screen.0 - origin[0];
+        let y = screen.1 - origin[1];
+        assert!(
+            x >= 4 && y >= 4 && (x as u64) + 4 < width && (y as u64) + 4 < height,
+            "the point {screen:?} is not inside the {kind} frame"
+        );
+        ((x as u64, y as u64), kind)
     }
 }
 
@@ -152,20 +212,22 @@ fn launch_helper() -> Helper {
     let line = receive
         .recv_timeout(Duration::from_secs(60))
         .expect("the helper window reported READY within 60 s");
-    let fields: Vec<u64> = line
+    let fields: Vec<i64> = line
         .trim()
         .strip_prefix("READY:")
         .unwrap_or_else(|| panic!("unexpected helper line {line:?}"))
         .split(':')
         .map(|field| field.parse().expect("a numeric READY field"))
         .collect();
-    assert_eq!(fields.len(), 5, "READY fields: {line:?}");
+    assert_eq!(fields.len(), 13, "READY fields: {line:?}");
     Helper {
         child,
         title,
-        hwnd: fields[0],
+        hwnd: u64::try_from(fields[0]).expect("a window handle"),
         target: (fields[1], fields[2]),
         text: (fields[3], fields[4]),
+        window_rect: [fields[5], fields[6], fields[7], fields[8]],
+        dwm_bounds: [fields[9], fields[10], fields[11], fields[12]],
     }
 }
 
@@ -186,14 +248,17 @@ fn find_window(registry: &mut UiaRegistry, adapter: &ComputerHostAdapter, title:
     }
 }
 
-/// The SG-000036 chain for one point: capture the window, propose an 8x8
-/// region centred on the point, derive its centre, grant the lease.
+/// The SG-000036 chain for one screen point: capture the window, convert
+/// the point onto the captured frame, propose an 8x8 region centred on it,
+/// derive its centre, grant the lease. Returns the lease and the capture
+/// origin the frame matched.
 fn lease_at(
     registry: &mut UiaRegistry,
     adapter: &ComputerHostAdapter,
     window: &Value,
-    point: (u64, u64),
-) -> ExecuteBinding {
+    helper: &Helper,
+    screen: (i64, i64),
+) -> (ExecuteBinding, &'static str) {
     let window_id = window["window_id"].as_str().expect("window id");
     let generation = window["window_generation"].as_u64().expect("generation");
     let frame = registry
@@ -210,6 +275,11 @@ fn lease_at(
     let capture_generation = frame["capture_generation"]
         .as_u64()
         .expect("capture generation");
+    let (point, origin) = helper.on_frame(
+        screen,
+        frame["width"].as_u64().expect("frame width"),
+        frame["height"].as_u64().expect("frame height"),
+    );
     let proposal = registry
         .propose_visual_target(
             frame_id,
@@ -247,7 +317,7 @@ fn lease_at(
         )
         .expect("input lease");
     assert_eq!((binding.x, binding.y), point, "the lease names the point");
-    binding
+    (binding, origin)
 }
 
 fn find_named<'a>(elements: &'a [NativeElement], name: &str) -> Option<&'a NativeElement> {
@@ -311,23 +381,28 @@ fn sg000036_bounded_click_is_a_uia_pattern_on_the_approved_element() {
     let hwnd = helper.hwnd;
 
     // 1. A click on the text field: refused at resolution, before approval.
-    let lease = lease_at(&mut registry, &adapter, &window, helper.text);
-    let error = registry
+    let (lease, origin) = lease_at(&mut registry, &adapter, &window, &helper, helper.text);
+    println!("SG36-LIVE frame-origin={origin}");
+    let refused = registry
         .resolve_input_target(&adapter, &lease.lease_id, WORKSPACE, POLICY, now_ms())
         .expect_err("a click on a text field is refused");
-    assert_eq!(error.code, FailureCode::CapabilityDenied, "{error:?}");
+    assert_eq!(refused.code, FailureCode::CapabilityDenied, "{refused:?}");
+    assert!(
+        refused.message.contains("text field"),
+        "refused at resolution as a text field: {refused:?}"
+    );
     let error = registry
         .execute_input(&adapter, &lease.lease_id, WORKSPACE, POLICY, now_ms())
         .expect_err("an unresolved lease never executes");
     assert_eq!(error.code, FailureCode::CapabilityDenied, "{error:?}");
     println!(
-        "SG36-LIVE text-field-click refused CapabilityDenied: {}",
-        error.message
+        "SG36-LIVE text-field-click refused CapabilityDenied at resolution: {}",
+        refused.message
     );
 
     // 2. A click on the button: resolved to the button and Invoke; the
     // window shows the click.
-    let lease = lease_at(&mut registry, &adapter, &window, helper.target);
+    let (lease, _) = lease_at(&mut registry, &adapter, &window, &helper, helper.target);
     let target = registry
         .resolve_input_target(&adapter, &lease.lease_id, WORKSPACE, POLICY, now_ms())
         .expect("the button resolves");
@@ -382,7 +457,7 @@ fn sg000036_bounded_click_is_a_uia_pattern_on_the_approved_element() {
     // and the approved one (still alive) moves away. The host finds the
     // approved element by its runtime id but refuses at the point check;
     // the window does not change.
-    let lease = lease_at(&mut registry, &adapter, &window, helper.target);
+    let (lease, _) = lease_at(&mut registry, &adapter, &window, &helper, helper.target);
     let resolved = registry
         .resolve_input_target(&adapter, &lease.lease_id, WORKSPACE, POLICY, now_ms())
         .expect("the button resolves");
@@ -421,7 +496,7 @@ fn sg000036_bounded_click_is_a_uia_pattern_on_the_approved_element() {
     );
 
     // 5. A fresh lease names the replacement and executes.
-    let lease = lease_at(&mut registry, &adapter, &window, helper.target);
+    let (lease, _) = lease_at(&mut registry, &adapter, &window, &helper, helper.target);
     let fresh = registry
         .resolve_input_target(&adapter, &lease.lease_id, WORKSPACE, POLICY, now_ms())
         .expect("the replacement resolves");

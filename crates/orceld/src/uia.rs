@@ -1513,17 +1513,18 @@ fn select_with_approval(
 
 /// SG-000036: resolves, before the approval, the element a granted lease's
 /// click acts on and the UIA pattern it is carried out with (read only).
-/// The computer host does it where one is configured (the same host the
-/// click later runs in); otherwise the in-process adapter refuses as
-/// unavailable, so nothing is asked of the person for a click that cannot
-/// run. An element without an activation pattern is refused here and never
-/// becomes a coordinate click.
+/// Only the service route can click (SG132_SLICE7.md: the deprecated route
+/// actuates nothing), so the computer host resolves only when the authority
+/// service is installed and a host is configured; otherwise the in-process
+/// adapter refuses as unavailable, before anyone is asked to approve a click
+/// that would not run. An element without an activation pattern is refused
+/// here and never becomes a coordinate click.
 fn resolve_execute_target(
     workspace: &Workspace,
     binding: &orcel_provider_uia::ExecuteBinding,
 ) -> Result<ExecuteTarget, ProviderError> {
     let now = orcel_approval::now_ms();
-    let resolved = if computer_host_selected() {
+    let resolved = if crate::authority_link::service_installed() && computer_host_selected() {
         let adapter = computer_host()?;
         locked_registry()?.resolve_input_target(
             adapter,
@@ -1545,14 +1546,30 @@ fn resolve_execute_target(
 }
 
 /// The element's name as the approval prompt shows it: bounded, with
-/// control characters replaced, so a long or crafted name cannot reshape
-/// the prompt. The digest binds the full name.
+/// control characters, line and paragraph separators and bidirectional or
+/// invisible formatting characters replaced by a space, so a long or crafted
+/// name cannot add lines to the prompt or reorder what it shows. The prompt
+/// quotes it (`{:?}`), which escapes quotes and backslashes. The digest binds
+/// the full name.
 fn prompt_element_name(name: &str) -> String {
     const MAX: usize = 120;
+    fn hidden(ch: char) -> bool {
+        ch.is_control()
+            || matches!(
+                ch,
+                '\u{061C}'
+                    | '\u{180E}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{FEFF}'
+                    | '\u{FFF9}'..='\u{FFFB}'
+            )
+    }
     let shown: String = name
         .chars()
         .take(MAX)
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .map(|ch| if hidden(ch) { ' ' } else { ch })
         .collect();
     if name.chars().count() > MAX {
         format!("{shown}...")
@@ -1655,7 +1672,8 @@ fn execute_with_approval(
             // SG132_SLICE7.md: with the authority service installed this is
             // a lease-gated desktop action (service lease, `Authorize`, the
             // lease's host in its Job Object, the host generation on every
-            // message); without it the deprecated route runs.
+            // message); the in-process adapter runs only where no service
+            // is installed (deprecated, unchanged: it actuates nothing).
             // The service's audit digest covers the resolved click the
             // person approved (element and pattern included), not only the
             // coordinate identity.
@@ -1675,33 +1693,18 @@ fn execute_with_approval(
             let route = crate::authority_link::bounded_execution_gate(request, &resolved)?;
             let evidence = match route {
                 BoundedExecution::InProcess => {
-                    // Deprecated route (no service installed). The click runs
-                    // in the computer host, as every other desktop element
-                    // action does, behind the same Full User gate they pass
-                    // (`require_full_user_desktop`, the deprecated store),
-                    // and keeps its own SG-000036 lease and approval. Without
-                    // a configured host the in-process adapter refuses as
-                    // unavailable.
-                    if computer_host_selected() {
-                        require_full_user_desktop(request)?;
-                        let adapter = computer_host()?;
-                        locked_registry()?.execute_input(
-                            adapter,
-                            &binding.lease_id,
-                            &workspace.id,
-                            POLICY_REVISION,
-                            orcel_approval::now_ms(),
-                        )
-                    } else {
-                        let adapter = NativeAdapter::new();
-                        locked_registry()?.execute_input(
-                            &adapter,
-                            &binding.lease_id,
-                            &workspace.id,
-                            POLICY_REVISION,
-                            orcel_approval::now_ms(),
-                        )
-                    }
+                    // DEPRECATED route (no service installed), unchanged: the
+                    // in-process adapter, which actuates nothing
+                    // (SG132_SLICE7.md). Whether this route should ever click
+                    // is a founder decision; it is not inferred here.
+                    let adapter = NativeAdapter::new();
+                    locked_registry()?.execute_input(
+                        &adapter,
+                        &binding.lease_id,
+                        &workspace.id,
+                        POLICY_REVISION,
+                        orcel_approval::now_ms(),
+                    )
                 }
                 BoundedExecution::Leased(lease_id) => {
                     if !computer_host_selected() {
@@ -2461,5 +2464,45 @@ mod xp12_prompt_tests {
             count: 2,
         });
         assert_eq!(click, "left click x2 at (4, 5)");
+    }
+}
+
+#[cfg(test)]
+mod sg000036_prompt_tests {
+    use super::prompt_element_name;
+
+    /// An element name cannot add lines to the bounded-click prompt, reorder
+    /// what it shows with bidirectional controls, hide text with invisible
+    /// characters, or break out of its quotes.
+    #[test]
+    fn element_names_cannot_reshape_the_prompt() {
+        let crafted =
+            "Save\u{202E}\"evil\"\nline2\r\u{2028}\u{2066}x\u{2069}\u{200B}\u{061C}\t\\end";
+        let shown = prompt_element_name(crafted);
+        for hidden in [
+            '\u{202E}', '\n', '\r', '\u{2028}', '\u{2066}', '\u{2069}', '\u{200B}', '\u{061C}',
+            '\t',
+        ] {
+            assert!(!shown.contains(hidden), "{hidden:?} reached the prompt");
+        }
+        assert!(shown.starts_with("Save "), "{shown:?}");
+        // As the prompt formats it: quoted, with quotes and backslashes
+        // escaped, all on one line.
+        let quoted = format!("element={shown:?}");
+        assert!(quoted.contains(r#"\"evil\""#), "{quoted}");
+        assert!(quoted.contains(r"\\end"), "{quoted}");
+        assert!(!quoted.contains('\n'));
+        assert_eq!(
+            quoted.matches('"').count() - quoted.matches("\\\"").count(),
+            2
+        );
+    }
+
+    #[test]
+    fn element_names_are_bounded() {
+        let long = "n".repeat(500);
+        let shown = prompt_element_name(&long);
+        assert_eq!(shown, format!("{}...", "n".repeat(120)));
+        assert_eq!(prompt_element_name("OK"), "OK");
     }
 }

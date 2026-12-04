@@ -204,6 +204,12 @@ func dispatchSemanticAction(req hostRequest, element uiaElement) error {
 }
 
 func nativeSemanticAction(req hostRequest) hostResponse {
+	// HUMAN-PRIORITY HOOK: it runs before every target check below, so a
+	// hold (once one exists) never leaves a check made before the wait
+	// standing in for the window as it is after it (semantic_hold.go).
+	if holdErr := semanticHumanPriorityHold(req); holdErr != nil {
+		return failure(req.ID, "target_stale", holdErr.Error())
+	}
 	_, rect, err := validateBoundWindow(req)
 	if err != nil {
 		return failure(req.ID, "target_stale", err.Error())
@@ -245,10 +251,6 @@ func nativeSemanticAction(req hostRequest) hostResponse {
 		// not the one orceld observed (HCU live-target staleness).
 		if liveErr := checkLiveTarget(req, element); liveErr != nil {
 			operationErr = liveErr
-			return
-		}
-		if holdErr := semanticHumanPriorityHold(req); holdErr != nil {
-			operationErr = holdErr
 			return
 		}
 		operationErr = dispatchSemanticAction(req, element)

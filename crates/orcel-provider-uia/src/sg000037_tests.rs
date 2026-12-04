@@ -128,8 +128,14 @@ impl UiaAdapter for FakeInterruptAdapter {
             })
     }
 
-    fn element_at_point(&self, _hwnd: u64, _x: u64, _y: u64) -> Result<NativeElement, UiaError> {
-        Ok(NativeElement {
+    fn element_at_point(&self, _hwnd: u64, point: FramePoint) -> Result<PointElement, UiaError> {
+        let bounds = FrameRect {
+            x: 0,
+            y: 0,
+            width: i64::from(point.frame_width),
+            height: i64::from(point.frame_height),
+        };
+        let element = NativeElement {
             runtime_id: "42.100.7".to_owned(),
             control_type: "Button".to_owned(),
             automation_id: "ok".to_owned(),
@@ -143,17 +149,20 @@ impl UiaAdapter for FakeInterruptAdapter {
             value: None,
             value_is_password: false,
             children: Vec::new(),
-        })
+        };
+        Ok(PointElement { element, bounds })
     }
 
     fn execute_click(
         &self,
         hwnd: u64,
-        x: u64,
-        y: u64,
+        point: FramePoint,
         _target: &ExecuteTarget,
     ) -> Result<(), UiaError> {
-        self.state.borrow_mut().clicks.push((hwnd, x, y));
+        self.state
+            .borrow_mut()
+            .clicks
+            .push((hwnd, point.x, point.y));
         Ok(())
     }
 }

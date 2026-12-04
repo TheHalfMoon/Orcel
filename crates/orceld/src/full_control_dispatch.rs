@@ -715,11 +715,17 @@ pub(crate) fn desktop_gate(
 pub(crate) enum BoundedExecution {
     /// DEPRECATED, unchanged: no service is installed, so the action keeps
     /// its SG-000036 single-use input lease and per-action approval only,
-    /// through the in-process adapter (which actuates nothing today).
+    /// through the in-process adapter, which actuates nothing. (Bounded
+    /// execution now refuses on this route before the prompt, because the
+    /// element is resolved before the approval and only the service route
+    /// resolves through the computer host.) Whether this route should ever
+    /// click is a founder decision, not inferred.
     InProcess,
     /// The service admitted the action under this lease: it runs only in
     /// that lease's computer host, inside the lease's service-made Job
-    /// Object, with the host generation checked on every message.
+    /// Object, with the host generation checked on every message. This is
+    /// the only route that actuates: the click is the approved UIA pattern
+    /// on the approved element, never pointer input.
     Leased(String),
 }
 
@@ -730,14 +736,16 @@ pub(crate) enum BoundedExecution {
 /// service-owned Job Object, never in orceld): [`desktop_gate`] (a service
 /// lease admitting the calling client, the service's audit-first
 /// `Authorize`, the outcome reported), and the action then runs only in the
-/// lease's host. Its own SG-000036 input lease and approval stay (a lease
-/// alone never replaces an approval). Where no service is installed nothing
-/// changes: the deprecated store is not consulted, as it never was for this
-/// shape.
+/// lease's host, where it now actuates (the approved UIA pattern on the
+/// approved element, rechecked at the point by the host). Its own SG-000036
+/// input lease and approval stay (a lease alone never replaces an approval).
+/// Where no service is installed nothing actuates: the deprecated store is
+/// not consulted, as it never was for this shape.
 ///
 /// `resolved` is the server-resolved click the person approved (the
-/// registry's binding: window, handle, coordinates, the SG-000036 input
-/// lease and the approval digest). The request names only a coordinate
+/// registry's binding: window, handle, coordinates, pattern, element control
+/// type, the SG-000036 input lease and the approval digest, which binds the
+/// element's identity). The request names only a coordinate
 /// identity, so the action digest the service records covers `resolved`
 /// too ([`bounded_execution_audit_request`]): the audit names the click,
 /// not only the identity. The digest is computed here; nothing on the wire

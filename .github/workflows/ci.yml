@@ -238,7 +238,8 @@ jobs:
           grep -q "^ok .*third_party/hcu/semantic" "$RUNNER_TEMP/go-host.log"
           grep -q -- "--- PASS: TestStaleSnapshotTargetIsRefusedBeforeDispatch" "$RUNNER_TEMP/go-host.log"
           # SG-000036: the point read and point-bound semantic action shapes.
-          grep -q -- "--- PASS: TestPointReadNeedsBothCoordinatesAndNothingElse" "$RUNNER_TEMP/go-host.log"
+          grep -q -- "--- PASS: TestPointReadNeedsAFramePointAndNothingElse" "$RUNNER_TEMP/go-host.log"
+          grep -q -- "--- PASS: TestFramePointFieldsDecodeStrictlyAndBoundsAreOptional" "$RUNNER_TEMP/go-host.log"
           grep -q -- "--- PASS: TestOnlyActivationPatternsArePointBound" "$RUNNER_TEMP/go-host.log"
           if [ "$RUNNER_OS" = "Windows" ]; then
             grep -q -- "--- PASS: TestW201RefTreeAgainstDisposableWindow" "$RUNNER_TEMP/go-host.log"
@@ -274,7 +275,8 @@ jobs:
           if [ ! -x "$bin" ]; then (cd apps/orcel-computer-host && go build -trimpath -o "$bin" .); fi
           ORCEL_COMPUTER_HOST_BIN="$bin" cargo test -p orcel-provider-uia --test uia_execute_live -- --nocapture 2>&1 | tee "$RUNNER_TEMP/uia-execute.log"
           for evidence in \
-            "SG36-LIVE text-field-click refused CapabilityDenied" \
+            "SG36-LIVE frame-origin=" \
+            "SG36-LIVE text-field-click refused CapabilityDenied at resolution" \
             "SG36-LIVE invoke-changed-state clicks=1 pattern=Invoke" \
             "SG36-LIVE value-set Edit=after sg36" \
             "SG36-LIVE stale-target refused TargetStale" \
