@@ -1,0 +1,27 @@
+[package]
+name = "orcel-wfp"
+description = "Feasibility prototype: Windows Filtering Platform confinement of one test process (test builds only, never shipped)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+# WFP feasibility prototype (docs/orcel/implementation-readiness/prep/
+# WFP_BROWSER_CONFINEMENT.md). Never default and never enabled by another
+# crate: no Orcel binary depends on this crate, and the release-blocker sweep
+# keeps it that way. Only the "WFP browser confinement prototype" CI step on
+# Rust / windows-latest (an elevated runner) builds it with this feature.
+wfp-prototype = []
+
+# windows-sys 0.52 is the version the workspace already links. Only the WFP
+# management API and the types its signatures name are added.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_WindowsFilteringPlatform",
+  "Win32_Security",
+  "Win32_System_Rpc",
+] }

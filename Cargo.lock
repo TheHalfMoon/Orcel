@@ -1180,6 +1180,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "orcel-wfp"
+version = "0.2.0"
+dependencies = [
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "orceld"
 version = "0.2.0"
 dependencies = [
