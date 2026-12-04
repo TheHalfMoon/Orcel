@@ -1,0 +1,28 @@
+name: Review gate request
+
+# Only the trigger of the trusted review gate (review-gate.yml), which runs
+# main's version on workflow_run and posts the required status itself. This
+# job reads nothing, checks out nothing and holds no permission. A pull request
+# that edits or deletes this file cannot qualify itself: without a request the
+# gate never posts success, and the required status stays missing.
+# docs/governance/2026-12-03-trusted-review-gate.md
+on:
+  pull_request:
+    # `edited` covers a changed base, so a request made against another base never stands in.
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+jobs:
+  request:
+    name: Review gate request
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Record the request
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: echo "Review gate requested for pull request $PR_NUMBER at $HEAD_SHA"
