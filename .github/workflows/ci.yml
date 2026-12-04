@@ -2505,6 +2505,10 @@ jobs:
       # Text and logic only: the linux-packages job runs the real programs.
       - name: The Linux package builds keep their runner and their glibc floor check
         run: node --test scripts/check-linux-glibc-floor.test.mjs
+      # The decision the trusted review gate (review-gate.yml) makes, positive and negative
+      # controls; the gate itself runs main's copy of the script.
+      - name: The review gate decision refuses forks, stale heads, other bases and missing pull requests
+        run: node --test .github/scripts/review-gate-decision.test.mjs
       - name: Validate SpecGrain JSON and canonical evidence
         shell: python
         run: |

@@ -679,13 +679,114 @@ mod tests {
             ..request(2)
         };
         assert!(broken.record_dispatch(&revoke, "p1").is_err());
-        let response = crate::finish_unrecorded(&broken, revoke, Ok(json!({"revoked": ["bl-1"]})));
+        let response =
+            crate::finish_unrecorded(&broken, revoke, "p1", Ok(json!({"revoked": ["bl-1"]})));
         assert!(response.error.is_none(), "{:?}", response.error);
         let plain_text = std::fs::read_to_string(&plain).map_err(|e| e.to_string())?;
         assert!(plain_text.contains("DISPATCHED_UNRECORDED"), "{plain_text}");
         let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }
+    /// Review: revokes, the emergency revoke and nothing else are recorded
+    /// as taking authority away, so their records wait for the chain's lock
+    /// only a short fixed time (`orcel_audit::LockWait::Prompt`).
+    #[test]
+    fn audit_chain_revokes_take_authority_away() {
+        let shaped = |capability: &str, operation: &str| RequestEnvelope {
+            capability: capability.into(),
+            operation: operation.into(),
+            ..request(1)
+        };
+        for (capability, operation) in [
+            ("browser.lease.revoke", "revoke"),
+            ("remote.lease.revoke", "revoke"),
+            ("workspace.trust.revoke", "revoke"),
+            ("trust.revoke_emergency", "revoke"),
+        ] {
+            assert!(
+                crate::takes_authority_away(&shaped(capability, operation)),
+                "{capability}"
+            );
+        }
+        for (capability, operation) in [
+            ("fs.search", "search"),
+            ("workspace.trust.grant", "grant"),
+            ("browser.lease.list", "list"),
+            ("remote.lease.revoke", "list"),
+        ] {
+            assert!(
+                !crate::takes_authority_away(&shaped(capability, operation)),
+                "{capability}"
+            );
+        }
+    }
+
+    /// The code of the function `name` in `source` (comments left out, CRLF
+    /// read as LF), up to the first line that closes a top-level item.
+    fn code_of(source: &str, name: &str) -> Result<String, String> {
+        let source = source.replace("\r\n", "\n");
+        let start = source
+            .find(&format!("fn {name}("))
+            .ok_or_else(|| format!("no fn {name}"))?;
+        let rest = &source[start..];
+        let end = rest
+            .find("\n}\n")
+            .ok_or_else(|| format!("fn {name} has no end"))?;
+        Ok(rest[..end]
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    /// Review: every request that only takes authority away runs through
+    /// `run_taking_away`, whose records use the short waits, before any
+    /// `audit_before_dispatch` that would refuse it; and the app API's
+    /// `task.stop` records with the short waits too. Taking any of that away
+    /// fails here.
+    #[test]
+    fn audit_chain_take_aways_are_wired_to_the_short_wait() -> Result<(), String> {
+        let main = include_str!("sg000039_main.rs");
+        let app = include_str!("app_api.rs");
+        let run = code_of(main, "run_taking_away")?;
+        assert!(run.contains(".taking_authority_away()"), "{run}");
+        assert!(run.contains("LockWait::Brief"), "{run}");
+        let stop = code_of(app, "audit_stop")?;
+        assert!(stop.contains(".taking_authority_away()"), "{stop}");
+        assert!(stop.contains("LockWait::Brief"), "{stop}");
+        assert!(stop.contains(".record_unrecorded_dispatch("), "{stop}");
+        // In `handle_envelope` the take-away is remote lease management; what
+        // comes before it serves other capabilities.
+        for (handler, from) in [
+            ("handle_browser_lease", ""),
+            (
+                "handle_envelope",
+                "if remote_lease::is_lease_management(&request.capability) {",
+            ),
+            ("handle_request", ""),
+        ] {
+            let code = code_of(main, handler)?;
+            let at = code
+                .find(from)
+                .ok_or_else(|| format!("{handler}: no {from}"))?;
+            let section = &code[at..];
+            let routed = section
+                .find("if takes_authority_away(&request) {")
+                .ok_or_else(|| format!("{handler} does not route its revokes"))?;
+            let run = section
+                .find("run_taking_away(")
+                .ok_or_else(|| format!("{handler} does not call run_taking_away"))?;
+            let refused = section
+                .find("audit_before_dispatch(")
+                .unwrap_or(section.len());
+            assert!(
+                routed < run && run < refused,
+                "{handler}: a revoke could reach audit_before_dispatch first"
+            );
+        }
+        Ok(())
+    }
+
     /// Every call to a dispatch function (any `dispatch*` function or
     /// `authorize_enrollment`) inside one of orceld's request entry points
     /// (any `handle_*` function), discovered by scanning the source, is
@@ -718,8 +819,10 @@ mod tests {
                     for call in dispatch_calls(line) {
                         found += 1;
                         let recent = &body[body.len().saturating_sub(12)..];
+                        // `run_taking_away` writes the record first too.
                         assert!(
-                            recent.iter().any(|line| line.contains("audit_before_dispatch(")),
+                            recent.iter().any(|line| line.contains("audit_before_dispatch(")
+                                || line.contains("run_taking_away(")),
                             "{file}: {function} calls {call} without writing its dispatch record first"
                         );
                     }
