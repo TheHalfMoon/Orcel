@@ -42,6 +42,10 @@ type refTreeFact struct {
 
 type supervisor struct {
 	refs *semantic.Registry
+
+	// ownInput is Orcel's own last injected input, for the three-second
+	// rule (user_activity.go); nil when unknown.
+	ownInput *ownInputRecord
 }
 
 func newSupervisor() *supervisor {
@@ -118,7 +122,12 @@ func (s *supervisor) dispatch(req hostRequest, native func(hostRequest) hostResp
 			return failure(req.ID, "target_stale", "expected_element does not match the snapshot's element; observe again")
 		}
 	}
+	if isHeldOperation(req.Op) && s.ownInput != nil {
+		record := *s.ownInput
+		req.ownInput = &record
+	}
 	resp := native(req)
+	s.keepOwnInput(req.Op, &resp)
 	if isMutationOperation(req.Op) && bound {
 		// An action may have changed the window (the donor invalidates its
 		// accessibility snapshots after GUI input): refs planned before it
@@ -136,6 +145,33 @@ func (s *supervisor) dispatch(req hostRequest, native func(hostRequest) hostResp
 	}
 	resp.RefTree = fact
 	return resp
+}
+
+// keepOwnInput takes the worker's record of its own injected input out of
+// the response, so it never reaches orceld, and keeps it for the next held
+// operation. A raw input that may have injected anything without leaving a
+// record clears it: the next input is then held from the live tick, which
+// only holds longer.
+func (s *supervisor) keepOwnInput(op string, resp *hostResponse) {
+	record := resp.OwnInput
+	resp.OwnInput = nil
+	if !isRawInputOperation(op) {
+		return
+	}
+	if record != nil {
+		s.ownInput = record
+		return
+	}
+	if resp.OK || resp.Error == nil {
+		s.ownInput = nil
+		return
+	}
+	switch resp.Error.Code {
+	case userActiveCode, "target_stale", "invalid_request", "capability_denied", "cancelled":
+		// Refused before anything was injected.
+	default:
+		s.ownInput = nil
+	}
 }
 
 func toSemanticNodes(elements []elementFact) []semantic.Node {
