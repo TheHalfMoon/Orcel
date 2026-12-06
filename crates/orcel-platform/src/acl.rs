@@ -132,7 +132,10 @@ pub(crate) fn judge(
 }
 
 #[cfg(windows)]
-pub(crate) use reader::{create_private_dir, current_user_sid, hard_link_count, security_of};
+pub(crate) use reader::{
+    create_private_dir, current_user_sid, hard_link_count, link_count_of_handle, security_of,
+    security_of_handle,
+};
 
 #[cfg(windows)]
 mod reader {
@@ -221,6 +224,73 @@ mod reader {
         if status != ERROR_SUCCESS {
             return Err(format!("GetNamedSecurityInfoW failed with {}", status.0));
         }
+        // SAFETY: GetNamedSecurityInfoW succeeded, so the three come from it
+        // as `parse_security` requires.
+        unsafe { parse_security(owner, dacl, descriptor) }
+    }
+
+    /// The owner and the DACL entries of the file `file` has open, read
+    /// through its handle (`GetSecurityInfo`), so the file judged is the
+    /// file the handle reads, whatever happens to its name meanwhile. The
+    /// handle needs `READ_CONTROL`, which a read open has.
+    pub(crate) fn security_of_handle(
+        file: &std::fs::File,
+    ) -> Result<(String, Option<Vec<Ace>>), String> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Security::Authorization::GetSecurityInfo;
+        let mut owner = PSID::default();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: the handle is open for the call, as `file` outlives it; the
+        // out pointers are valid locals. On success the owner and DACL point
+        // into `descriptor`, which `parse_security` frees after their use.
+        let status = unsafe {
+            GetSecurityInfo(
+                HANDLE(file.as_raw_handle()),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                Some(&mut owner),
+                None,
+                Some(&mut dacl),
+                None,
+                Some(&mut descriptor),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(format!("GetSecurityInfo failed with {}", status.0));
+        }
+        // SAFETY: GetSecurityInfo succeeded, so the three come from it as
+        // `parse_security` requires.
+        unsafe { parse_security(owner, dacl, descriptor) }
+    }
+
+    /// How many names the file `file` has open has (its hard links).
+    pub(crate) fn link_count_of_handle(file: &std::fs::File) -> Result<u32, String> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the handle is open for the call, as `file` outlives it;
+        // `info` is a valid out pointer.
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+            .map_err(|error| format!("GetFileInformationByHandle: {error}"))?;
+        Ok(info.nNumberOfLinks)
+    }
+
+    /// Reads the owner and DACL out of a security descriptor that
+    /// `GetNamedSecurityInfoW` or `GetSecurityInfo` returned, and frees it.
+    ///
+    /// # Safety
+    ///
+    /// `descriptor` must be the LocalAlloc'd descriptor a successful call
+    /// returned, and `owner` and `dacl` the pointers the same call returned
+    /// into it (either may be null).
+    unsafe fn parse_security(
+        owner: PSID,
+        dacl: *mut ACL,
+        descriptor: PSECURITY_DESCRIPTOR,
+    ) -> Result<(String, Option<Vec<Ace>>), String> {
         let _descriptor = Local(descriptor.0);
         if owner.0.is_null() {
             return Err("has no owner".into());
@@ -229,7 +299,7 @@ mod reader {
         if dacl.is_null() {
             return Ok((owner, None));
         }
-        // SAFETY: a non-null DACL from GetNamedSecurityInfoW points at a valid
+        // SAFETY: a non-null DACL from the security call points at a valid
         // ACL header inside `descriptor`.
         let count = unsafe { (*dacl).AceCount };
         let mut entries = Vec::with_capacity(usize::from(count));

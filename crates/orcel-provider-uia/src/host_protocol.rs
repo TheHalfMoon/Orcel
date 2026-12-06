@@ -488,8 +488,9 @@ fn accept_v2(
 /// Maps a host refusal code onto an existing public failure code. No host
 /// code creates a new public code. A `/1` session keeps the exact `/1`
 /// mapping; the closed `/2` set applies only once `/2` is negotiated. Codes
-/// outside the set, and the mutation outcome states `cancelled` and
-/// `outcome_unknown` when they reach this path, map to `ProviderUnavailable`.
+/// outside the set, and the mutation outcome states `cancelled`,
+/// `outcome_unknown` and `user_active` when they reach this path, map to
+/// `ProviderUnavailable`.
 pub(crate) fn map_refusal_code(generation: ProtocolGeneration, code: &str) -> FailureCode {
     if generation == ProtocolGeneration::V1 {
         return match code {
@@ -692,6 +693,7 @@ mod tests {
             ("provider_unavailable", FailureCode::ProviderUnavailable),
             ("postcondition_failed", FailureCode::ProviderUnavailable),
             ("cancelled", FailureCode::ProviderUnavailable),
+            ("user_active", FailureCode::ProviderUnavailable),
             ("outcome_unknown", FailureCode::ProviderUnavailable),
             ("never_defined", FailureCode::ProviderUnavailable),
         ];

@@ -223,6 +223,16 @@ jobs:
         env:
           ORCEL_W201_NATIVE_TESTS: ${{ runner.os == 'Windows' && '1' || '' }}
           ORCEL_W201_SEMANTIC_ACTIONS: ${{ runner.os == 'Windows' && '1' || '' }}
+          # The three-second rule: install and remove the low-level input
+          # hooks once on the runner (observe only; nothing is injected).
+          ORCEL_TAKEOVER_HOOK_TEST: ${{ runner.os == 'Windows' && '1' || '' }}
+          # One mouse move to the pointer's own position on the idle runner: the
+          # hook must count it as Orcel's own (its liveness canary), never
+          # as the person's.
+          ORCEL_TAKEOVER_INJECT_LIVE: ${{ runner.os == 'Windows' && '1' || '' }}
+          # Moving the focus between two disposable windows must leave the
+          # last-input tick where it was, and the guarded path must not hold.
+          ORCEL_TAKEOVER_FOCUS_LIVE: ${{ runner.os == 'Windows' && '1' || '' }}
         run: |
           set -euo pipefail
           cd apps/orcel-computer-host
@@ -230,7 +240,7 @@ jobs:
           # gofmt reports every file on Windows, where checkout converts to
           # CRLF; formatting is checked on the other two runners.
           if [ "$RUNNER_OS" != "Windows" ]; then
-            unformatted="$(gofmt -l third_party semantic_supervisor.go semantic_supervisor_test.go native_semantic_windows.go native_semantic_windows_test.go)"
+            unformatted="$(gofmt -l third_party semantic_supervisor.go semantic_supervisor_test.go native_semantic_windows.go native_semantic_windows_test.go user_activity.go user_activity_test.go user_activity_windows.go user_activity_windows_test.go)"
             if [ -n "$unformatted" ]; then echo "gofmt: $unformatted"; exit 1; fi
           fi
           go vet ./...
@@ -239,6 +249,9 @@ jobs:
           grep -q -- "--- PASS: TestStaleSnapshotTargetIsRefusedBeforeDispatch" "$RUNNER_TEMP/go-host.log"
           if [ "$RUNNER_OS" = "Windows" ]; then
             grep -q -- "--- PASS: TestW201RefTreeAgainstDisposableWindow" "$RUNNER_TEMP/go-host.log"
+            grep -q -- "--- PASS: TestPersonInputHookInstallsAndStops" "$RUNNER_TEMP/go-host.log"
+            grep -q -- "--- PASS: TestOrcelsMarkedInjectionIsNotThePersonsLive" "$RUNNER_TEMP/go-host.log"
+            grep -q -- "--- PASS: TestFocusMoveLeavesTheLastInputTickLive" "$RUNNER_TEMP/go-host.log"
           fi
       # XP-08 (follow-up from the #348 judge): the Rust adapter's /2
       # negotiation test against the freshly built Go host, not a script. The
@@ -364,6 +377,50 @@ jobs:
             "MACOS-CLI-EVIDENCE mcp_host refused=true exit=8 stdout_empty=true home_untouched=true" \
             "MACOS-CLI-EVIDENCE activated self_check=not_installed not_activated=false"; do
             grep -qE "(^|\.\.\. )${line}\$" "$log" || { echo "::error::missing $line" >&2; exit 1; }
+          done
+      # MAC-M2-01: the macOS Full User lease in the library, before any
+      # activation (full_control_macos_tests.rs): the key from getentropy,
+      # the uid and audit session binding, a live runtime-session owner, the
+      # grant refused through the real broker with nobody to give STRONG
+      # presence (an APPROVAL_ code, no lease, epoch unchanged), revoke,
+      # expiry and restart. ORCEL_REQUIRE_MAC_M2_LEASE makes the STRONG test
+      # run instead of skipping. Each line is printed only after its
+      # assertions and is required whole. Also: the key and store are never
+      # read through a link and must be mode 600 exactly; a scripted broker
+      # that approves grants and one that denies does not; the
+      # MacosPlatform override still opens no runtime session (inert); a key
+      # or store refused as not private voids every lease by removing the
+      # store, never through a link (void_on_refusal).
+      - name: macOS Full User lease (MAC-M2-01)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          ORCEL_REQUIRE_MAC_M2_LEASE: "1"
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/mac-m2-01.log"
+          cargo test -p orcel-lifecycle --lib full_control:: -- --nocapture --test-threads=1 2>&1 | tee "$log"
+          cargo test -p orcel-lifecycle --lib unix_install::tests::macos_opens_no_runtime_session_until_activation -- --exact --nocapture 2>&1 | tee -a "$log"
+          cargo test -p orcel-policy --lib full_control -- --test-threads=1 2>&1 | tee -a "$log"
+          cargo test -p orcel-platform --lib files::tests::a_private -- --test-threads=1 2>&1 | tee -a "$log"
+          # The grant's code must be the broker's typed APPROVAL_ code, never
+          # the unnamed-code marker a code without a wire name would get.
+          if grep -q "unnamed-code" "$log"; then echo "::error::an approval code had no name" >&2; exit 1; fi
+          for line in \
+            "MAC-M2-01-EVIDENCE key source=getentropy bytes=32 nonzero=true mode=600 identity=macos-uid audit_session_bound=true session_owner=live" \
+            "MAC-M2-01-EVIDENCE no_follow key_link=refused store_link=refused status=refused revoke=voided grant=refused prompt_shown=false shared_store=refused target_unchanged=true" \
+            "MAC-M2-01-EVIDENCE grant_without_strong broker=local_approval_broker strong=refused code=APPROVAL_(UNAVAILABLE|DENIED|REQUIRED) lease_recorded=false epoch_unchanged=true status=safe" \
+            "MAC-M2-01-EVIDENCE grant_approved broker=scripted_approve asked=strong lease_recorded=true epoch_advanced=true check=active" \
+            "MAC-M2-01-EVIDENCE grant_not_approved denied=refused unanswered=refused code=APPROVAL_DENIED lease_recorded=false" \
+            "MAC-M2-01-EVIDENCE revoke active_before=true other_audit_session_refused=true other_uid_refused=true after_revoke=refused code=CAPABILITY_DENIED lease_recorded=false epoch_advanced=true" \
+            "MAC-M2-01-EVIDENCE expired before_expiry=active at_expiry=refused code=CAPABILITY_DENIED missing_store=refused missing_store_code=CAPABILITY_DENIED missing_key=refused status=safe" \
+            "MAC-M2-01-EVIDENCE restart new_session_voided_lease=true epoch_advanced=true old_session_refused=true approval_from_before_restart_refused=true exited_owner_refused=true" \
+            "MAC-M2-01-EVIDENCE void_on_refusal session_start=store_removed older_session_refused=true denied_grant_after_repair=no_lease revoke_while_refused=store_removed approval_before_void_refused=true linked_folder=refused target_unchanged=true" \
+            "MAC-M2-01-EVIDENCE inert begin_runtime_session=none session_record=absent lease_untouched=true"; do
+            grep -qE "(^|\.\.\. )${line}\$" "$log" || { echo "::error::missing $line" >&2; exit 1; }
+          done
+          for test in native_macos_uid_and_audit_session_bind_full_control macos_principal_shape_is_exact macos_key_comes_from_getentropy_and_is_private macos_runtime_session_binds_the_live_owner_instance linked_or_shared_state_files_are_refused_on_every_path a_void_removes_the_store_and_refuses_grants_approved_before_it a_void_never_follows_a_link a_private_read_refuses_links_fifos_and_other_modes macos_opens_no_runtime_session_until_activation; do
+            grep -qE "test [a-z_:]*${test} \.\.\. ok\$" "$log" || { echo "::error::$test did not pass" >&2; exit 1; }
           done
       - name: Live clipboard roundtrip (macOS)
         if: runner.os == 'macOS'
@@ -2461,6 +2518,10 @@ jobs:
       # Text and logic only: the linux-packages job runs the real programs.
       - name: The Linux package builds keep their runner and their glibc floor check
         run: node --test scripts/check-linux-glibc-floor.test.mjs
+      # The decision the trusted review gate (review-gate.yml) makes, positive and negative
+      # controls; the gate itself runs main's copy of the script.
+      - name: The review gate decision refuses forks, stale heads, other bases and missing pull requests
+        run: node --test .github/scripts/review-gate-decision.test.mjs
       - name: Validate SpecGrain JSON and canonical evidence
         shell: python
         run: |

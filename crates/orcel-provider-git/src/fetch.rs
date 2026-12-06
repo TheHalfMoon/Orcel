@@ -807,6 +807,14 @@ impl GitProvider {
         dest: &str,
         pinned: &IpAddr,
     ) -> Result<(), GitProviderError> {
+        // Review of #849: the fetched ref is itself, not a name for another
+        // (`fetch` has no `--no-deref`).
+        if self.run_git(repo, &["symbolic-ref", "-q", dest]).is_ok() {
+            return Err(GitProviderError::new(
+                FailureCode::CapabilityDenied,
+                "the fetch destination ref is a symbolic ref",
+            ));
+        }
         let resolve_value = format!("+{}:{}:{}", destination.hostname, destination.port, pinned);
         let refspec = format!("{source}:{dest}");
         // libcurl opens this path itself and has no `/dev/null` mapping.
@@ -850,37 +858,45 @@ impl GitProvider {
             refspec,
         ];
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.run_fetch_raw(repo, &refs).map(|_| ())
+        self.run_fetch_raw(repo, &refs, &resolve_value).map(|_| ())
     }
 
-    fn run_fetch_raw(&self, repo: &Path, args: &[&str]) -> Result<String, GitProviderError> {
+    /// `resolve` is Orcel's own pinned address for the remote host, the
+    /// only `http.curloptResolve` the gate admits for this command.
+    fn run_fetch_raw(
+        &self,
+        repo: &Path,
+        args: &[&str],
+        resolve: &str,
+    ) -> Result<String, GitProviderError> {
         use std::process::{Command, Stdio};
         use std::thread;
         use std::time::{Duration, Instant};
 
-        crate::confinement::require()?;
         // Review of #824: the configuration gate before Git runs.
         crate::repo_config::check_repository(&self.workspace_root, repo)?;
         let neutral = crate::neutralizing_args(repo)?;
-        let mut command = Command::new("git");
+        let mut full: Vec<&str> = crate::HARDENING_ARGS.to_vec();
+        full.extend(neutral.args.iter().map(String::as_str));
+        full.extend_from_slice(args);
+        // The whole argument list as it starts: a fetch serves a request of
+        // the push class, and nothing else may start here.
+        let bound = crate::Bound {
+            resolve: Some(resolve),
+            ..neutral.bound()
+        };
+        crate::classes::admit_for(&full, crate::GitOperationClass::Push, &bound)?;
+        let program = crate::program::git_program()?;
+        let mut command = Command::new(program);
         command
-            .args([
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.pager=cat",
-                // Repository config must not make a read run a program.
-                "-c",
-                "log.showSignature=false",
-            ])
-            .args(&neutral.args)
-            .args(args)
+            .args(&full)
             .current_dir(repo)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env_clear();
-        copy_fetch_env(&mut command);
+        crate::program::apply_env(&mut command, program);
+        command.env("NO_PROXY", "*").env("no_proxy", "*");
         command
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", crate::NULL_GIT_CONFIG)
@@ -972,24 +988,6 @@ impl GitProvider {
     pub fn destination_map_for_tests() -> BTreeMap<String, GitFetchDestination> {
         BTreeMap::new()
     }
-}
-
-fn copy_fetch_env(command: &mut std::process::Command) {
-    for name in [
-        "PATH",
-        "Path",
-        "PATHEXT",
-        "SystemRoot",
-        "WINDIR",
-        "TEMP",
-        "TMP",
-    ] {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
-    command.env("NO_PROXY", "*");
-    command.env("no_proxy", "*");
 }
 
 #[cfg(windows)]

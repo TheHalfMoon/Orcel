@@ -122,12 +122,15 @@ pub trait Platform {
     }
     /// Opens the Full User runtime session (SG-000095) that one MCP session
     /// (`orcel mcp stdio` or `serve`) binds, or `None` where this OS has no
-    /// such session. The default is the Windows session
-    /// ([`crate::full_control::begin_runtime_session`]), which fails off
-    /// Windows. macOS has none until its Full User lease exists
-    /// (MAC-M2-01), so its MCP sessions start without one and never claim
-    /// one: every Full User tool then refuses with the typed error it gives
-    /// without a lease.
+    /// such session. The default is
+    /// [`crate::full_control::begin_runtime_session`], which opens a real
+    /// session on Windows and, since MAC-M2-01 slice 1, on macOS too, and
+    /// fails elsewhere. `MacosPlatform` overrides it to return `None` until
+    /// the macOS activation spec switches the lease on, so macOS MCP
+    /// sessions start without one and never claim one: every Full User tool
+    /// then refuses with the typed error it gives without a lease
+    /// (`AUTHORITY_UNAVAILABLE`). That override is the only thing keeping
+    /// the default off on macOS; `unix_install` tests it.
     fn begin_runtime_session(
         &self,
         layout: &crate::layout::Layout,

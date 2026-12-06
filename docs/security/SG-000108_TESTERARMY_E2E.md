@@ -100,7 +100,7 @@ The engine environment is only the allowlisted keys (`ENGINE_ENV_ALLOWLIST`). Ev
 
 ## Limits
 
-- **Not a firewall.** The denial is the browser's own network layers, the same ones production relies on. It is checked from outside at the OS level, but not enforced by the OS. An OS-enforced boundary, such as a Windows Filtering Platform filter or an AppContainer without network capabilities, needs system or security configuration (administrator rights, a loopback exemption for the fixture). This work does not make that configuration, so OS-enforced containment of the suite's browser remains open.
+- **Not a firewall.** The denial is the browser's own network layers, the same ones production relies on. It is checked from outside at the OS level, but not enforced by the OS. An OS-enforced boundary needs either system configuration (a Windows Filtering Platform filter needs administrator rights) or an AppContainer without network capabilities, in which Edge 158 does not render (measured 2026-12-02, `SG-000108_OS_NETWORK_CONFINEMENT.md`). This work makes no such configuration, so OS-enforced containment of the suite's browser remains open.
 - **What the observation covers.**
   - The OS tables are sampled, so a connection opened and closed between two samples can be missed. The listeners are the primary evidence for the bypass.
   - UDP is observed only at the listener's address: where else an ICE socket might send is not visible without packet capture, which needs administrator rights.
