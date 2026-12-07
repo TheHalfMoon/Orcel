@@ -228,7 +228,7 @@ impl WorkerLauncher for NoWorker {
         _job: &JobGrant,
         _roots: &[String],
         _op: &WorkerOp,
-        _pinned: Option<&orcel_authority::core::standing::PinnedProgram>,
+        _covered: Option<&crate::fc_worker::CoveredBy>,
         _confirm: &dyn Fn() -> Result<(), ProviderError>,
     ) -> Result<Value, ProviderError> {
         Err(ProviderError::new(
@@ -281,15 +281,11 @@ pub(crate) fn status(
         let usable: Vec<&str> = [
             (FS_CAPABILITY, ExecutorClass::Filesystem),
             (PROCESS_CAPABILITY, ExecutorClass::ShellProcess),
-            (GIT_CAPABILITY, ExecutorClass::ShellProcess),
+            (GIT_CAPABILITY, ExecutorClass::Filesystem),
         ]
         .into_iter()
-        .filter(|(capability, executor)| {
-            body.scope.admits(*executor)
-                && body.admits_client(*executor, client)
-                // Git is off until it runs confined: no lease makes it usable.
-                && (*capability != GIT_CAPABILITY
-                    || orcel_provider_git::confinement::require().is_ok())
+        .filter(|(_, executor)| {
+            body.scope.admits(*executor) && body.admits_client(*executor, client)
         })
         .map(|(capability, _)| capability)
         .collect();
@@ -316,7 +312,16 @@ pub(crate) fn status(
                 "standing_id": approval.id,
                 "lease_id": approval.lease_id,
                 "task": approval.task,
-                "operations": approval.operations,
+                // Review of #885: no standing approval covers a Git change
+                // (each asks in the Windows dialog), so none is listed.
+                "operations": approval
+                    .operations
+                    .iter()
+                    .filter(|operation| {
+                        orcel_authority::core::standing::operation_capability(operation)
+                            != Some("fc.git")
+                    })
+                    .collect::<Vec<_>>(),
                 "folders": approval.roots,
                 "programs": approval.commands,
                 "expires_at_ms": approval.expires_at_ms,
@@ -357,6 +362,14 @@ fn json_text<T: serde::Serialize + ?Sized>(value: &T) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "(unprintable)".to_owned())
 }
 
+/// The Git class part of the dialog: the class's scope and what it does.
+fn class_text(op: &WorkerOp) -> String {
+    match op.git_class() {
+        Some(class) => format!("Git class {} ({})", class.scope(), class.label()),
+        None => String::new(),
+    }
+}
+
 /// What the Windows dialog shows for one worker operation: the action, its
 /// target and a summary that starts with the asking client's reference
 /// (`client`, as `fc.status` shows it to the agent), then the operation's
@@ -384,12 +397,12 @@ pub(crate) fn describe(op: &WorkerOp, client: &str) -> (String, String, String) 
         WorkerOp::GitAdd { repository, paths } => (
             "Full Control: stage files in Git".to_owned(),
             repository.clone(),
-            format!("{asked_by}; paths: {}", json_text(paths)),
+            format!("{asked_by}; {}; paths: {}", class_text(op), json_text(paths)),
         ),
         WorkerOp::GitUnstage { repository, paths } => (
             "Full Control: unstage files in Git".to_owned(),
             repository.clone(),
-            format!("{asked_by}; paths: {}", json_text(paths)),
+            format!("{asked_by}; {}; paths: {}", class_text(op), json_text(paths)),
         ),
         WorkerOp::GitCommit {
             repository,
@@ -397,12 +410,20 @@ pub(crate) fn describe(op: &WorkerOp, client: &str) -> (String, String, String) 
         } => (
             "Full Control: commit in Git".to_owned(),
             repository.clone(),
-            format!("{asked_by}; message: {}", json_text(message)),
+            format!(
+                "{asked_by}; {}; message: {}",
+                class_text(op),
+                json_text(message)
+            ),
         ),
         WorkerOp::GitBranchCreate { repository, branch } => (
             "Full Control: create a Git branch".to_owned(),
             repository.clone(),
-            format!("{asked_by}; branch: {}", json_text(branch)),
+            format!(
+                "{asked_by}; {}; branch: {}",
+                class_text(op),
+                json_text(branch)
+            ),
         ),
         other => (
             format!("Full Control: {}", other.name()),

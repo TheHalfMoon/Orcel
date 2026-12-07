@@ -297,36 +297,37 @@ pub struct StandingRequest {
     pub standing: StandingScope,
 }
 
-/// The operations a standing grant offers now: all of them, without the Git
-/// ones while Git is off (`orcel_provider_git::confinement`).
+/// What a standing grant answers for a Git operation.
+pub const GIT_NOT_STANDING: &str =
+    "every Git change asks in the Windows dialog on every call; no standing approval covers it";
+
+/// The operations a standing grant offers. Founder decision of 2026-12-02:
+/// each Git operation class is approved on its own, in the Windows dialog,
+/// on every call, so no Git operation is offered here (and orceld's
+/// dispatcher never lets a standing approval cover one).
 pub fn offered_operations() -> Vec<&'static str> {
-    let git = orcel_provider_git::confinement::require().is_ok();
     STANDING_OPERATIONS
         .into_iter()
-        .filter(|name| git || operation_capability(name) != Some("fc.git"))
+        .filter(|name| operation_capability(name) != Some("fc.git"))
         .collect()
 }
 
-/// Parses `--operations` (comma separated) for a standing approval. Git is
-/// off until it runs confined, so a Git operation is refused here, before
-/// anything is pinned, sent or shown.
+/// Parses `--operations` (comma separated) for a standing approval. A Git
+/// operation is refused here, before anything is pinned, sent or shown.
 pub fn parse_operations(list: &str) -> Result<Vec<String>, LifecycleError> {
     list.split(',')
         .map(|name| {
             let name = name.trim();
-            if !offered_operations().contains(&name) {
-                if STANDING_OPERATIONS.contains(&name) {
-                    return Err(LifecycleError::usage(format!(
-                        "{name}: {}",
-                        orcel_provider_git::confinement::OFF_MESSAGE
-                    )));
-                }
-                return Err(LifecycleError::usage(format!(
-                    "unknown operation {name:?}; use {}",
-                    offered_operations().join(", ")
-                )));
+            if offered_operations().contains(&name) {
+                return Ok(name.to_owned());
             }
-            Ok(name.to_owned())
+            if operation_capability(name) == Some("fc.git") {
+                return Err(LifecycleError::usage(format!("{name}: {GIT_NOT_STANDING}")));
+            }
+            Err(LifecycleError::usage(format!(
+                "unknown operation {name:?}; use {}",
+                offered_operations().join(", ")
+            )))
         })
         .collect()
 }
@@ -954,8 +955,8 @@ mod tests {
         let standing = |operations: &str, folders: &[&str], programs: Option<Vec<&str>>| {
             Ok::<_, LifecycleError>(StandingScope {
                 executors: vec![ExecutorClass::ShellProcess],
-                // Not through `parse_operations`, which refuses Git while it
-                // is off: the scope's own checks are the subject here.
+                // Not through `parse_operations`, which refuses Git: the
+                // scope's own checks are the subject here.
                 operations: operations.split(',').map(str::to_owned).collect(),
                 roots: folders.iter().map(|f| (*f).to_owned()).collect(),
                 origins: Vec::new(),
@@ -973,7 +974,7 @@ mod tests {
         };
         let roots = vec![r"D:\work".to_owned()];
         let ok = standing(
-            "run,git_commit",
+            "run",
             &[r"D:\work\repo"],
             Some(vec![r"D:\work\repo\tool.exe"]),
         )
@@ -991,29 +992,41 @@ mod tests {
         // Unknown operations, folders outside the roots, an unidentified
         // client and Admin are refused before anything is sent.
         assert!(parse_operations("run,delete").is_err());
-        // Git is off until it runs confined: no Git operation is offered.
+        // Founder decision of 2026-12-02: no Git operation is offered.
         assert_eq!(offered_operations(), ["run"]);
         assert_eq!(parse_operations("run").ok(), Some(vec!["run".to_owned()]));
         for git in ["git_add", "git_unstage", "git_commit", "git_branch_create"] {
             for list in [git.to_owned(), format!("run,{git}")] {
                 let refused = parse_operations(&list).err().map(|e| e.to_string());
                 assert!(
-                    refused.as_deref().is_some_and(|message| {
-                        message.contains(orcel_provider_git::confinement::OFF_MESSAGE)
-                    }),
+                    refused
+                        .as_deref()
+                        .is_some_and(|message| message.contains(GIT_NOT_STANDING)),
                     "{list}: {refused:?}"
                 );
             }
         }
-        let outside = standing("git_commit", &[r"E:\elsewhere"], None).and_then(|scope| {
-            standing_request(client.clone(), "b".into(), roots.clone(), 30, scope)
-        });
+        // The service refuses a Git operation itself.
+        let git = standing(
+            "run,git_commit",
+            &[r"D:\work\repo"],
+            Some(vec![r"D:\work\repo\tool.exe"]),
+        )
+        .and_then(|scope| standing_request(client.clone(), "b".into(), roots.clone(), 30, scope));
+        assert!(git.is_err());
+        let tool = || Some(vec![r"D:\work\repo\tool.exe"]);
+        let outside = standing(
+            "run",
+            &[r"E:\elsewhere"],
+            Some(vec![r"E:\elsewhere\tool.exe"]),
+        )
+        .and_then(|scope| standing_request(client.clone(), "b".into(), roots.clone(), 30, scope));
         assert!(outside.is_err());
-        let unidentified = standing("git_commit", &[r"D:\work\repo"], None).and_then(|scope| {
+        let unidentified = standing("run", &[r"D:\work\repo"], tool()).and_then(|scope| {
             standing_request("orcel-owner".into(), "b".into(), roots.clone(), 30, scope)
         });
         assert!(unidentified.is_err());
-        let admin = standing("git_commit", &[r"D:\work\repo"], None).and_then(|mut scope| {
+        let admin = standing("run", &[r"D:\work\repo"], tool()).and_then(|mut scope| {
             scope.executors = vec![ExecutorClass::Admin];
             standing_request(client.clone(), "b".into(), roots.clone(), 30, scope)
         });

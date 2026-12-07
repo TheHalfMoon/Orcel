@@ -658,6 +658,62 @@ pub fn current_windows_identity() -> Result<NativeWindowsIdentity, PolicyError> 
     ))
 }
 
+/// The prefix of the user principal a macOS Full User lease binds
+/// (MAC-M2-01): `macos-uid-<effective uid>`.
+pub const MACOS_PRINCIPAL_PREFIX: &str = "macos-uid-";
+
+/// The user principal a macOS lease binds for `uid`.
+pub fn macos_principal(uid: u32) -> String {
+    format!("{MACOS_PRINCIPAL_PREFIX}{uid}")
+}
+
+/// MAC-M2-01: the identity a macOS Full User lease binds, in the
+/// `orcel-full-control-lease/1` fields (kept byte for byte, so the field
+/// names stay Windows-shaped): `windows_user_sid` carries
+/// [`macos_principal`] of the effective uid, and `logon_session_id` the
+/// audit session id (`getaudit_addr` `ai_asid`). A process with no audit
+/// session, or one whose session the kernel did not report, fails closed.
+#[cfg(target_os = "macos")]
+pub fn current_macos_identity() -> Result<NativeWindowsIdentity, PolicyError> {
+    let session = orcel_platform::session::current().map_err(|error| {
+        unavailable(format!(
+            "macOS user and audit session are unavailable: {error}"
+        ))
+    })?;
+    let uid = session
+        .uid
+        .ok_or_else(|| unavailable("macOS effective uid is unavailable"))?;
+    if uid == 0 {
+        return Err(denied("a Full User lease is never issued to root"));
+    }
+    let audit_session_id = session
+        .session_id
+        .filter(|id| session.session_verified && *id != 0)
+        .ok_or_else(|| unavailable("this process has no macOS audit session"))?;
+    Ok(NativeWindowsIdentity {
+        windows_user_sid: macos_principal(uid),
+        logon_session_id: u64::from(audit_session_id),
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn current_macos_identity() -> Result<NativeWindowsIdentity, PolicyError> {
+    Err(unavailable(
+        "native macOS identity binding is unavailable on this platform",
+    ))
+}
+
+/// The identity this platform's Full User lease binds: the Windows user SID
+/// and logon LUID on Windows, the uid and audit session on macOS
+/// ([`current_macos_identity`]); unavailable anywhere else.
+pub fn current_lease_identity() -> Result<NativeWindowsIdentity, PolicyError> {
+    if cfg!(target_os = "macos") {
+        current_macos_identity()
+    } else {
+        current_windows_identity()
+    }
+}
+
 fn binding_digest(
     windows_user_sid: &str,
     logon_session_id: u64,
@@ -690,12 +746,30 @@ fn binding_digest(
     out
 }
 
+/// The lease's user principal: a Windows SID, or the macOS principal
+/// ([`macos_principal`], MAC-M2-01). Only the shape is checked here; the
+/// binding is checked by equality with the caller's own identity. The
+/// macOS shape is accepted on every OS (it is only a string here); root
+/// (`macos-uid-0`) is refused as a principal, as `orcel install` refuses
+/// root.
 fn validate_sid(value: &str) -> Result<(), PolicyError> {
     validate_field("Windows user SID", value)?;
-    if !value.starts_with("S-1-") {
-        return Err(invalid("Windows user SID has an invalid shape"));
+    if value.starts_with("S-1-") {
+        return Ok(());
     }
-    Ok(())
+    if let Some(uid) = value.strip_prefix(MACOS_PRINCIPAL_PREFIX) {
+        if uid == "0" {
+            return Err(denied("a Full User lease is never issued to root"));
+        }
+        if !uid.is_empty()
+            && uid.bytes().all(|byte| byte.is_ascii_digit())
+            && !uid.starts_with('0')
+            && uid.parse::<u32>().is_ok()
+        {
+            return Ok(());
+        }
+    }
+    Err(invalid("Windows user SID has an invalid shape"))
 }
 
 fn validate_field(name: &str, value: &str) -> Result<(), PolicyError> {
@@ -1052,6 +1126,94 @@ mod tests {
         let mut wrong_sid = exact;
         wrong_sid.windows_user_sid = "S-1-0-0";
         assert!(check_full_control(&lease, &wrong_sid).is_err());
+    }
+
+    #[test]
+    fn macos_principal_shape_is_exact() {
+        for good in ["macos-uid-1", "macos-uid-501", "macos-uid-4294967295"] {
+            assert!(validate_sid(good).is_ok(), "{good}");
+        }
+        // Root is never a lease principal, as `orcel install` refuses root.
+        let root = validate_sid("macos-uid-0").unwrap_err();
+        assert_eq!(root.code, FailureCode::CapabilityDenied);
+        for bad in [
+            "macos-uid-",
+            "macos-uid-01",
+            "macos-uid--1",
+            "macos-uid-4294967296",
+            "macos-uid-501 ",
+            "macos-uid-5x",
+            "MACOS-UID-501",
+            "uid-501",
+        ] {
+            assert!(validate_sid(bad).is_err(), "{bad}");
+        }
+        assert_eq!(macos_principal(501), "macos-uid-501");
+        let for_root = issue_full_control(
+            &local_proof(),
+            FullControlLeaseRequest {
+                mode: AuthorityMode::FullUser,
+                windows_user_sid: macos_principal(0),
+                logon_session_id: 100_001,
+                device_id: DEVICE.into(),
+                orcel_session_id: ORCEL_SESSION.into(),
+                policy_revision: POLICY.into(),
+                authority_epoch: 11,
+                issued_at_ms: NOW,
+                duration_ms: 60_000,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(for_root.code, FailureCode::CapabilityDenied);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_macos_uid_and_audit_session_bind_full_control() {
+        let native = current_macos_identity().expect("native macOS identity");
+        assert_eq!(native, current_lease_identity().unwrap());
+        assert!(native.windows_user_sid.starts_with(MACOS_PRINCIPAL_PREFIX));
+        assert_ne!(native.logon_session_id, 0);
+        let lease = issue_full_control(
+            &local_proof(),
+            FullControlLeaseRequest {
+                mode: AuthorityMode::FullUser,
+                windows_user_sid: native.windows_user_sid.clone(),
+                logon_session_id: native.logon_session_id,
+                device_id: DEVICE.into(),
+                orcel_session_id: ORCEL_SESSION.into(),
+                policy_revision: POLICY.into(),
+                authority_epoch: 11,
+                issued_at_ms: NOW,
+                duration_ms: 60_000,
+            },
+        )
+        .unwrap();
+        let exact = AuthorityContext {
+            windows_user_sid: &native.windows_user_sid,
+            logon_session_id: native.logon_session_id,
+            device_id: DEVICE,
+            orcel_session_id: ORCEL_SESSION,
+            policy_revision: POLICY,
+            authority_epoch: 11,
+            now_ms: NOW + 1,
+            elevation_state: ElevationState::Standard,
+            elevation_proof_id: None,
+        };
+        assert!(check_full_control(&lease, &exact).is_ok());
+        let mut other_session = exact;
+        other_session.logon_session_id = native.logon_session_id.wrapping_add(1);
+        assert!(check_full_control(&lease, &other_session).is_err());
+        let mut other_user = exact;
+        other_user.windows_user_sid = "macos-uid-4294967294";
+        assert!(check_full_control(&lease, &other_user).is_err());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn native_macos_identity_fails_closed_off_macos() {
+        let error = current_macos_identity().unwrap_err();
+        assert_eq!(error.code, FailureCode::ProviderUnavailable);
     }
 
     #[cfg(not(windows))]

@@ -186,7 +186,7 @@ fn xp11_live_refusals_and_one_real_action() {
     let reply = action(&mut host, &reference, "invoke", &plain, None);
     assert_eq!(error_code(&reply), "capability_denied", "{reply}");
     // XP-12 serves raw input, but never on a tick the person has moved past:
-    // tick 0 is not the live one, so the frame is cancelled (or the window
+    // tick 0 is not the live one, so the frame is held as user_active (or the window
     // cannot be proved clear), and nothing is delivered.
     let pixel = host.request(
         "input_click",
@@ -209,7 +209,7 @@ fn xp11_live_refusals_and_one_real_action() {
         );
     } else {
         assert!(
-            matches!(click_reason, "cancelled" | "provider_unavailable"),
+            matches!(click_reason, "user_active" | "provider_unavailable"),
             "{pixel}"
         );
     }

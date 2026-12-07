@@ -196,12 +196,20 @@ func dispatchSemanticAction(req hostRequest, element uiaElement) error {
 		return nil
 	case "scroll":
 		return semanticScroll(element, req.ScrollX, req.ScrollY)
+	case "expand_collapse":
+		return semanticExpandCollapse(element)
 	default:
 		return errors.New("semantic action is not mapped")
 	}
 }
 
 func nativeSemanticAction(req hostRequest) hostResponse {
+	// HUMAN-PRIORITY HOOK: it runs before every target check below, so a
+	// hold (once one exists) never leaves a check made before the wait
+	// standing in for the window as it is after it (semantic_hold.go).
+	if holdErr := semanticHumanPriorityHold(req); holdErr != nil {
+		return failure(req.ID, "target_stale", holdErr.Error())
+	}
 	if _, _, err := validateBoundWindow(req); err != nil {
 		return failure(req.ID, "target_stale", err.Error())
 	}
@@ -229,6 +237,15 @@ func nativeSemanticAction(req hostRequest) hostResponse {
 			return
 		}
 		defer element.release()
+		// SG-000036 bounded execution: the element at the approved point,
+		// hit-tested now, must still be the approved element, inside the
+		// bound window and its process. No coordinate is ever clicked.
+		if req.X != nil && req.Y != nil {
+			if pointErr := checkPointTarget(req, root, walker); pointErr != nil {
+				operationErr = pointErr
+				return
+			}
+		}
 		// W2-01: refuse before any pattern call when the live element is
 		// not the one orceld observed (HCU live-target staleness).
 		if liveErr := checkLiveTarget(req, element); liveErr != nil {

@@ -1,6 +1,7 @@
 //! Tests of `swap` (`cargo test -p orcel-platform swap`).
 
 use super::*;
+use crate::deadline::{given_up, waited_too_long};
 
 /// A directory with the file `name` ("one").
 struct Dir {
@@ -2135,4 +2136,25 @@ mod followups {
         }
         assert!(is_own_name(&short).is_err());
     }
+}
+
+/// The marks of an error stay told when the step that made it was given up
+/// at a deadline, and a given-up error without one has none.
+#[test]
+fn swap_marks_are_told_through_a_given_up_error() {
+    let changed = given_up(changed_error(
+        io::ErrorKind::Other,
+        "x is changed".to_owned(),
+    ));
+    assert!(waited_too_long(&changed));
+    assert!(found_changed(&changed), "{changed}");
+    assert!(!left_behind(&changed), "{changed}");
+    let left = given_up(left_error(io::ErrorKind::Other, "x stays".to_owned()));
+    assert!(waited_too_long(&left));
+    assert!(left_behind(&left), "{left}");
+    assert!(!found_changed(&left), "{left}");
+    assert!(left.to_string().contains("x stays"), "{left}");
+    let plain = given_up(io::Error::other("why"));
+    assert!(!found_changed(&plain) && !left_behind(&plain), "{plain}");
+    assert!(!left_behind(&io::Error::other("x stays")));
 }

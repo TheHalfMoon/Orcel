@@ -28,7 +28,7 @@ One path for desktop input, filesystem, process and git:
 
 1. **Family and digest.** `Family::{DesktopInput, Filesystem, Process, Git}`. Desktop input needs the
    `desktop_input` executor; filesystem `filesystem`; process and git run programs, so they need
-   `shell_process` (granted only together with `shells`); filesystem and git name their paths, which must lie in
+   `shell_process` (granted only together with `shells`; since the founder decision of 2026-12-02, Git needs `filesystem` instead, which covers Git reads while every Git change still asks); filesystem and git name their paths, which must lie in
    the lease's roots. The action digest is length-prefixed SHA-256 over the family, workspace, capability,
    operation, target, arguments, the paths and the time (`orcel-full-control-action/1`); desktop input keeps
    slice 2's `orcel-desktop-lease-action/2`. The worker operation that runs is parsed from the request's own

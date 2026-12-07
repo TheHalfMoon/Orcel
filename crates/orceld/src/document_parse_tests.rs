@@ -7,10 +7,17 @@ use orcel_approval::test_support::FixedApprovalBroker;
 use orcel_approval::{ApprovalDecision, ApprovalError, ApprovedToken};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// A fresh directory per call. The clock alone is not unique: tests run in
+/// parallel, and two calls in the same clock tick shared one directory, so
+/// one test's parser copy overwrote another's mid-read (a sharing violation
+/// on Windows, a pin mismatch on macOS). A per-process sequence number
+/// keeps every name apart.
 fn temp_dir(label: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "orceld-wi05-{label}-{}-{}",
+        "orceld-wi05-{label}-{}-{}-{}",
         std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

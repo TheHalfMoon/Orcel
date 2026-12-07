@@ -21,6 +21,12 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 
+# MAC-M2-01: getentropy for the macOS Full User authority key, and
+# O_NOFOLLOW for the store's lock file on Unix. libc is already in the lock
+# file (orcel-platform, orcel-lifecycle).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = [
   "Win32_Foundation",
