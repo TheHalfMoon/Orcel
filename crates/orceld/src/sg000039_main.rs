@@ -33,6 +33,9 @@ mod app_api;
 // WP1-03: the audit chain's anchor holder, its sharing with the browser
 // broker's receipts, and `orceld audit-verify`.
 mod audit_chain;
+// `orceld audit-verify`'s report of the plain log's DISPATCHED_UNRECORDED
+// lines.
+mod audit_unrecorded;
 mod authority_link;
 #[cfg(test)]
 mod bm02_tier_b_tests;

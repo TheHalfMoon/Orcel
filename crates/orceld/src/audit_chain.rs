@@ -6,7 +6,8 @@
 //! anchor holder, shares it with the browser broker's intents and receipts
 //! (SG-000135 OB-05), and serves `orceld audit-verify`, which with
 //! `--receipts` also verifies every browser receipt, its intent and its
-//! evidence files (`browser_receipts.rs`).
+//! evidence files (`browser_receipts.rs`), and in every run reports the
+//! plain log's `DISPATCHED_UNRECORDED` lines (`audit_unrecorded.rs`).
 //!
 //! Anchors: every 32 events the chain asks [`ServiceAnchorer`], which asks
 //! the installed authority service (SG-000132) to hold `(log, file id, seq,
@@ -115,10 +116,11 @@ fn outcome(answer: Result<serde_json::Value, orcel_authority::AuthorityError>) -
     }
 }
 
-/// The chain `orceld audit-verify` reads by default: beside the audit log.
-fn default_chain() -> Result<PathBuf, String> {
+/// The chain `orceld audit-verify` reads by default, and the plain audit
+/// log it sits beside.
+fn default_logs() -> Result<(PathBuf, PathBuf), String> {
     orcel_audit::default_audit_path()
-        .map(|plain| orcel_audit::chain_path_for(&plain))
+        .map(|plain| (orcel_audit::chain_path_for(&plain), plain))
         .map_err(|error| format!("resolve the audit log: {error}"))
 }
 
@@ -131,10 +133,16 @@ pub(crate) const EXIT_MISSING: i32 = 5;
 pub(crate) const EXIT_RECOVERED: i32 = 6;
 pub(crate) const EXIT_TRUNCATED: i32 = 7;
 pub(crate) const EXIT_RESET_BY_OWNER: i32 = 8;
+// 9 and 10 are the receipt verifier's (`browser_receipts.rs`); 11, for
+// `DISPATCHED_UNRECORDED` lines in the plain log, is `audit_unrecorded.rs`'s.
 
 /// What `orceld audit-verify` was asked to check besides the chain.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct ReceiptOptions {
+    /// `--log <path>`: the plain audit log whose `DISPATCHED_UNRECORDED`
+    /// lines are reported (default: orceld's own with the default chain,
+    /// else the one beside `--chain`).
+    pub log: Option<PathBuf>,
     /// `--receipts`: every browser intent, receipt and evidence file.
     pub receipts: bool,
     /// `--receipt <sha256>`: also whether this receipt is in the chain.
@@ -144,7 +152,8 @@ pub(crate) struct ReceiptOptions {
 }
 
 /// The arguments after the command: `--chain <path>`, and for
-/// `audit-verify` the receipt options. `None` for anything else.
+/// `audit-verify` `--log <path>` and the receipt options. `None` for
+/// anything else.
 fn parse_args(command: &str, rest: &[String]) -> Option<(Option<PathBuf>, ReceiptOptions)> {
     let mut chain = None;
     let mut options = ReceiptOptions::default();
@@ -152,6 +161,9 @@ fn parse_args(command: &str, rest: &[String]) -> Option<(Option<PathBuf>, Receip
     while let Some(flag) = rest.next() {
         match flag.as_str() {
             "--chain" if chain.is_none() => chain = Some(PathBuf::from(rest.next()?)),
+            "--log" if command == "audit-verify" && options.log.is_none() => {
+                options.log = Some(PathBuf::from(rest.next()?));
+            }
             "--receipts" if command == "audit-verify" && !options.receipts => {
                 options.receipts = true;
             }
@@ -184,10 +196,12 @@ fn default_evidence() -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
-/// `orceld audit-verify [--chain <path>] [--receipts] [--receipt <sha256>]
-/// [--evidence <dir>]` verifies the chain (and, asked, every browser
-/// receipt, its intent and its evidence files) and prints the report as
-/// JSON; `orceld audit-move-aside [--chain <path>]` keeps a chain that does
+/// `orceld audit-verify [--chain <path>] [--log <path>] [--receipts]
+/// [--receipt <sha256>] [--evidence <dir>]` verifies the chain (and, asked,
+/// every browser receipt, its intent and its evidence files), reports the
+/// plain log's `DISPATCHED_UNRECORDED` lines under `plain_log`, and prints
+/// the report as JSON (with a one-line notice on stderr when there are
+/// such lines); `orceld audit-move-aside [--chain <path>]` keeps a chain that does
 /// not verify and opens a new file linked to its last verifiable record
 /// (the operator's recovery when every dispatch is refused). `None` when
 /// `args` is neither command.
@@ -197,17 +211,29 @@ pub(crate) fn run_cli(args: &[String]) -> Option<i32> {
         return None;
     }
     let usage = if command == "audit-verify" {
-        "usage: orceld audit-verify [--chain <path>] [--receipts] [--receipt <sha256>] [--evidence <dir>]"
+        "usage: orceld audit-verify [--chain <path>] [--log <path>] [--receipts] [--receipt <sha256>] [--evidence <dir>]"
     } else {
         "usage: orceld audit-move-aside [--chain <path>]"
     };
     let parsed = parse_args(command, args.get(1..).unwrap_or_default())
         .ok_or_else(|| usage.to_owned())
-        .and_then(|(chain, options)| {
-            chain
-                .map(Ok)
-                .unwrap_or_else(default_chain)
-                .map(|path| (path, options))
+        .and_then(|(chain, mut options)| {
+            let path = match chain {
+                Some(chain) => {
+                    if options.log.is_none() {
+                        options.log = crate::audit_unrecorded::plain_beside(&chain);
+                    }
+                    chain
+                }
+                None => {
+                    let (chain, plain) = default_logs()?;
+                    if options.log.is_none() {
+                        options.log = Some(plain);
+                    }
+                    chain
+                }
+            };
+            Ok((path, options))
         });
     let (path, options) = match parsed {
         Ok(parsed) => parsed,
@@ -217,21 +243,24 @@ pub(crate) fn run_cli(args: &[String]) -> Option<i32> {
         }
     };
     let result = if command == "audit-verify" {
-        verify_with_held(&path, ServiceAnchorer.held(orcel_audit::ORCELD_LOG)).and_then(
-            |(text, code)| {
+        verify_with_held(&path, ServiceAnchorer.held(orcel_audit::ORCELD_LOG))
+            .and_then(|(text, code)| {
                 if !options.receipts {
                     return Ok((text, code));
                 }
                 let evidence = options.evidence.clone().or_else(default_evidence);
                 with_receipts(&path, text, code, evidence, options.receipt.as_deref())
-            },
-        )
+            })
+            .and_then(|(text, code)| with_plain_log(text, code, options.log.as_deref()))
     } else {
-        move_aside(&path)
+        move_aside(&path).map(|(text, code)| (text, code, None))
     };
     Some(match result {
-        Ok((text, code)) => {
+        Ok((text, code, notice)) => {
             println!("{text}");
+            if let Some(notice) = notice {
+                eprintln!("orceld {command}: {notice}");
+            }
             code
         }
         Err(message) => {
@@ -281,6 +310,35 @@ pub(crate) fn with_receipts(
     let text = serde_json::to_string_pretty(&value)
         .map_err(|error| format!("encode the report: {error}"))?;
     Ok((text, code))
+}
+
+/// The report `text` with the plain log's `DISPATCHED_UNRECORDED` lines
+/// under `plain_log` (`audit_unrecorded.rs`), the exit code, and a notice
+/// for stderr when there are such lines. They are their own finding, never a
+/// break in the chain: the code becomes
+/// [`crate::audit_unrecorded::EXIT_DISPATCHED_UNRECORDED`] (11) only when it
+/// was [`EXIT_INTACT`]; every other code (3 to 10) wins, as it says more.
+/// A plain log that is missing, not named or unreadable is reported under
+/// `plain_log.status` and leaves the code as it was.
+pub(crate) fn with_plain_log(
+    text: String,
+    code: i32,
+    plain: Option<&std::path::Path>,
+) -> Result<(String, i32, Option<String>), String> {
+    let report = crate::audit_unrecorded::scan(plain);
+    let mut value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| format!("decode the report: {error}"))?;
+    let notice = crate::audit_unrecorded::notice(&report);
+    let code = match code {
+        EXIT_INTACT if report.unrecorded > 0 => crate::audit_unrecorded::EXIT_DISPATCHED_UNRECORDED,
+        other => other,
+    };
+    if let serde_json::Value::Object(map) = &mut value {
+        map.insert("plain_log".into(), report.value);
+    }
+    let text = serde_json::to_string_pretty(&value)
+        .map_err(|error| format!("encode the report: {error}"))?;
+    Ok((text, code, notice))
 }
 
 /// Moves the chain at `path` aside and opens the linked file.
@@ -684,6 +742,123 @@ mod tests {
         assert!(response.error.is_none(), "{:?}", response.error);
         let plain_text = std::fs::read_to_string(&plain).map_err(|e| e.to_string())?;
         assert!(plain_text.contains("DISPATCHED_UNRECORDED"), "{plain_text}");
+        // `audit-verify` lists it beside the chain's verdict; a broken
+        // chain keeps its own exit code.
+        let (text, code) = verify(&chain)?;
+        let (text, code, notice) = with_plain_log(text, code, Some(&plain))?;
+        assert_eq!(code, EXIT_BROKEN, "{text}");
+        assert!(notice.is_some());
+        let report: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        assert_eq!(report["verdict"], "broken");
+        assert_eq!(report["plain_log"]["dispatched_unrecorded"], 1);
+        assert_eq!(report["plain_log"]["entries"][0]["request_id"], "r-2");
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Follow-up of the take-away review: `audit-verify` reports the plain
+    /// log's `DISPATCHED_UNRECORDED` lines as their own finding. With the
+    /// chain intact the exit code is 11, not 0, and the verdict stays
+    /// `intact`; with none, or no plain log, it is 0.
+    #[test]
+    fn audit_chain_verify_reports_unrecorded_dispatches() -> Result<(), String> {
+        let dir = sandbox("verify-unrecorded")?;
+        let plain = dir.join("audit.jsonl");
+        let logger = AuditLogger::new(&plain).map_err(|e| e.to_string())?;
+        logger
+            .record(&request(1), "p1", "SUCCESS")
+            .map_err(|e| e.to_string())?;
+        let chain = logger.chain().path().to_path_buf();
+        let args = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let chain_arg = chain.display().to_string();
+        assert_eq!(
+            run_cli(&args(&["audit-verify", "--chain", &chain_arg])),
+            Some(EXIT_INTACT)
+        );
+        let (text, code) = verify(&chain)?;
+        let (text, code, notice) = with_plain_log(text, code, Some(&plain))?;
+        assert_eq!(code, EXIT_INTACT, "{text}");
+        assert_eq!(notice, None);
+        let report: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        assert_eq!(report["plain_log"]["status"], "checked");
+        assert_eq!(report["plain_log"]["dispatched_unrecorded"], 0);
+
+        let revoke = |n: u64| RequestEnvelope {
+            capability: "workspace.trust.revoke".into(),
+            operation: "revoke".into(),
+            ..request(n)
+        };
+        for n in 2..5 {
+            logger
+                .record_unrecorded_dispatch(&revoke(n), "p1", None)
+                .map_err(|e| e.to_string())?;
+        }
+        // The plain log is found beside `--chain`, or named with `--log`.
+        assert_eq!(
+            run_cli(&args(&["audit-verify", "--chain", &chain_arg])),
+            Some(crate::audit_unrecorded::EXIT_DISPATCHED_UNRECORDED)
+        );
+        let plain_arg = plain.display().to_string();
+        assert_eq!(
+            run_cli(&args(&[
+                "audit-verify",
+                "--log",
+                &plain_arg,
+                "--chain",
+                &chain_arg
+            ])),
+            Some(crate::audit_unrecorded::EXIT_DISPATCHED_UNRECORDED)
+        );
+        let (text, code) = verify(&chain)?;
+        let (text, code, notice) = with_plain_log(text, code, Some(&plain))?;
+        assert_eq!(
+            code,
+            crate::audit_unrecorded::EXIT_DISPATCHED_UNRECORDED,
+            "{text}"
+        );
+        assert!(notice.is_some_and(|notice| notice.starts_with("3 DISPATCHED_UNRECORDED")));
+        let report: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        assert_eq!(report["verdict"], "intact", "not a break in the chain");
+        assert_eq!(report["plain_log"]["dispatched_unrecorded"], 3);
+        assert_eq!(
+            report["plain_log"]["entries"][0]["capability"],
+            "workspace.trust.revoke"
+        );
+        assert!(!text.contains("SECRET-ARGUMENT"));
+
+        // A plain log that is missing leaves the code as the chain's.
+        let absent = dir.join("absent.jsonl").display().to_string();
+        assert_eq!(
+            run_cli(&args(&[
+                "audit-verify",
+                "--chain",
+                &chain_arg,
+                "--log",
+                &absent
+            ])),
+            Some(EXIT_INTACT)
+        );
+        let (text, code) = verify(&chain)?;
+        let (text, _, _) = with_plain_log(text, code, Some(&dir.join("absent.jsonl")))?;
+        let report: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        assert_eq!(report["plain_log"]["status"], "missing");
+        // `--log` twice, or without a path, is a usage error.
+        assert_eq!(run_cli(&args(&["audit-verify", "--log"])), Some(EXIT_USAGE));
+        assert_eq!(
+            run_cli(&args(&[
+                "audit-verify",
+                "--log",
+                &plain_arg,
+                "--log",
+                &plain_arg
+            ])),
+            Some(EXIT_USAGE)
+        );
+        // `audit-move-aside` takes no `--log`.
+        assert_eq!(
+            run_cli(&args(&["audit-move-aside", "--log", &plain_arg])),
+            Some(EXIT_USAGE)
+        );
         let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }
