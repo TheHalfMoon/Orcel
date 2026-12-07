@@ -2504,15 +2504,37 @@ fn f4_every_task_stop_attempt_is_audited_with_its_caller() {
             &request(method, json!({ "task_id": task })),
         ));
     }
-    let read = || -> Vec<Value> {
+    let read_all = || -> Vec<Value> {
         std::fs::read_to_string(&audit_path)
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
     };
+    // A stop whose dispatch record the chain did not take also leaves a
+    // `DISPATCHED_UNRECORDED` plain line, with the same caller, before its
+    // outcome. (Where the chain refuses the caller's start generation, as
+    // it does a Windows creation time, every attempt leaves one.) The
+    // outcomes are checked here; those lines are checked below.
+    let read = || -> Vec<Value> {
+        read_all()
+            .into_iter()
+            .filter(|record| record["outcome"] != "DISPATCHED_UNRECORDED")
+            .collect()
+    };
     let records = read();
     assert_eq!(records.len(), attempts.len(), "{records:?}");
+    for unrecorded in read_all()
+        .iter()
+        .filter(|record| record["outcome"] == "DISPATCHED_UNRECORDED")
+    {
+        assert_eq!(unrecorded["operation"], "task.stop", "{unrecorded}");
+        assert_eq!(
+            unrecorded["caller"]["pid"],
+            std::process::id(),
+            "{unrecorded}"
+        );
+    }
     let own_exe = std::env::current_exe().unwrap();
     let own_name = own_exe
         .file_name()
@@ -2993,4 +3015,76 @@ fn sg126_task_list_get_and_events_over_the_os_transport() {
     .map(|(a, b, c)| ((*a).into(), (*b).into(), (*c).into()))
     .collect();
     assert_eq!(steps, expected);
+}
+
+/// F4 slice 5 with WP1-03: each `task.stop` attempt reaches the audit chain
+/// twice, its `dispatch` record before the stop runs and its outcome after,
+/// both naming the caller: the pid, and the start generation as a decimal
+/// string (on Windows a process creation time, past canonical JSON's integer
+/// range). The chain verifies.
+#[test]
+fn f4_task_stop_dispatch_and_outcome_reach_the_chain_with_the_caller() {
+    use crate::report_task::{tests as journey, TaskRegistry};
+    use orcel_contracts::event::{AuditEvent, AuditEventKind};
+
+    let scene = journey::Scene::new("app-api-stop-chain");
+    let audit_path = scene.dir.join("audit.jsonl");
+    let tasks = Arc::new(TaskRegistry::new());
+    let task = journey::start_q3(&scene, &tasks)["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let limits = test_limits();
+    let audit = orcel_audit::AuditLogger::new(&audit_path).expect("audit");
+    let chain_path = audit.chain().path().to_path_buf();
+    let shared = Shared::new(
+        facts(),
+        Arc::new(EventLog::new(limits.ring_capacity, new_epoch())),
+        Arc::clone(&tasks),
+        None,
+        limits,
+        "test".into(),
+    )
+    .with_audit(Some(audit));
+    let peer = own_peer();
+    let outcomes = ["SUCCESS", "TARGET_STALE"];
+    for params in [
+        json!({ "task_id": task }),
+        json!({ "task_id": "rpt-0123456789abcdef0123456789abcdef" }),
+    ] {
+        reply_frame(handle_frame(&shared, &peer, &request("task.stop", params)));
+    }
+    let events: Vec<AuditEvent> = std::fs::read_to_string(&chain_path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let stops: Vec<&AuditEvent> = events
+        .iter()
+        .filter(|event| event.operation.as_deref() == Some("task.stop"))
+        .collect();
+    assert_eq!(stops.len(), 2 * outcomes.len(), "{events:?}");
+    let generation = peer.process.generation.to_string();
+    for (pair, outcome) in stops.chunks(2).zip(outcomes) {
+        let (dispatch, done) = (pair[0], pair[1]);
+        assert_eq!(dispatch.kind, AuditEventKind::Dispatch, "{dispatch:?}");
+        assert_eq!(dispatch.detail["phase"], "before_dispatch", "{dispatch:?}");
+        assert_eq!(done.kind, AuditEventKind::Request, "{done:?}");
+        assert_eq!(done.detail["phase"], "outcome", "{done:?}");
+        assert_eq!(done.detail["outcome"], outcome, "{done:?}");
+        for event in pair {
+            assert_eq!(event.capability.as_deref(), Some("app_api"), "{event:?}");
+            assert_eq!(event.caller_pid, Some(std::process::id()), "{event:?}");
+            let caller = &event.detail["caller"];
+            assert_eq!(caller["pid"], std::process::id(), "{event:?}");
+            assert_eq!(caller["start_generation"], generation.as_str(), "{event:?}");
+            assert_eq!(
+                caller["generation_source"], peer.process.source,
+                "{event:?}"
+            );
+        }
+    }
+    let report = orcel_audit::verify_file(&chain_path).expect("verify");
+    assert_eq!(report.verdict, orcel_audit::Verdict::Intact, "{report:?}");
+    assert_eq!(report.events, events.len() as u64, "{report:?}");
 }

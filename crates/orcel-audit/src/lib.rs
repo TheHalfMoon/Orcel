@@ -26,7 +26,7 @@ pub mod verify;
 pub use anchor::{AnchorOutcome, Anchorer, HeldState, LocalMarker};
 pub use chain::{
     chain_path_for, move_aside, open_after_reset, prepare_reset, Appended, ChainError, ChainLink,
-    ChainWriter, EventDraft, MovedAside, ResetOpened, ResetReady,
+    ChainWriter, EventDraft, LockWait, MovedAside, ResetOpened, ResetReady,
 };
 pub use redact::sha256_hex;
 pub use verify::{verify_file, verify_with_anchors, verify_with_holder, Verdict, VerifyReport};
@@ -61,6 +61,8 @@ pub struct AuditLogger {
     /// that overlaps another writer's append can see it half done, so it runs only when there
     /// is reason to; checking every record would also add a read open per request.
     check_tail: Arc<AtomicBool>,
+    /// How long this logger's chain records wait for the chain's lock.
+    wait: LockWait,
 }
 
 /// The longest client-supplied field a record keeps, and the longest target. The client chooses
@@ -177,11 +179,55 @@ impl AuditLogger {
             path,
             chain: Arc::new(chain),
             check_tail: Arc::new(AtomicBool::new(torn)),
+            wait: LockWait::Patient,
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// This logger, for the records of a request that only takes authority
+    /// away (a revoke, a task stop): each record waits for the chain's lock
+    /// at most `LOCK_WAIT` (10 s) in all from when it began, over the two or
+    /// three times one record takes the lock ([`LockWait::Prompt`]), never
+    /// the up to 60 s per record an ordinary dispatch waits behind a line
+    /// that keeps moving. Whether the action still runs when its record is
+    /// not written is the caller's to decide (orceld runs every one).
+    #[must_use]
+    pub fn taking_authority_away(&self) -> Self {
+        self.waiting(LockWait::Prompt)
+    }
+
+    /// This logger, its chain records waiting for the chain's lock as
+    /// `wait` says (per record, over every time it takes the lock).
+    #[must_use]
+    pub fn waiting(&self, wait: LockWait) -> Self {
+        Self {
+            wait,
+            ..self.clone()
+        }
+    }
+
+    /// Notes that `request`, which only takes authority away, ran or runs
+    /// without its dispatch record in the chain: the plain line
+    /// `DISPATCHED_UNRECORDED` first, synced to disk so that it outlives a
+    /// crash, then the same record in the chain, waiting as this logger
+    /// does. An error says what could not be written.
+    pub fn record_unrecorded_dispatch(
+        &self,
+        request: &RequestEnvelope,
+        policy_revision: &str,
+        caller: Option<&AuditCaller>,
+    ) -> io::Result<()> {
+        let event = self.event(request, policy_revision, "DISPATCHED_UNRECORDED", caller);
+        let noted = self.write_plain(&event, true);
+        let chained = self
+            .chain
+            .append_waiting(chain_draft(&event, request, caller, false), self.wait)
+            .map(|_| ())
+            .map_err(io::Error::from);
+        noted.and(chained)
     }
 
     /// The hash chain every record is written to first.
@@ -219,7 +265,7 @@ impl AuditLogger {
     ) -> io::Result<()> {
         let event = self.event(request, policy_revision, "", caller);
         self.chain
-            .append(chain_draft(&event, request, caller, true))
+            .append_waiting(chain_draft(&event, request, caller, true), self.wait)
             .map(|_| ())
             .map_err(io::Error::from)
     }
@@ -284,8 +330,16 @@ impl AuditLogger {
         // The chain first: it is the record that verifies.
         let chained = self
             .chain
-            .append(chain_draft(event, request, caller, false));
+            .append_waiting(chain_draft(event, request, caller, false), self.wait);
+        let written = self.write_plain(event, false);
+        // A record the chain refused is a failed record, even when the plain
+        // line was written.
+        chained.map_err(io::Error::from)?;
+        written
+    }
 
+    /// Writes `event`'s plain line; `durable` syncs it to disk.
+    fn write_plain(&self, event: &AuditEvent<'_>, durable: bool) -> io::Result<()> {
         // One whole line in one write. Several orcelds (one per client session) append to the
         // same log, and an append-mode write lands at the end in one piece; written in parts, as
         // `to_writer` does, two records could interleave.
@@ -297,16 +351,19 @@ impl AuditLogger {
         };
         serde_json::to_writer(&mut line, event)?;
         line.push(b'\n');
-        let written = open_options()
-            .open(&self.path)
-            .and_then(|mut file| file.write_all(&line).and_then(|()| file.flush()));
+        let written = open_options().open(&self.path).and_then(|mut file| {
+            file.write_all(&line).and_then(|()| {
+                if durable {
+                    file.sync_data()
+                } else {
+                    file.flush()
+                }
+            })
+        });
         if written.is_err() {
             // A failed write may have left part of the line.
             self.check_tail.store(true, Ordering::Release);
         }
-        // A record the chain refused is a failed record, even when the plain
-        // line was written.
-        chained.map_err(io::Error::from)?;
         written
     }
 }
@@ -314,6 +371,15 @@ impl AuditLogger {
 /// The chain's event for one plain record: the same fields, with the
 /// target and the caller's executable as labels and digests (spec 4.8).
 /// `dispatching` marks the record written before dispatch.
+///
+/// The caller's start generation is written as a decimal string (the plain
+/// log keeps the number). Canonical JSON takes integers only up to
+/// `2^53 - 1`, and a Windows start generation (a process creation time,
+/// about `1.3e17`) is past that, so as a number it could never be encoded
+/// and the record was refused. The string holds the same exact value for
+/// every platform. Records written before this change hold a JSON number
+/// (only where it was in range: Linux and macOS); both forms verify, since
+/// the digest covers whatever the record holds.
 fn chain_draft(
     event: &AuditEvent<'_>,
     request: &RequestEnvelope,
@@ -331,7 +397,7 @@ fn chain_draft(
         let executable = caller.executable.as_deref();
         serde_json::json!({
             "pid": caller.pid,
-            "start_generation": caller.start_generation,
+            "start_generation": caller.start_generation.to_string(),
             "generation_source": field_text(&caller.generation_source, MAX_FIELD_CHARS),
             "executable_name": executable.ok().and_then(image_name),
             "executable_sha256": executable.ok().map(|path| sha256_hex(path.as_bytes())),

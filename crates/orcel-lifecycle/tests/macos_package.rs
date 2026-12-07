@@ -13,8 +13,9 @@
 //!   self-check` verifies it;
 //! - `orcel mcp stdio` through the installed `bin/orcel` answers
 //!   `initialize`, `tools/list` and a `system_status` call from the installed
-//!   `orceld`, with no Full User runtime session, since macOS has none until
-//!   MAC-M2-01; a Full User tool (`fc_fs_write`) refuses with its typed error
+//!   `orceld`, with no Full User runtime session, since `MacosPlatform` opens
+//!   none until the macOS activation spec (the MAC-M2-01 lease is in the
+//!   library, inert); a Full User tool (`fc_fs_write`) refuses with its typed error
 //!   (`AUTHORITY_UNAVAILABLE`), audited, and writes nothing;
 //! - `orcel doctor`'s install checks pass;
 //! - `orcel update` refuses a build whose `orceld` does not match its

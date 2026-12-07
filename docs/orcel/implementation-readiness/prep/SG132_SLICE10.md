@@ -54,12 +54,13 @@ satisfies all of these is that **a standing approval is issued with its lease, t
 - **Client:** the lease's `principal_id`, which must be a `cl-` client reference (the one `fc_status` reports): "one
   identified client". A free label such as `orcel-owner` is refused.
 - **Task:** the lease's declared task.
-- **Executors:** `shell_process` only in this slice (process runs and Git changes), and only if the lease grants it.
+- **Executors:** `shell_process` only in this slice (process runs and Git changes), and only if the lease grants it. Since the founder decision of 2026-12-02, Git needs `filesystem` instead (Git reads covered without asking), and no standing approval covers a Git change.
   `admin` is refused (`CAPABILITY_DENIED`, "the authority service never elevates"), so is `remote`.
 - **Operations** (an addition to the spec 4.15 struct, needed because one executor carries both a run and the Git
-  changes): some of `run`, `git_add`, `git_unstage`, `git_commit`, `git_branch_create`, the operations that otherwise
-  ask on every call (the 2026-11-19 amendment). Reads and the lease-covered writes never ask, and deletion does not
-  exist; none of them can be named.
+  changes): `run`, the one operation that otherwise asks on every call and may be named. The 2026-11-19 amendment
+  also allowed the four Git changes; since the founder decision of 2026-12-02 the service refuses a standing approval
+  that names one and never lets one cover it (`List` marks one in an older record as never covered), so each Git
+  change asks. Reads and the lease-covered writes never ask, and deletion does not exist; none of them can be named.
 - **Folders** (`roots`): 1 to 8, each inside the lease's roots; every path a covered dispatch names must lie inside
   one of them.
 - **Programs** (`commands`): required with `run` (1 to 8), none without it; absolute `.exe` paths inside the folders,
@@ -175,8 +176,13 @@ approvals usable with nothing shown on screen.
 | Stop, lock, revoke, epoch move | Each ends it and is audited with its reason; another logon session cannot revoke or use it | `standing_stop_lock_revoke_and_epoch_end_it`; `standing_covers_only_its_scope_client_and_task` |
 | A remote caller covered | orceld never names a standing approval for a remote request (and `fc.*` is local-only) | `fc_dispatch_standing_never_covers_a_remote_or_unidentified_caller`; `fc_requests_the_entry_refuses_remote_callers_before_dispatch` |
 | orceld trusts a service answer for another approval | The answer must name the same `standing_id`; a refused standing `Authorize` runs nothing | `fc_dispatch_a_refused_or_unconfirmed_standing_authorize_runs_nothing` |
-| A covered dispatch not audited | Each `Authorize` writes its record with the `standing_id` before answering | `standing_covers_only_its_scope_client_and_task`; `fc_dispatch_standing_covers_a_matching_run_and_commit_without_asking` |
+| A covered dispatch not audited | Each `Authorize` writes its record with the `standing_id` before answering | `standing_covers_only_its_scope_client_and_task`; `fc_dispatch_standing_covers_a_matching_run_but_a_commit_still_asks` |
 | A restart keeps a standing approval in effect | The record persists with its lease; it needs a fresh heartbeat | `standing_survives_a_restart_only_as_its_lease_does_and_needs_the_indicator_again` |
+| A covered run in folders the caller chose, or in the lease's whole roots (salvaged from #847) | The service's `Authorize` answer names the approval's recorded folders; orceld requires them to equal the folders the service listed, and hands only those to the worker; a covered dispatch without them runs nothing | `standing_answer_names_the_recorded_folders`; `fc_dispatch_a_refused_or_unconfirmed_standing_authorize_runs_nothing`; `fc_dispatch_standing_covers_a_run_only_with_its_pinned_contents_and_file` |
+| A standing folder that is not the folder its name showed: a junction or link, moved since the grant, missing, or matched only by a Unicode case fold (salvaged from #847) | The worker keeps only folders whose resolved path is spelled as recorded, inside the lease's roots; paths compare ASCII case only; a hard-linked program never starts | `fc_worker_standing_folders_are_real_folders`; `fc_worker_standing_folder_that_is_a_junction_covers_nothing`; `fc_worker_standing_folder_moved_after_approval_covers_nothing`; `fc_worker_standing_run_never_works_in_a_folder_outside_through_a_junction`; `fc_worker_standing_run_never_starts_a_program_outside_through_a_junction`; `fc_worker_standing_folders_are_not_matched_by_a_case_lookalike` |
+| A standing folder swapped while a covered run starts (salvaged from #847) | The worker holds each standing folder and the working folder open without delete sharing until the run ends, checks each handle's final path, and right before the start checks through each handle that none became a link or junction | `fc_worker_a_held_folder_cannot_be_replaced_and_a_conversion_is_seen` |
+| A covered job keeps running after its standing approval ends (salvaged from #847) | `StandingRevoke` and the approval's own expiry end the jobs of the dispatches it covered, and no other job of its lease; `DispatchActive` of a covered dispatch rechecks the approval and the indicator | `standing_revoke_ends_the_jobs_it_covered`; `standing_expiry_ends_the_jobs_it_covered` |
+| A changed PC clock extends or revives an indicator heartbeat (salvaged from #847) | The heartbeat's age is by a monotonic clock (`GetTickCount64`); one from the future is not live | `standing_dispatch_active_needs_a_live_indicator_by_the_monotonic_clock` |
 
 ## 6. UNVERIFIED (founder run)
 
@@ -184,16 +190,16 @@ All of these wait for WP1-12 (no heartbeat exists, so the installed service refu
 
 - a real `orcel full-control standing grant` through the installed service: the box shows the standing paragraph,
   Hello signs, Event Log 4101 has the `orcel-standing/1` entry beside the lease's;
-- `fc_process_run` and `fc_git_commit` through a real MCP client running without a prompt inside the approval, and
-  asking outside it;
+- `fc_process_run` through a real MCP client running without a prompt inside the approval, and asking outside it;
+  `fc_git_commit` asking every time, inside the approval too;
 - Win+L, Stop and `orcel full-control standing revoke` ending it on the installed service;
 - a pinned program rebuilt or replaced in its folder after the grant asking again through a real client.
 
 ## 7. Residuals
 
 1. **Nothing is in effect until WP1-12.** By design (section 2).
-2. **Arguments are not bound.** A covered run may pass any arguments to a pinned program, and a covered commit or
-   branch any message or name. Pinning narrows a run to exact bytes; nothing narrows its arguments, and a pinned
+2. **Arguments are not bound.** A covered run may pass any arguments to a pinned program (Git changes are never
+   covered, so each commit message and branch name is shown in the dialog). Pinning narrows a run to exact bytes; nothing narrows its arguments, and a pinned
    program that itself reads files (a compiler, a script interpreter) does whatever those files say.
 3. **orceld's claims.** Which path is the program, its pin at `Authorize`, and whether the caller is remote are
    orceld's claims (orceld is the configured trusted image, as for every `Authorize` claim); the service records them
@@ -213,6 +219,10 @@ All of these wait for WP1-12 (no heartbeat exists, so the installed service refu
 9. **An error asks nothing.** When orceld cannot list the standing approvals (`port.standing()` fails, for example
    the service is unreachable), the dispatch is refused rather than falling back to the per-action prompt: the
    service's `Authorize` would refuse anyway, so asking would only cost the person a prompt for nothing.
+10. **Open founder question: `run` under a lease that writes files.** File writes in the lease's folders ask
+    nothing, and a pin is of one file, not of what the program loads or reads beside it. Refusing standing `run`
+    under a lease with the filesystem executor (proposed in #847) would close that, but every lease with roots has
+    the filesystem executor today, so no standing approval could cover anything. Not decided; unchanged here.
 
 ## 8. Tests
 

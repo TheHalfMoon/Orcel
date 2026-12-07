@@ -573,6 +573,15 @@ pub(crate) fn desktop_input_gate(
     )
 }
 
+/// SG-000036: whether an Orcel authority service is installed (an SCM that
+/// cannot be asked counts as installed, fail closed). Bounded execution
+/// resolves its element through the computer host only then, because only the
+/// service route can click.
+pub(crate) fn service_installed() -> bool {
+    use crate::full_control_dispatch::AuthorityPort;
+    ServicePort::installed_service().installed()
+}
+
 /// SG132_SLICE7.md: the SG-000036 bounded execution shape's gate against
 /// the installed service (`full_control_dispatch::bounded_execution_gate`).
 pub(crate) fn bounded_execution_gate(

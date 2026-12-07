@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // Refuses a pull request whose exact diff cannot be reviewed as text. A step of
-// the required "Alibaba OCR Delegation" job (.github/workflows/review-gates.yml)
-// runs it from the base checkout, with the exact head present as Git data only:
-// nothing here is read from or run for the candidate, and it needs no secret.
+// the trusted review gate's checks job (.github/workflows/review-gate.yml, which
+// posts the required "Alibaba OCR Delegation" status) runs it from main's
+// checkout against a checkout of the exact base, with the exact head present as
+// Git data only: nothing here is read from or run for the candidate, and it
+// needs no secret.
 // Until 2026-11-23 the Jev adapter made these refusals
 // (docs/governance/2026-11-23-jev-retirement.md, which also records what still
 // counts as text).

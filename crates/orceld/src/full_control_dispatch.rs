@@ -68,14 +68,19 @@ pub(crate) enum Family {
 }
 
 impl Family {
-    /// The lease executor class the family needs. Process and git run
-    /// programs, so they need the shell/process executor (granted only with
-    /// `shells`); git also names its repository, inside the roots.
+    /// The lease executor class the family needs. A process run needs the
+    /// shell/process executor (granted only with `shells`). Git gets no shell
+    /// authority: it runs only the Git provider's own fixed commands on a
+    /// repository inside the roots, so it needs the filesystem executor, and
+    /// a lease that grants Git grants no program runs. Founder decision of
+    /// 2026-12-02 ("Yes, reads covered"): a files-only lease therefore covers
+    /// Git reads without asking; each Git change still asks in the Windows
+    /// dialog, and no lease covers a remote action.
     pub(crate) fn executor(self) -> ExecutorClass {
         match self {
             Self::DesktopInput => ExecutorClass::DesktopInput,
-            Self::Filesystem => ExecutorClass::Filesystem,
-            Self::Process | Self::Git => ExecutorClass::ShellProcess,
+            Self::Filesystem | Self::Git => ExecutorClass::Filesystem,
+            Self::Process => ExecutorClass::ShellProcess,
         }
     }
 
@@ -126,6 +131,10 @@ pub(crate) struct Grant {
     pub job: Option<JobGrant>,
     /// The lease's roots, which `fc-worker` resolves before acting.
     pub roots: Vec<String>,
+    /// Salvaged from #847: the folders of the standing approval this
+    /// dispatch was admitted under, as the service's answer named them;
+    /// `None` for every other dispatch.
+    pub standing_roots: Option<Vec<String>>,
 }
 
 /// A dispatch Job Object as `Authorize` handed it over: its id (for the
@@ -213,15 +222,16 @@ pub(crate) trait ActionApproval {
 pub(crate) trait WorkerLauncher {
     /// Starts the worker suspended, assigns it with `job.handle` (and closes
     /// that handle on every path), calls `confirm`, and resumes the worker
-    /// only if it succeeds (terminating it otherwise). `pinned`: review of
-    /// #844, the program a standing approval covered the run with; the
-    /// worker refuses to start any other contents or file.
+    /// only if it succeeds (terminating it otherwise). `covered`: present
+    /// when a standing approval covered the run: its folders as the service
+    /// named them, which the worker holds the run to, and the pinned
+    /// program; the worker starts no other contents or file.
     fn run(
         &self,
         job: &JobGrant,
         roots: &[String],
         op: &crate::fc_worker::WorkerOp,
-        pinned: Option<&PinnedProgram>,
+        covered: Option<&crate::fc_worker::CoveredBy>,
         confirm: &dyn Fn() -> Result<(), ProviderError>,
     ) -> Result<Value, ProviderError>;
 }
@@ -291,7 +301,14 @@ pub(crate) fn authorize(
 /// digest and the chosen lease, the per-action approval (`Ok(None)`) or the
 /// standing approval that stands in for it.
 type BeforeAuthorize<'a> =
-    dyn Fn(&str, &LeaseBody) -> Result<Option<StandingClaim>, ProviderError> + 'a;
+    dyn Fn(&str, &LeaseBody) -> Result<Option<StandingUse>, ProviderError> + 'a;
+
+/// The standing approval a dispatch names in place of its own approval, and
+/// that approval's folders as the service listed them.
+struct StandingUse {
+    claim: StandingClaim,
+    roots: Vec<String>,
+}
 
 /// [`authorize`], calling `before` with the action digest and the chosen
 /// lease once a lease covers the action and before the service is asked:
@@ -385,7 +402,12 @@ fn authorize_with(
         origin: None,
         paths: (!action.paths.is_empty()).then(|| action.paths.clone()),
     };
-    let answer = port.authorize(&body.lease_id, executor, claims, standing.as_ref())?;
+    let answer = port.authorize(
+        &body.lease_id,
+        executor,
+        claims,
+        standing.as_ref().map(|standing| &standing.claim),
+    )?;
     // SG132_SLICE5.md: a job handle that came with an answer refused here
     // is left alone (never acknowledged, used or closed): the service
     // closes it in this process after its acknowledgement timeout.
@@ -404,11 +426,16 @@ fn authorize_with(
         ));
     }
     // WP1-14: a dispatch admitted in place of its own approval must be
-    // admitted under exactly the standing approval named.
-    if let Some(claim) = &standing {
-        if answer["standing_id"].as_str() != Some(claim.standing_id.as_str()) {
+    // admitted under exactly the standing approval named. Salvaged from
+    // #847: and in exactly its folders as the service recorded them (an
+    // older service names none, so nothing runs covered under it).
+    if let Some(standing) = &standing {
+        if answer["standing_id"].as_str() != Some(standing.claim.standing_id.as_str())
+            || standing.roots.is_empty()
+            || answer["standing_roots"] != serde_json::json!(standing.roots)
+        {
             return Err(unavailable(
-                "the authority did not confirm the standing approval this dispatch named",
+                "the authority did not confirm the standing approval this dispatch named and its folders",
             ));
         }
     }
@@ -448,6 +475,7 @@ fn authorize_with(
         lease_id: body.lease_id.clone(),
         job,
         roots: roots_of(&body),
+        standing_roots: standing.map(|standing| standing.roots),
     }))
 }
 
@@ -586,9 +614,12 @@ pub(crate) fn run_in_worker_pinned(
                     now_ms,
                 ) {
                     covered_pin.replace(pinned.clone());
-                    return Ok(Some(StandingClaim {
-                        standing_id: covering.id.clone(),
-                        program: pinned,
+                    return Ok(Some(StandingUse {
+                        claim: StandingClaim {
+                            standing_id: covering.id.clone(),
+                            program: pinned,
+                        },
+                        roots: covering.roots.clone(),
                     }));
                 }
             }
@@ -607,8 +638,21 @@ pub(crate) fn run_in_worker_pinned(
         ));
     };
     let confirm = || port.dispatch_active(&grant.authorization_id);
-    let pinned = covered_pin.borrow().clone();
-    let result = launcher.run(job, &grant.roots, &op, pinned.as_ref(), &confirm);
+    // Salvaged from #847: a covered run goes to the worker with the folders
+    // the service's answer named and the pinned program; it never runs
+    // covered in the lease's whole roots.
+    let covered = match (grant.standing_roots.clone(), covered_pin.borrow().clone()) {
+        (Some(roots), Some(program)) => Some(crate::fc_worker::CoveredBy { roots, program }),
+        (None, None) => None,
+        _ => {
+            let refused: Result<Value, ProviderError> = Err(unavailable(
+                "a dispatch a standing approval covered names its folders and its program",
+            ));
+            record_outcome(port, &ticket, &refused);
+            return refused;
+        }
+    };
+    let result = launcher.run(job, &grant.roots, &op, covered.as_ref(), &confirm);
     record_outcome(port, &ticket, &result);
     result
 }
@@ -643,7 +687,9 @@ pub(crate) fn covering_standing<'a>(
     pinned: Option<&PinnedProgram>,
     now_ms: u64,
 ) -> Option<&'a StandingApproval> {
-    if remote || !op.needs_approval() {
+    // Founder decision of 2026-12-02: nothing stands in for the approval of
+    // a Git class; every Git change asks in the Windows dialog.
+    if remote || !op.needs_approval() || op.family() == Family::Git {
         return None;
     }
     let principal = principal_id?;
@@ -715,11 +761,17 @@ pub(crate) fn desktop_gate(
 pub(crate) enum BoundedExecution {
     /// DEPRECATED, unchanged: no service is installed, so the action keeps
     /// its SG-000036 single-use input lease and per-action approval only,
-    /// through the in-process adapter (which actuates nothing today).
+    /// through the in-process adapter, which actuates nothing. (Bounded
+    /// execution now refuses on this route before the prompt, because the
+    /// element is resolved before the approval and only the service route
+    /// resolves through the computer host.) Whether this route should ever
+    /// click is a founder decision, not inferred.
     InProcess,
     /// The service admitted the action under this lease: it runs only in
     /// that lease's computer host, inside the lease's service-made Job
-    /// Object, with the host generation checked on every message.
+    /// Object, with the host generation checked on every message. This is
+    /// the only route that actuates: the click is the approved UIA pattern
+    /// on the approved element, never pointer input.
     Leased(String),
 }
 
@@ -730,14 +782,16 @@ pub(crate) enum BoundedExecution {
 /// service-owned Job Object, never in orceld): [`desktop_gate`] (a service
 /// lease admitting the calling client, the service's audit-first
 /// `Authorize`, the outcome reported), and the action then runs only in the
-/// lease's host. Its own SG-000036 input lease and approval stay (a lease
-/// alone never replaces an approval). Where no service is installed nothing
-/// changes: the deprecated store is not consulted, as it never was for this
-/// shape.
+/// lease's host, where it now actuates (the approved UIA pattern on the
+/// approved element, rechecked at the point by the host). Its own SG-000036
+/// input lease and approval stay (a lease alone never replaces an approval).
+/// Where no service is installed nothing actuates: the deprecated store is
+/// not consulted, as it never was for this shape.
 ///
 /// `resolved` is the server-resolved click the person approved (the
-/// registry's binding: window, handle, coordinates, the SG-000036 input
-/// lease and the approval digest). The request names only a coordinate
+/// registry's binding: window, handle, coordinates, pattern, element control
+/// type, the SG-000036 input lease and the approval digest, which binds the
+/// element's identity). The request names only a coordinate
 /// identity, so the action digest the service records covers `resolved`
 /// too ([`bounded_execution_audit_request`]): the audit names the click,
 /// not only the identity. The digest is computed here; nothing on the wire

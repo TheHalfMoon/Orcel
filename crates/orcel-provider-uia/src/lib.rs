@@ -549,6 +549,181 @@ pub fn is_execute_operation(operation: &str) -> bool {
     operation == EXECUTE_OPERATION_CLICK
 }
 
+/// The UI Automation control pattern a bounded click is carried out with.
+/// A click on a derived coordinate is never sent as synthetic pointer
+/// input: the element under the coordinate is resolved before approval,
+/// the approval names that element and this pattern, and the host performs
+/// exactly this pattern on exactly that element. There is no coordinate
+/// fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivationPattern {
+    Invoke,
+    Toggle,
+    SelectionItem,
+    ExpandCollapse,
+}
+
+/// The order a click's pattern is chosen in: the first one the element
+/// supports. `Value` is deliberately absent: a click never types, and a
+/// text field is set through the element value action instead.
+pub const ACTIVATION_PATTERN_PREFERENCE: [ActivationPattern; 4] = [
+    ActivationPattern::Invoke,
+    ActivationPattern::Toggle,
+    ActivationPattern::SelectionItem,
+    ActivationPattern::ExpandCollapse,
+];
+
+impl ActivationPattern {
+    /// The pattern name a host reports in an element's `patterns`.
+    pub fn pattern_name(self) -> &'static str {
+        match self {
+            Self::Invoke => "Invoke",
+            Self::Toggle => "Toggle",
+            Self::SelectionItem => "SelectionItem",
+            Self::ExpandCollapse => "ExpandCollapse",
+        }
+    }
+
+    /// The computer host `semantic_action` that performs this pattern.
+    pub fn host_action(self) -> &'static str {
+        match self {
+            Self::Invoke => "invoke",
+            Self::Toggle => "toggle",
+            Self::SelectionItem => "select",
+            Self::ExpandCollapse => "expand_collapse",
+        }
+    }
+}
+
+/// Upper bound of a resolved element's runtime id, as the host bounds it.
+pub const MAX_EXECUTE_RUNTIME_ID_BYTES: usize = 512;
+/// Upper bound of a resolved element's name, as observation bounds it.
+pub const MAX_EXECUTE_NAME_CHARS: usize = 1024;
+
+/// A point of one capture frame of a bound window, with that frame's size.
+/// The host maps it to the screen with the origin of the capture that
+/// produced a frame of this size (the DWM frame bounds for a Windows Graphics
+/// Capture frame, the window rectangle for a PrintWindow or GDI frame) and
+/// refuses a size that matches neither, and a scaled display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FramePoint {
+    pub x: u64,
+    pub y: u64,
+    pub frame_width: u32,
+    pub frame_height: u32,
+}
+
+/// A rectangle in the coordinates of a capture frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameRect {
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+}
+
+impl FrameRect {
+    /// Whether `region` (frame coordinates) lies wholly inside this rectangle.
+    pub fn contains_region(&self, region: VisualRegion) -> bool {
+        let (Ok(x), Ok(y), Ok(width), Ok(height)) = (
+            i64::try_from(region.x),
+            i64::try_from(region.y),
+            i64::try_from(region.width),
+            i64::try_from(region.height),
+        ) else {
+            return false;
+        };
+        self.width > 0
+            && self.height > 0
+            && x >= self.x
+            && y >= self.y
+            && x.saturating_add(width) <= self.x.saturating_add(self.width)
+            && y.saturating_add(height) <= self.y.saturating_add(self.height)
+    }
+}
+
+/// The element a point read found, with its bounding rectangle in the
+/// coordinates of the frame the point was given in.
+#[derive(Debug, Clone)]
+pub struct PointElement {
+    pub element: NativeElement,
+    pub bounds: FrameRect,
+}
+
+/// The element a bounded click acts on, resolved from the lease's exact
+/// window and coordinates before the approval and bound into it. At
+/// execution the host must find this same element (same runtime id, same
+/// control type, automation id and name) at the same coordinates inside the
+/// same bound window and process, or the click is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecuteTarget {
+    pub runtime_id: String,
+    pub control_type: String,
+    pub automation_id: String,
+    pub name: String,
+    pub pattern: ActivationPattern,
+}
+
+/// Chooses the control pattern a bounded click on `element` uses, or
+/// refuses. Refused: an element without a stable runtime id, a disabled
+/// element, a password or security field, an oversized identity, and an
+/// element that supports none of [`ACTIVATION_PATTERN_PREFERENCE`]. Never
+/// a fallback to a coordinate click.
+pub fn select_activation_pattern(element: &NativeElement) -> Result<ActivationPattern, UiaError> {
+    if element.runtime_id.is_empty() || element.runtime_id.starts_with("unidentified.") {
+        return Err(UiaError::new(
+            FailureCode::TargetStale,
+            "the element at the coordinates has no stable UI Automation runtime id; it cannot be bound to an approval",
+        ));
+    }
+    if element.runtime_id.len() > MAX_EXECUTE_RUNTIME_ID_BYTES
+        || element.name.chars().count() > MAX_EXECUTE_NAME_CHARS
+        || element.automation_id.chars().count() > MAX_EXECUTE_NAME_CHARS
+        || element.control_type.chars().count() > MAX_EXECUTE_NAME_CHARS
+    {
+        return Err(UiaError::new(
+            FailureCode::OutputLimit,
+            "the element at the coordinates has an identity beyond the bounded size",
+        ));
+    }
+    if element.value_is_password
+        || is_password_field(&element.control_type, &element.automation_id, &element.name)
+    {
+        return Err(UiaError::new(
+            FailureCode::CapabilityDenied,
+            "bounded execution never acts on a password or security field",
+        ));
+    }
+    if !element.enabled {
+        return Err(UiaError::new(
+            FailureCode::CapabilityDenied,
+            "the element at the coordinates is disabled",
+        ));
+    }
+    if let Some(pattern) = ACTIVATION_PATTERN_PREFERENCE
+        .iter()
+        .copied()
+        .find(|pattern| {
+            element
+                .patterns
+                .iter()
+                .any(|name| name == pattern.pattern_name())
+        })
+    {
+        return Ok(pattern);
+    }
+    if element.patterns.iter().any(|name| name == "Value") {
+        return Err(UiaError::new(
+            FailureCode::CapabilityDenied,
+            "the element at the coordinates is a text field (ValuePattern only); a click never types into it and is not sent as pointer input; set its value with the element value action",
+        ));
+    }
+    Err(UiaError::new(
+        FailureCode::CapabilityDenied,
+        "the element at the coordinates supports no Invoke, Toggle, SelectionItem or ExpandCollapse pattern; bounded execution never falls back to a coordinate click",
+    ))
+}
+
 /// Lifetime of one explicit input lease in milliseconds. Leases expire
 /// quickly so an unconsumed lease cannot become a standing input
 /// session; expired leases fail closed.
@@ -1139,19 +1314,41 @@ pub trait UiaAdapter {
             "window-scoped screenshot capture requires an interactive session broker and is unavailable in this context",
         ))
     }
-    /// Perform one bounded click confined to the exact owning window at
-    /// the given frame-relative coordinates. The registry revalidates
-    /// every binding and consumes an explicit single-use input lease
-    /// before calling this method, so adapters must actuate the bound
-    /// window only and must never widen to other windows, monitors, or
-    /// the desktop, and must never synthesize keyboard, drag, or raw
-    /// input. The default implementation fails closed as unavailable,
-    /// which the native adapter uses until an interactive session broker
-    /// exists.
-    fn execute_click(&self, _hwnd: u64, _x: u64, _y: u64) -> Result<(), UiaError> {
+    /// Read only: the one UI Automation element at the given point of a
+    /// capture frame of the exact bound window, without children, with its
+    /// bounding rectangle in that frame's coordinates. Adapters must map the
+    /// point with the origin of the capture that produced the frame, report
+    /// only an element that belongs to that window and its process and whose
+    /// rectangle contains the point, and refuse otherwise (an overlapping
+    /// window, an unknown capture origin, a scaled display). The default
+    /// implementation fails closed as unavailable.
+    fn element_at_point(&self, _hwnd: u64, _point: FramePoint) -> Result<PointElement, UiaError> {
         Err(UiaError::new(
             FailureCode::ProviderUnavailable,
-            "bounded input execution requires an interactive session broker and is unavailable in this context",
+            "resolving the element at a coordinate requires the Windows computer host and is unavailable in this context",
+        ))
+    }
+    /// Perform one bounded click confined to the exact owning window at
+    /// the given frame point (mapped as for `element_at_point`), as the
+    /// approved UI
+    /// Automation pattern on the approved element (`target`). The registry
+    /// revalidates every binding and consumes an explicit single-use input
+    /// lease before calling this method. Adapters must check, immediately
+    /// before acting, that the element at the coordinates inside the bound
+    /// window and process is still `target` (same runtime id and identity),
+    /// must perform exactly `target.pattern`, and must refuse otherwise.
+    /// They must never send synthetic pointer, keyboard, drag, or raw input
+    /// and never fall back to a coordinate click. The default
+    /// implementation fails closed as unavailable.
+    fn execute_click(
+        &self,
+        _hwnd: u64,
+        _point: FramePoint,
+        _target: &ExecuteTarget,
+    ) -> Result<(), UiaError> {
+        Err(UiaError::new(
+            FailureCode::ProviderUnavailable,
+            "bounded input execution requires the Windows computer host and is unavailable in this context",
         ))
     }
 }
@@ -1423,6 +1620,11 @@ struct LeaseRecord {
     consumed: bool,
     workspace_id: String,
     policy_revision: String,
+    /// The element the click acts on, resolved once from the lease's
+    /// window and coordinates before the approval
+    /// ([`UiaRegistry::resolve_input_target`]). A lease without one never
+    /// executes.
+    target: Option<ExecuteTarget>,
 }
 
 /// Server-side typed identity registry. Identities are allocated here and
@@ -4392,6 +4594,7 @@ impl UiaRegistry {
                 consumed: false,
                 workspace_id: workspace_id.to_owned(),
                 policy_revision: policy_revision.to_owned(),
+                target: None,
             },
         );
         Ok(ExecuteBinding {
@@ -4415,28 +4618,26 @@ impl UiaRegistry {
         })
     }
 
-    /// Execute one bounded click under an explicit single-use input lease
-    /// after immediate pre-execution revalidation of the entire identity
-    /// chain. Any drift fails closed without silent retargeting and
-    /// without fallback to keyboard, drag, clipboard, network, or
-    /// elevation. Replayed, expired, revoked, epoch-drifted, and foreign
-    /// leases fail closed. A human-interruption report after the grant
-    /// increments the registry epoch, so the lease fails closed here and
-    /// a retry needs a fresh lease and fresh approval; interrupted actions
-    /// are never replayed and queued continuations never run. Adapter
-    /// failure does not consume the lease, but the approval is already
-    /// one-shot consumed by dispatch, so a retry requires fresh approval.
-    /// On success the lease is consumed exactly once and the evidence
-    /// carries only identities, generations, coordinates, operation,
-    /// lease, and approval record material.
-    pub fn execute_input(
+    /// Resolve, once, the element a granted lease's click acts on: the
+    /// element at the lease's exact frame point inside its exact bound
+    /// window (read only, through the adapter, which maps the point with the
+    /// capture's origin), whose bounding rectangle must hold the whole
+    /// proposed region, and the control pattern the click is carried out with
+    /// ([`select_activation_pattern`]). The whole identity chain is
+    /// revalidated first, as at execution. The resolved target is stored on
+    /// the lease and returned so dispatch binds it into the approval digest
+    /// and names it in the prompt. A lease resolves at most once; an
+    /// element without an activation pattern (a text field, a static label,
+    /// an empty area) is refused here, before any approval is asked for, and
+    /// never becomes a coordinate click.
+    pub fn resolve_input_target(
         &mut self,
         adapter: &impl UiaAdapter,
         lease_id: &str,
         workspace_id: &str,
         policy_revision: &str,
         now_ms: u64,
-    ) -> Result<Value, UiaError> {
+    ) -> Result<ExecuteTarget, UiaError> {
         if !is_well_formed_lease_id(lease_id) {
             return Err(UiaError::new(
                 FailureCode::InvalidRequest,
@@ -4444,6 +4645,90 @@ impl UiaRegistry {
             ));
         }
         self.sweep_expired_leases(now_ms);
+        let snapshot = self.require_live_lease(lease_id, workspace_id, policy_revision, now_ms)?;
+        if snapshot.target.is_some() {
+            return Err(UiaError::new(
+                FailureCode::CapabilityDenied,
+                "input lease element is already resolved; a lease names exactly one element",
+            ));
+        }
+        let point = self.lease_frame_point(&snapshot)?;
+        let region = self.lease_region(&snapshot)?;
+        let found = adapter
+            .element_at_point(snapshot.hwnd, point)
+            .map_err(|error| {
+                UiaError::new(
+                    error.code,
+                    format!("bounded input target resolution failed: {}", error.message),
+                )
+            })?;
+        // The whole proposed region, not only its centre, must be on the
+        // element: a proposal that straddles two elements, or a point that
+        // landed on a neighbour, never binds an element.
+        if !found.bounds.contains_region(region) {
+            return Err(UiaError::new(
+                FailureCode::TargetStale,
+                "the proposed region is not wholly inside the element at its centre; propose a region on one element",
+            ));
+        }
+        let element = found.element;
+        let pattern = select_activation_pattern(&element)?;
+        let target = ExecuteTarget {
+            runtime_id: element.runtime_id,
+            control_type: element.control_type,
+            automation_id: element.automation_id,
+            name: element.name,
+            pattern,
+        };
+        if let Some(stored) = self.leases.get_mut(lease_id) {
+            stored.target = Some(target.clone());
+        }
+        Ok(target)
+    }
+
+    /// The lease's point with the size of the frame it was derived on.
+    fn lease_frame_point(&self, lease: &LeaseRecord) -> Result<FramePoint, UiaError> {
+        let frame = self.frames.get(&lease.frame_id).ok_or_else(|| {
+            UiaError::new(
+                FailureCode::TargetStale,
+                "input lease lost its owning frame",
+            )
+        })?;
+        Ok(FramePoint {
+            x: lease.x,
+            y: lease.y,
+            frame_width: frame.width,
+            frame_height: frame.height,
+        })
+    }
+
+    /// The proposed region the lease's point was derived from.
+    fn lease_region(&self, lease: &LeaseRecord) -> Result<VisualRegion, UiaError> {
+        let proposal = self.proposals.get(&lease.proposal_id).ok_or_else(|| {
+            UiaError::new(
+                FailureCode::TargetStale,
+                "input lease lost its owning proposal",
+            )
+        })?;
+        Ok(VisualRegion {
+            x: proposal.region_x,
+            y: proposal.region_y,
+            width: proposal.region_width,
+            height: proposal.region_height,
+        })
+    }
+
+    /// Revalidates one live lease and its entire identity chain (lease,
+    /// coordinate, proposal, frame, window, process, workspace, policy,
+    /// interruption epoch, protected surface) and returns a snapshot of
+    /// it. Any drift fails closed without retargeting.
+    fn require_live_lease(
+        &self,
+        lease_id: &str,
+        workspace_id: &str,
+        policy_revision: &str,
+        now_ms: u64,
+    ) -> Result<LeaseRecord, UiaError> {
         let lease = self.leases.get(lease_id).ok_or_else(|| {
             UiaError::new(
                 FailureCode::TargetStale,
@@ -4561,8 +4846,60 @@ impl UiaRegistry {
                 "input lease target process was issued under another policy revision",
             ));
         }
+        Ok(snapshot)
+    }
+
+    /// Execute one bounded click under an explicit single-use input lease
+    /// after immediate pre-execution revalidation of the entire identity
+    /// chain. Any drift fails closed without silent retargeting and
+    /// without fallback to keyboard, drag, clipboard, network, or
+    /// elevation. Replayed, expired, revoked, epoch-drifted, and foreign
+    /// leases fail closed. A human-interruption report after the grant
+    /// increments the registry epoch, so the lease fails closed here and
+    /// a retry needs a fresh lease and fresh approval; interrupted actions
+    /// are never replayed and queued continuations never run. A lease whose
+    /// element was never resolved ([`Self::resolve_input_target`]) fails
+    /// closed: a bare coordinate is never clicked. The adapter performs the
+    /// approved pattern on the approved element and checks, right before
+    /// acting, that the element at the coordinates is still that element.
+    /// Adapter failure does not consume the lease, but the approval is
+    /// already one-shot consumed by dispatch, so a retry requires fresh
+    /// approval. On success the lease is consumed exactly once and the
+    /// evidence carries only identities, generations, coordinates,
+    /// operation, the pattern and control type used, lease, and approval
+    /// record material.
+    pub fn execute_input(
+        &mut self,
+        adapter: &impl UiaAdapter,
+        lease_id: &str,
+        workspace_id: &str,
+        policy_revision: &str,
+        now_ms: u64,
+    ) -> Result<Value, UiaError> {
+        if !is_well_formed_lease_id(lease_id) {
+            return Err(UiaError::new(
+                FailureCode::InvalidRequest,
+                "input lease identity is malformed",
+            ));
+        }
+        self.sweep_expired_leases(now_ms);
+        let snapshot = self.require_live_lease(lease_id, workspace_id, policy_revision, now_ms)?;
+        let target = snapshot.target.clone().ok_or_else(|| {
+            UiaError::new(
+                FailureCode::CapabilityDenied,
+                "input lease names no resolved element; bounded execution never clicks a bare coordinate",
+            )
+        })?;
+        // HUMAN-PRIORITY HOOK (PR #888, founder confirmation pending): the
+        // 3-second hold after the person's last input is applied by the
+        // computer host first, before every target check it makes (window
+        // binding, runtime-id lookup, point check, identity check), so the
+        // checks see the window as it is after any hold
+        // (`semanticHumanPriorityHold` in apps/orcel-computer-host). It is
+        // a no-op until the founder confirms the rule for semantic actions.
+        let point = self.lease_frame_point(&snapshot)?;
         adapter
-            .execute_click(snapshot.hwnd, snapshot.x, snapshot.y)
+            .execute_click(snapshot.hwnd, point, &target)
             .map_err(|error| {
                 UiaError::new(
                     error.code,
@@ -4590,6 +4927,8 @@ impl UiaRegistry {
             "x": snapshot.x,
             "y": snapshot.y,
             "operation": EXECUTE_OPERATION_CLICK,
+            "pattern": target.pattern.pattern_name(),
+            "element_control_type": target.control_type,
             "workspace_id": workspace_id,
             "policy_revision": policy_revision,
         });
@@ -5252,7 +5591,8 @@ pub struct ExecuteBinding {
 
 /// Compute the exact approval digest for one bounded execution. The
 /// digest binds the derived coordinates, the click-only operation, the
-/// interruption epoch at grant time, and the explicit lease, and dispatch
+/// interruption epoch at grant time, the explicit lease, and the resolved
+/// element and control pattern the click is carried out with, and dispatch
 /// revalidates the same binding set and consumes the lease immediately,
 /// so any material drift, human interruption, or replay invalidates the
 /// approval.
@@ -5260,9 +5600,22 @@ pub fn execute_approval_digest(
     workspace_id: &str,
     policy_revision: &str,
     binding: &ExecuteBinding,
+    target: &ExecuteTarget,
 ) -> String {
+    // The identity is free text (names may contain the separator), so it is
+    // bound as one JSON array, which keeps its fields unambiguous.
+    let element = digest_hex(
+        &json!([
+            target.runtime_id,
+            target.control_type,
+            target.automation_id,
+            target.name
+        ])
+        .to_string(),
+        64,
+    );
     let material = format!(
-        "orcel-bounded-execution-v1|{workspace_id}|{policy_revision}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|execute",
+        "orcel-bounded-execution-v2|{workspace_id}|{policy_revision}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{element}|{}|execute",
         binding.coord_id,
         binding.derivation_generation,
         binding.proposal_id,
@@ -5276,6 +5629,7 @@ pub fn execute_approval_digest(
         binding.y,
         binding.operation,
         binding.lease_id,
+        target.pattern.pattern_name(),
     );
     digest_hex(&material, 64)
 }
