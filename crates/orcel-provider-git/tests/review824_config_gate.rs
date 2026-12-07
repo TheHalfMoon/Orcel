@@ -6,8 +6,8 @@
 //! file or configuration value naming a network share is refused before
 //! Git could open it.
 
-use crate::GitProvider;
 use orcel_contracts::FailureCode;
+use orcel_provider_git::GitProvider;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -57,7 +57,7 @@ fn repository() -> PathBuf {
 fn configure_hooks(repo: &Path, marker: &Path, events: &[&str]) {
     let target = marker.display().to_string().replace('\\', "/");
     for (index, event) in events.iter().enumerate() {
-        let name = format!("hook.evil{index}");
+        let name = format!("hook.sample{index}");
         assert!(git(
             repo,
             &[
@@ -123,9 +123,9 @@ fn review824_config_defined_hooks_refuse_the_repository_before_git_runs() {
     }
     // Without the hook keys, the same repository works.
     let _ = fs::remove_file(&marker);
-    assert!(git(&repo, &["config", "--remove-section", "hook.evil0"]));
-    assert!(git(&repo, &["config", "--remove-section", "hook.evil1"]));
-    assert!(git(&repo, &["config", "--remove-section", "hook.evil2"]));
+    assert!(git(&repo, &["config", "--remove-section", "hook.sample0"]));
+    assert!(git(&repo, &["config", "--remove-section", "hook.sample1"]));
+    assert!(git(&repo, &["config", "--remove-section", "hook.sample2"]));
     provider.diff(".", false).expect("diff without hooks");
     let state = provider.branch_state(".").expect("state");
     provider
@@ -142,7 +142,7 @@ fn review824_hooks_in_the_worktree_config_and_old_section_forms_are_refused() {
     assert!(git(&repo, &["config", "extensions.worktreeConfig", "true"]));
     fs::write(
         repo.join(".git").join("config.worktree"),
-        "[HOOK.evil]\n\tcommand = echo x\n\tevent = post-index-change\n",
+        "[HOOK.sample]\n\tcommand = echo x\n\tevent = post-index-change\n",
     )
     .expect("config.worktree");
     let provider = GitProvider::new(&repo).expect("provider");
@@ -156,15 +156,15 @@ fn review824_hooks_in_the_worktree_config_and_old_section_forms_are_refused() {
 #[test]
 fn review824_command_valued_keys_and_includes_are_refused() {
     for (key, value) in [
-        ("alias.st", "!echo evil"),
-        ("core.sshCommand", "evil"),
+        ("alias.st", "!echo sample"),
+        ("core.sshCommand", "sample"),
         ("core.hooksPath", "myhooks"),
-        ("credential.helper", "evil"),
-        ("diff.x.command", "evil"),
-        ("merge.x.driver", "evil"),
-        ("remote.origin.uploadpack", "evil"),
+        ("credential.helper", "sample"),
+        ("diff.x.command", "sample"),
+        ("merge.x.driver", "sample"),
+        ("remote.origin.uploadpack", "sample"),
         (
-            "url.https://evil.invalid/.insteadOf",
+            "url.https://sample.invalid/.insteadOf",
             "https://example.com/",
         ),
         ("include.path", "../x.cfg"),
@@ -230,7 +230,7 @@ fn review824_submodules_are_refused_and_nested_repositories_never_entered() {
     fs::create_dir_all(&modules).expect("modules");
     fs::write(
         modules.join("config"),
-        "[filter \"evil\"]\n\tclean = evil\n",
+        "[filter \"sample\"]\n\tclean = sample\n",
     )
     .expect("config");
     assert_eq!(
@@ -261,11 +261,11 @@ fn review824_submodules_are_refused_and_nested_repositories_never_entered() {
         &nested,
         &[
             "config",
-            "filter.evil.clean",
+            "filter.sample.clean",
             &format!("sh -c \"echo ran > '{target}'; cat\"")
         ]
     ));
-    fs::write(nested.join(".gitattributes"), "* filter=evil\n").expect("attributes");
+    fs::write(nested.join(".gitattributes"), "* filter=sample\n").expect("attributes");
     fs::write(nested.join("x.txt"), "changed\n").expect("x");
     assert!(git(&repo, &["add", "sm"]));
     let _ = fs::remove_file(&marker);

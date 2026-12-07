@@ -140,8 +140,15 @@ impl LeaseScope {
                 shells,
             } => {
                 let names: Vec<String> = executors.iter().map(|e| executor_name(*e)).collect();
+                // Founder decision of 2026-12-02 ("Yes, reads covered"): the
+                // person sees that files include Git reads in the roots.
+                let git = if executors.contains(&ExecutorClass::Filesystem) {
+                    "; files include Git reads in the roots, every Git change asks"
+                } else {
+                    ""
+                };
                 format!(
-                    "desktop Full User: executors [{}]; roots [{}]; shells {}",
+                    "desktop Full User: executors [{}]; roots [{}]; shells {}{git}",
                     names.join(", "),
                     if roots.is_empty() {
                         "none".to_owned()
@@ -473,8 +480,10 @@ pub fn check_dispatch_path(path: &str) -> Result<(), AuthorityError> {
 }
 
 /// WP1-10: whether `path` is one of `roots` or lies under one, compared
-/// lexically and case-insensitively on whole components (`C:\work` covers
-/// `C:\work\a` and not `C:\workshop`). `path` must pass
+/// lexically on whole components (`C:\work` covers `C:\work\a` and not
+/// `C:\workshop`). Only ASCII letters compare without regard to case
+/// (salvaged from #847): a Unicode case fold matches names NTFS keeps apart
+/// (U+212A, the Kelvin sign, lowercases to `k`). `path` must pass
 /// [`check_dispatch_path`]; the roots passed the grant's own check.
 pub fn path_within_roots(path: &str, roots: &[String]) -> bool {
     if check_dispatch_path(path).is_err() {
@@ -483,7 +492,7 @@ pub fn path_within_roots(path: &str, roots: &[String]) -> bool {
     let normalize = |text: &str| {
         text.replace('/', "\\")
             .trim_end_matches('\\')
-            .to_lowercase()
+            .to_ascii_lowercase()
     };
     let path = normalize(path);
     roots.iter().any(|root| {
@@ -661,6 +670,21 @@ mod tests {
         assert!(!scope.admits(ExecutorClass::ShellProcess));
         assert!(!scope.admits(ExecutorClass::Filesystem));
         assert!(!scope.admits(ExecutorClass::Admin));
+    }
+
+    /// Founder decision of 2026-12-02: the confirmation says a files lease
+    /// includes Git reads, and only when it grants files.
+    #[test]
+    fn the_confirmation_says_files_include_git_reads() {
+        let files = LeaseScope::DesktopFullUser {
+            executors: vec![ExecutorClass::Filesystem],
+            roots: vec![r"C:\work".to_owned()],
+            shells: false,
+        };
+        assert!(files
+            .describe()
+            .ends_with("; files include Git reads in the roots, every Git change asks"));
+        assert!(!LeaseScope::narrow_default().describe().contains("Git"));
     }
 
     #[test]

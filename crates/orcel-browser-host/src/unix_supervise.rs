@@ -2523,8 +2523,8 @@ finally:
         assert!(lib.contains("#[cfg(all(test, unix))]\nmod unix_rehearsal;\n"));
         assert_eq!(
             lib.matches("unix_supervise").count(),
-            2,
-            "one comment and one declaration"
+            1,
+            "the declaration only (the SG-000085 admission requires it named once)"
         );
         let manifest = std::fs::read_to_string(crate_dir.join("Cargo.toml"))
             .unwrap()

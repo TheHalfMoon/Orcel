@@ -140,6 +140,9 @@ mod fs_mutation;
 mod full_control_dispatch;
 #[cfg(test)]
 mod full_control_dispatch_tests;
+// Founder decision of 2026-12-02: Git in separately authorized operation
+// classes; the class gate and the execution evidence in the audit chain.
+mod git_classes;
 mod git_fetch;
 mod git_mutation;
 mod git_push;
@@ -434,6 +437,42 @@ fn advance_epoch_and_stop_browsers(
     Ok(epoch)
 }
 
+/// The emergency revoke's steps after the approval epoch moved: Full User
+/// desktop authority, then the remote-session leases. An emergency stop
+/// never skips a revoke: every step runs even when an earlier one failed
+/// (for example a Full User key that is refused as not private), and all
+/// the failures are reported together.
+fn revoke_every_authority<L>(
+    full_user: impl FnOnce() -> Result<Option<u64>, String>,
+    remote_leases: impl FnOnce() -> Result<L, String>,
+) -> Result<(Option<u64>, L), ProviderError> {
+    let full_user = full_user();
+    let remote_leases = remote_leases();
+    match (full_user, remote_leases) {
+        (Ok(full_user), Ok(remote_leases)) => Ok((full_user, remote_leases)),
+        (full_user, remote_leases) => {
+            let mut failures = Vec::new();
+            if let Err(message) = &full_user {
+                failures.push(format!(
+                    "Full User desktop authority could not be revoked: {message}"
+                ));
+            }
+            if let Err(message) = &remote_leases {
+                failures.push(format!(
+                    "remote-session leases could not be revoked: {message}"
+                ));
+            }
+            Err(ProviderError::new(
+                FailureCode::InternalError,
+                format!(
+                    "emergency revoke advanced the approval epoch and attempted every revoke, but {}",
+                    failures.join("; ")
+                ),
+            ))
+        }
+    }
+}
+
 /// CR-01 `request.completed` event data: the request's shape and outcome,
 /// never its arguments or result.
 fn request_event(response: &ResponseEnvelope, shape: Option<(String, String)>) -> Value {
@@ -464,8 +503,10 @@ fn app_api_capabilities(approval_available: bool) -> Vec<Value> {
     };
     vec![
         json!({ "id": "fs", "state": "available", "reason": null }),
-        match orcel_provider_git::confinement::require() {
-            Ok(()) => json!({ "id": "git", "state": "available", "reason": null }),
+        // Review of #885: Git is available only when the pinned Git program
+        // is found.
+        match orcel_provider_git::git_program() {
+            Ok(_) => json!({ "id": "git", "state": "available", "reason": null }),
             Err(error) => json!({ "id": "git", "state": "unavailable", "reason": error.message }),
         },
         json!({ "id": "clipboard", "state": "available", "reason": null }),
@@ -593,6 +634,14 @@ fn handle_envelope(
     // SG132_SLICE8.md: Full Control requests (`fc.*`) are local only. A
     // remote one is refused here, before any remote-session lease, policy
     // or dispatch step, and no `fc.*` request reaches the Safe dispatcher.
+    // Founder decision of 2026-12-02: a Git request (`git.*`, `fc.git`)
+    // whose class is not offered, or that names no Git operation Orcel
+    // offers, is refused here, before any remote-session lease, policy,
+    // approval or journal step.
+    if let Some(Err(error)) = git_classes::gate(&request) {
+        let _ = audit.record(&request, POLICY_REVISION, "DENIED");
+        return ResponseEnvelope::failure(request.request_id, error.code, error.message);
+    }
     if fc_requests::is_request(&request.capability) {
         return handle_full_control(
             policy,
@@ -602,16 +651,6 @@ fn handle_envelope(
             remote.is_some(),
             profile.as_deref(),
         );
-    }
-    // Founder decision of 2026-11-23: Git is off until it runs confined. A
-    // Git request, local or remote, is refused before any remote-session
-    // lease, policy, approval or journal step (`fc.git` above, by its own
-    // argument check; the provider refuses again for every other path).
-    if request.capability.starts_with("git.") {
-        if let Err(error) = orcel_provider_git::confinement::require() {
-            let _ = audit.record(&request, POLICY_REVISION, "DENIED");
-            return ResponseEnvelope::failure(request.request_id, error.code, error.message);
-        }
     }
     // SG-000108 slice 3c: a live shape the gate admitted (local,
     // `browser_structured`) is authorized in its live form and dispatched to
@@ -1135,7 +1174,9 @@ pub(crate) fn takes_authority_away(request: &RequestEnvelope) -> bool {
 /// record at most 10 s (`AuditLogger::taking_authority_away`). Each bound
 /// is per record, over every attempt it makes to take the lock (an anchor
 /// marker the record makes due included), never behind a long line of
-/// ordinary records. The caller
+/// ordinary records. (On Windows, a step under the lock that waits on
+/// another program's opportunistic lock still gets about 1 s when it begins
+/// near that bound, so a dispatch record can then take about 2 s.) The caller
 /// always gets the real result: a revoke that ran is never reported failed
 /// because a record was not written. What the chain did not take is kept
 /// in the plain log for later: `DISPATCHED_UNRECORDED` when the dispatch
@@ -1226,6 +1267,23 @@ fn finish(
     policy_revision: &str,
     result: Result<Value, ProviderError>,
 ) -> ResponseEnvelope {
+    // Founder decision of 2026-12-02: what a Git request did (its class and
+    // the refs and object ids Git reported) goes to the audit chain before
+    // its outcome record. A success whose evidence cannot be written is
+    // answered as an audit failure.
+    if let Some(Ok(class)) = git_classes::gate(&request) {
+        let written = audit
+            .chain()
+            .append(git_classes::evidence(&request, class, &result));
+        if let (Err(error), Ok(_)) = (&written, &result) {
+            let _ = audit.record(&request, policy_revision, "AUDIT_REFUSED");
+            return ResponseEnvelope::failure(
+                request.request_id,
+                FailureCode::InternalError,
+                format!("audit write of the Git execution evidence failed: {error}"),
+            );
+        }
+    }
     match result {
         Ok(value) => {
             if let Err(error) = audit.record(&request, policy_revision, "SUCCESS") {
@@ -1473,30 +1531,20 @@ fn dispatch_trust(
                 digest.clone(),
             );
             let epoch = advance_epoch_and_stop_browsers(approval, &prompt)?;
-            let full_control_epoch =
-                orcel_policy::full_control_store::revoke_default_if_present().map_err(|error| {
-                    ProviderError::new(
-                        FailureCode::InternalError,
-                        format!(
-                            "emergency revoke advanced the approval epoch but Full User desktop authority could not be revoked: {}",
-                            error.message
-                        ),
-                    )
-                })?;
-            let leases_revoked = orcel_policy::remote_session::default_lease_store_path()
-                .map_err(|error| state_unavailable("remote-session lease store", &error))
-                .and_then(|lease_path| {
-                    remote_lease::revoke_all(&lease_path, orcel_approval::now_ms())
-                })
-            .map_err(|error| {
-                ProviderError::new(
-                    FailureCode::InternalError,
-                    format!(
-                        "emergency revoke advanced the approval epoch but remote-session leases could not be revoked: {}",
-                        error.message
-                    ),
-                )
-            })?;
+            let (full_control_epoch, leases_revoked) = revoke_every_authority(
+                || {
+                    orcel_policy::full_control_store::revoke_default_if_present()
+                        .map_err(|error| error.message)
+                },
+                || {
+                    orcel_policy::remote_session::default_lease_store_path()
+                        .map_err(|error| state_unavailable("remote-session lease store", &error))
+                        .and_then(|lease_path| {
+                            remote_lease::revoke_all(&lease_path, orcel_approval::now_ms())
+                        })
+                        .map_err(|error| error.message)
+                },
+            )?;
             Ok(Some(json!({
                 "workspace_id": request.workspace_id,
                 "revoke_epoch": epoch,
@@ -2331,26 +2379,6 @@ mod tests {
                     .any(|line| line.contains(&noted) && line.contains("DISPATCHED_UNRECORDED")),
                 "{id} is not noted unrecorded: {plain_text}"
             );
-        }
-    }
-
-    /// Founder decision of 2026-11-23: Git is off until it runs confined.
-    #[test]
-    fn app_api_reports_git_unavailable() {
-        for approval_available in [false, true] {
-            let rows = app_api_capabilities(approval_available);
-            let git: Vec<_> = rows.iter().filter(|row| row["id"] == "git").collect();
-            assert_eq!(
-                git,
-                [&json!({
-                    "id": "git",
-                    "state": "unavailable",
-                    "reason": "Git is off until it runs confined",
-                })]
-            );
-            assert!(rows
-                .iter()
-                .any(|row| row["id"] == "fs" && row["state"] == "available"));
         }
     }
 
@@ -3733,6 +3761,59 @@ mod sg000055_envelope_tests {
             .find("revoke_default_if_present")
             .map(|at| arm + at);
         assert!(stop.is_some() && stop < later);
+    }
+
+    /// MAC-M2-01 review: an emergency revoke attempts every revoke. A Full
+    /// User step that fails (a key refused as not private) still lets the
+    /// remote-session leases be revoked, and every failure is reported.
+    #[test]
+    fn emergency_revoke_attempts_every_step_and_reports_every_failure() {
+        let remote_ran = std::cell::Cell::new(false);
+        let error = revoke_every_authority(
+            || Err("full-control authority key is not private".into()),
+            || {
+                remote_ran.set(true);
+                Ok(3usize)
+            },
+        )
+        .unwrap_err();
+        assert!(remote_ran.get(), "the remote leases were skipped");
+        assert_eq!(error.code, FailureCode::InternalError);
+        assert!(error.message.contains("Full User desktop authority could not be revoked: full-control authority key is not private"), "{}", error.message);
+        assert!(!error.message.contains("remote-session leases could not"));
+
+        let error = revoke_every_authority(
+            || Err("key refused".into()),
+            || Err::<usize, _>("lease store unavailable".into()),
+        )
+        .unwrap_err();
+        assert!(error.message.contains("key refused"), "{}", error.message);
+        assert!(
+            error
+                .message
+                .contains("remote-session leases could not be revoked: lease store unavailable"),
+            "{}",
+            error.message
+        );
+
+        let full_ran = std::cell::Cell::new(false);
+        let error = revoke_every_authority(
+            || {
+                full_ran.set(true);
+                Ok(Some(4))
+            },
+            || Err::<usize, _>("lease store unavailable".into()),
+        )
+        .unwrap_err();
+        assert!(full_ran.get());
+        assert!(!error
+            .message
+            .contains("Full User desktop authority could not"));
+
+        assert_eq!(
+            revoke_every_authority(|| Ok(None), || Ok::<_, String>(0usize)).unwrap(),
+            (None, 0)
+        );
     }
 
     /// SG-000135 OB-02: the broker shapes reach the broker only through the

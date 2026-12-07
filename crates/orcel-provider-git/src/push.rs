@@ -1,4 +1,4 @@
-use super::{GitProvider, GitProviderError};
+use super::{GitOperationClass, GitProvider, GitProviderError};
 use orcel_contracts::FailureCode;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -509,21 +509,12 @@ pub fn redact_secret_text(text: &str, secret: Option<&PushSecret>) -> String {
     }
 }
 
-pub fn build_child_env(askpass: Option<&Path>) -> Vec<(String, String)> {
-    let mut env = Vec::new();
-    for name in [
-        "PATH",
-        "Path",
-        "PATHEXT",
-        "SystemRoot",
-        "WINDIR",
-        "TEMP",
-        "TMP",
-    ] {
-        if let Some(value) = std::env::var_os(name) {
-            env.push((name.to_owned(), value.to_string_lossy().into_owned()));
-        }
-    }
+/// The push child's environment besides Orcel's `GIT_*` settings: the
+/// fixed `PATH` and system folders of the pinned Git `program` (never the
+/// caller's), no proxy, and the askpass helper that hands over the
+/// credential.
+pub fn build_child_env(program: &Path, askpass: Option<&Path>) -> Vec<(String, String)> {
+    let mut env = crate::program::env_pairs(program);
     env.push(("NO_PROXY".to_owned(), "*".to_owned()));
     env.push(("no_proxy".to_owned(), "*".to_owned()));
     if let Some(path) = askpass {
@@ -554,7 +545,7 @@ pub fn build_push_argv(
     source_ref: &str,
     dest_ref: &str,
 ) -> Vec<String> {
-    let resolve_value = format!("+{hostname}:{port}:{pinned}");
+    let resolve_value = pinned_resolve(hostname, port, pinned);
     let refspec = format!("{source_ref}:{dest_ref}");
     let cookie_file = push_cookie_file();
     vec![
@@ -612,7 +603,7 @@ pub fn build_ls_remote_argv(
     pinned: &IpAddr,
     dest_ref: &str,
 ) -> Vec<String> {
-    let resolve_value = format!("+{hostname}:{port}:{pinned}");
+    let resolve_value = pinned_resolve(hostname, port, pinned);
     let cookie_file = push_cookie_file();
     vec![
         "-c".to_owned(),
@@ -708,50 +699,6 @@ pub fn assert_no_force_or_delete_semantics(argv: &[String]) -> Result<(), GitPro
         ));
     }
     Ok(())
-}
-
-struct DisabledPushHooksDir(PathBuf);
-
-impl DisabledPushHooksDir {
-    fn create() -> Result<Self, GitProviderError> {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|error| {
-                provider_error(format!("read clock for push hooks isolation: {error}"))
-            })?
-            .as_nanos();
-        for attempt in 0..16u32 {
-            let path = std::env::temp_dir().join(format!(
-                "orcel-git-push-no-hooks-{}-{nonce}-{attempt}",
-                std::process::id()
-            ));
-            match std::fs::create_dir(&path) {
-                Ok(()) => {
-                    let path = std::fs::canonicalize(&path).map_err(|error| {
-                        provider_error(format!(
-                            "canonicalize push disabled hooks directory: {error}"
-                        ))
-                    })?;
-                    return Ok(Self(path));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => {
-                    return Err(provider_error(format!(
-                        "create push disabled hooks directory: {error}"
-                    )))
-                }
-            }
-        }
-        Err(provider_error(
-            "could not allocate a unique push disabled hooks directory",
-        ))
-    }
-}
-
-impl Drop for DisabledPushHooksDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir(&self.0);
-    }
 }
 
 /// Creates `path` exclusively, owner-only from the first instant (mode 0700 on
@@ -910,7 +857,6 @@ pub struct HardenedPushTransport;
 
 impl PushTransport for HardenedPushTransport {
     fn query_remote_ref(&self, query: &RemoteQuery<'_>) -> Result<String, GitProviderError> {
-        crate::confinement::require()?;
         let argv = build_ls_remote_argv(
             query.url,
             query.hostname,
@@ -923,6 +869,7 @@ impl PushTransport for HardenedPushTransport {
             &argv,
             query.credential,
             std::time::Duration::from_secs(60),
+            &pinned_resolve(query.hostname, query.port, query.pinned),
         )
         .map_err(|error| {
             GitProviderError::new(
@@ -934,7 +881,6 @@ impl PushTransport for HardenedPushTransport {
     }
 
     fn send_push(&self, operation: &PushOperation<'_>) -> Result<(), GitProviderError> {
-        crate::confinement::require()?;
         let argv = build_push_argv(
             operation.url,
             operation.hostname,
@@ -944,18 +890,16 @@ impl PushTransport for HardenedPushTransport {
             operation.dest_ref,
         );
         assert_no_force_or_delete_semantics(&argv)?;
-        let hooks = DisabledPushHooksDir::create()?;
-        let mut full = vec![
-            "-c".to_owned(),
-            format!("core.hooksPath={}", hooks.0.to_string_lossy()),
-        ];
-        full.extend(argv);
-        let refs: Vec<&str> = full.iter().map(String::as_str).collect();
+        // The empty hooks folder is named by `neutralizing_args`, for this
+        // command, like every other.
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         run_push_raw(
             operation.repo,
             &refs,
             operation.credential,
             std::time::Duration::from_secs(120),
+            GitOperationClass::Push,
+            &pinned_resolve(operation.hostname, operation.port, operation.pinned),
         )
         .map(|_| ())
         .map_err(|error| {
@@ -1005,51 +949,70 @@ fn parse_ls_remote_ref(output: &str, dest_ref: &str) -> Result<String, GitProvid
     Ok(super::fetch::PRIOR_ABSENT.to_owned())
 }
 
+/// Orcel's own pinned address for the remote host, as the argument lists
+/// name it (`+host:port:address`).
+fn pinned_resolve(hostname: &str, port: u16, pinned: &IpAddr) -> String {
+    format!("+{hostname}:{port}:{pinned}")
+}
+
 fn run_push_network_command(
     repo: &Path,
     argv: &[String],
     credential: &ResolvedCredential,
     timeout: std::time::Duration,
+    resolve: &str,
 ) -> Result<String, GitProviderError> {
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    run_push_raw(repo, &refs, credential, timeout)
+    run_push_raw(
+        repo,
+        &refs,
+        credential,
+        timeout,
+        GitOperationClass::Read,
+        resolve,
+    )
 }
 
+/// `resolve` is Orcel's own pinned address for the remote host, the only
+/// `http.curloptResolve` the gate admits for this command.
 fn run_push_raw(
     repo: &Path,
     args: &[&str],
     credential: &ResolvedCredential,
     timeout: std::time::Duration,
+    class: GitOperationClass,
+    resolve: &str,
 ) -> Result<String, GitProviderError> {
     use std::process::{Command, Stdio};
     use std::thread;
     use std::time::Instant;
 
-    crate::confinement::require()?;
+    let neutral = crate::neutralizing_args(repo)?;
+    let mut full: Vec<&str> = crate::HARDENING_ARGS.to_vec();
+    full.extend(neutral.args.iter().map(String::as_str));
+    full.extend_from_slice(args);
+    // The whole argument list as it starts, and only a command of the class
+    // of the request it serves (the remote query is a read, the push a
+    // push), before any credential is written for it.
+    let bound = crate::Bound {
+        resolve: Some(resolve),
+        ..neutral.bound()
+    };
+    crate::classes::admit_for(&full, class, &bound)?;
+    let program = crate::program::git_program()?;
     let askpass = match credential.secret.as_ref() {
         Some(secret) => Some(ProtectedAskpass::create(secret)?),
         None => None,
     };
-    let neutral = crate::neutralizing_args(repo)?;
-    let mut command = Command::new("git");
+    let mut command = Command::new(program);
     command
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.pager=cat",
-            // Repository config must not make a read run a program.
-            "-c",
-            "log.showSignature=false",
-        ])
-        .args(&neutral.args)
-        .args(args)
+        .args(&full)
         .current_dir(repo)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_clear();
-    for (name, value) in build_child_env(askpass.as_ref().map(|helper| helper.path())) {
+    for (name, value) in build_child_env(program, askpass.as_ref().map(|helper| helper.path())) {
         command.env(name, value);
     }
     command
@@ -1418,15 +1381,27 @@ impl GitProvider {
             ));
         }
         let tracking = push_tracking_ref(&destination.id, &validated_dest);
-        self.run_git(
+        // Review of #885: a compare-and-swap in Orcel's own namespace, from
+        // the value read just before (all zeros: only if it does not exist),
+        // which Git checks under the ref's lock.
+        let tracking_prior = self.push_tracking_prior(&repo, &tracking)?;
+        let tracking_old = if tracking_prior == super::fetch::PRIOR_ABSENT {
+            "0".repeat(resulting.len())
+        } else {
+            tracking_prior
+        };
+        self.run_git_as(
             &repo,
             &[
                 "update-ref",
+                "--no-deref",
                 "-m",
                 "orcel push evidence",
                 &tracking,
                 &resulting,
+                &tracking_old,
             ],
+            GitOperationClass::Push,
         )?;
         let stored = self.push_tracking_prior(&repo, &tracking)?;
         if stored != resulting {
@@ -1871,7 +1846,8 @@ mod tests {
         std::env::set_var("ORCEL_PUSH_TEST_DECOY_SECRET_XYZ", "decoy-secret-value-xyz");
         std::env::set_var("ORCEL_GIT_CREDENTIAL_DECOY_XYZ", "decoy-credential-xyz");
         std::env::set_var("PUSH_TEST_FAKE_TOKEN", "fake-token-abc");
-        let env = build_child_env(None);
+        let program = crate::git_program().expect("Git in a trusted location");
+        let env = build_child_env(program, None);
         let rendered = format!("{env:?}");
         assert!(!rendered.contains("decoy-secret-value-xyz"));
         assert!(!rendered.contains("decoy-credential-xyz"));
@@ -1879,9 +1855,14 @@ mod tests {
         assert!(env
             .iter()
             .any(|(name, value)| name == "NO_PROXY" && value == "*"));
-        assert!(env.iter().any(|(name, _)| name == "PATH" || name == "Path"));
+        // A fixed PATH, never the caller's.
+        let path = std::env::var("PATH").unwrap_or_default();
+        assert!(env
+            .iter()
+            .any(|(name, value)| name == "PATH" && *value != path));
+        assert!(!env.iter().any(|(name, _)| name == "Path"));
         assert!(!env.iter().any(|(name, _)| name == "GIT_ASKPASS"));
-        let with_askpass = build_child_env(Some(Path::new("/tmp/askpass-test")));
+        let with_askpass = build_child_env(program, Some(Path::new("/tmp/askpass-test")));
         assert!(with_askpass.iter().any(|(name, _)| name == "GIT_ASKPASS"));
         let rendered = format!("{with_askpass:?}");
         assert!(!rendered.contains("decoy-secret-value-xyz"));

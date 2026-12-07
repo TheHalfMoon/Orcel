@@ -86,6 +86,8 @@ pub const RUN: Store = store("run", Dir, Payload, Migrate::Leave);
 // Top level: transient.
 pub const CONTAINED_RUNS: Store = store("contained-runs", Dir, Transient, Migrate::Leave);
 pub const DOCUMENT_PARSE: Store = store("document-parse", Dir, Transient, Migrate::Leave);
+/// One empty folder per Git command, named by its `core.hooksPath` and removed after it.
+pub const GIT_HOOKS: Store = store("git-hooks", Dir, Transient, Migrate::Leave);
 /// Left by SG-000012's isolation test on a machine that runs it.
 pub const QUALIFICATION: Store = store("sg-000012-qualification", Dir, Transient, Migrate::Leave);
 /// One record per running client session, for display; each is deleted when its session ends.
@@ -155,6 +157,7 @@ pub const STORES: &[Store] = &[
     RUN,
     CONTAINED_RUNS,
     DOCUMENT_PARSE,
+    GIT_HOOKS,
     QUALIFICATION,
     SESSIONS,
     #[cfg(unix)]
