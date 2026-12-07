@@ -402,21 +402,30 @@ First try to keep the trail:
    moment it runs; nothing else about the file (its audit list, timestamps, object id) is checked. On a
    volume without hard links the old file is locked against writing from before it is copied until it is
    replaced, but its length can still be changed, and a program that mapped it for writing before can still
-   change it; the reset then finds the change and refuses. A program running as you can also make a writer,
-   the reset while it is made ready, the rename that ends it, or the deletes that take its names away
-   again after a failure, wait without limit, by holding an
-   opportunistic lock on the chain or its lock file and never letting it go; stop it to go on. The chain's lock stays held while the Orcel Authority box is
-   open (up to about 7 minutes), so an Orcel client still running waits about 10 seconds and then refuses
-   with busy. Within one orceld, writers line up for the lock in order. One record may take the lock two
-   or three times (a check, the record itself, an anchor when one is due), and its wait bound covers all of
-   them together, from when the record began. An ordinary dispatch's record waits as long as the writers
-   ahead of it keep finishing, up to 60 seconds in all on a slow disk or a long line, and is refused with
-   busy after about 10 seconds in which none finished; the dispatch is then refused. A revoke (a lease, a
-   workspace's trust, the emergency revoke) or a task stop runs whether or not its record could be
-   written. Its dispatch record is still written first whenever the lock is free, but waits about 1
+   change it; the reset then finds the change and refuses. The chain's lock stays held while the Orcel
+   Authority box is open (up to about 7 minutes), so an Orcel client still running waits about 10 seconds
+   and then refuses with busy. Within one orceld, writers line up for the lock in order. One record may
+   take the lock two or three times (a check, the record itself, an anchor when one is due), and its wait
+   bound covers all of them together, from when the record began. An ordinary dispatch's record waits as
+   long as the writers ahead of it keep finishing, up to 60 seconds in all on a slow disk or a long line,
+   and is refused with busy after about 10 seconds in which none finished; the dispatch is then refused. A
+   revoke (a lease, a workspace's trust, the emergency revoke) or a task stop runs whether or not its record
+   could be written. Its dispatch record is still written first whenever the lock is free, but waits about 1
    second at most, however the line moves; its outcome record waits about 10 seconds at most. When the
-   dispatch record could not be written, the plain audit log gets a `DISPATCHED_UNRECORDED` line, synced
-   to disk, and the chain is tried once more for about a second. The lock belongs to the chain's path, so a writer refuses a
+   dispatch record could not be written, the plain audit log gets a `DISPATCHED_UNRECORDED` line, synced to
+   disk, and the chain is tried once more for about a second.
+   A program running as you can also hold an opportunistic lock on the chain or its lock file and never let
+   it go. Opening, renaming or deleting that file then waits for it, but not for long: each step is given up
+   at the same time the record or operation would stop waiting for the chain's lock (above), and a step that
+   starts after that still gets about 1 second. So a record can end about 1 second past its bound: a
+   revoke's dispatch record, about 2 seconds after it began, and its retry about 2 seconds more. A writer
+   that gives up this way has not finished, so the writers behind it get no more time from it. A writer,
+   the reset while it is made ready, and the move aside then give up with busy, having changed nothing (a
+   writer that gives up appended nothing). The reset's last step and giving it up come after the Orcel
+   Authority box closes, and each gets a fresh 10 seconds from then; the rename that ends the reset gives up
+   the same way. When the rename is given up, the names made ready are removed again; one whose delete still
+   waits stays, and the message names it with what to do, as above. Find and stop that program, then run
+   the step again. The lock belongs to the chain's path, so a writer refuses a
    chain file that has a name in another folder (a hard link made outside Orcel, which would have a lock of
    its own): every record is refused until that name is deleted (`fsutil hardlink list` shows the names). A
    writer also refuses the chain's short 8.3 name when it starts. Names beside the chain, such as a kept

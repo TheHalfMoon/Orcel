@@ -208,6 +208,15 @@ impl AuthorityPort for FakePort {
             .authorized
             .push((lease_id.to_owned(), executor, claims));
         let handle = job.as_ref().map(|_| 0x4000 + 4 * u64::from(service.next));
+        // Salvaged from #847: the named approval's folders as the service
+        // recorded them.
+        let standing_roots = standing.and_then(|claim| {
+            service
+                .standing
+                .iter()
+                .find(|approval| approval.id == claim.standing_id)
+                .map(|approval| approval.roots.clone())
+        });
         Ok(service.answer.clone().unwrap_or_else(|| {
             json!({
                 "authorization_id": authorization,
@@ -215,6 +224,7 @@ impl AuthorityPort for FakePort {
                 "job_id": job,
                 "job_handle": handle,
                 "standing_id": standing.map(|claim| claim.standing_id.clone()),
+                "standing_roots": standing_roots,
             })
         }))
     }
@@ -286,6 +296,8 @@ pub(crate) struct FakeLauncher {
     pub(crate) runs: Cell<u32>,
     /// The pinned program each run was handed (review of #844).
     pub(crate) pinned: RefCell<Vec<Option<PinnedProgram>>>,
+    /// The standing folders each run was handed (salvaged from #847).
+    pub(crate) covered_roots: RefCell<Vec<Option<Vec<String>>>>,
 }
 
 impl WorkerLauncher for FakeLauncher {
@@ -294,12 +306,17 @@ impl WorkerLauncher for FakeLauncher {
         job: &JobGrant,
         roots: &[String],
         op: &WorkerOp,
-        pinned: Option<&PinnedProgram>,
+        covered: Option<&crate::fc_worker::CoveredBy>,
         confirm: &dyn Fn() -> Result<(), ProviderError>,
     ) -> Result<Value, ProviderError> {
         assert!(job.handle != 0 && job.id.starts_with("fcj-"));
         let _ = &self.service;
-        self.pinned.borrow_mut().push(pinned.cloned());
+        self.pinned
+            .borrow_mut()
+            .push(covered.map(|covered| covered.program.clone()));
+        self.covered_roots
+            .borrow_mut()
+            .push(covered.map(|covered| covered.roots.clone()));
         confirm()?;
         self.runs.set(self.runs.get() + 1);
         assert_eq!(roots, [r"C:\work".to_owned()]);
@@ -344,6 +361,7 @@ pub(crate) fn launcher(service: &FakePort) -> FakeLauncher {
         fails: None,
         runs: Cell::new(0),
         pinned: RefCell::new(Vec::new()),
+        covered_roots: RefCell::new(Vec::new()),
     }
 }
 
@@ -1582,8 +1600,8 @@ fn fc_dispatch_process_and_git_paths_stay_in_the_roots_and_take_no_free_argument
     // set (fetch, push, config, ...); a run takes no shell, environment or
     // command string: such arguments are not one worker operation.
     for arguments in [
-        json!({"op": "git_status", "repository": r"C:\work\repo", "args": ["-c", "core.sshCommand=evil"]}),
-        json!({"op": "git_fetch", "repository": r"C:\work\repo", "remote": "--upload-pack=evil"}),
+        json!({"op": "git_status", "repository": r"C:\work\repo", "args": ["-c", "core.sshCommand=sample"]}),
+        json!({"op": "git_fetch", "repository": r"C:\work\repo", "remote": "--upload-pack=sample"}),
         json!({"op": "git_push", "repository": r"C:\work\repo"}),
         json!({"op": "git_config", "repository": r"C:\work\repo", "key": "core.hooksPath"}),
         json!({"op": "run", "program": r"C:\work\tool.exe", "args": [], "cwd": r"C:\work", "timeout_ms": 5, "max_output_bytes": 5, "shell": true}),
@@ -1780,7 +1798,14 @@ fn fc_dispatch_standing_covers_a_run_only_with_its_pinned_contents_and_file() {
     )
     .expect("covered");
     assert_eq!(*launched.pinned.borrow(), vec![Some(test_pin(REPO_TOOL))]);
-    // A commit is covered without a program, and the worker gets no pin.
+    // Salvaged from #847: and the approval's folders as the service's answer
+    // named them, never the lease's whole roots.
+    assert_eq!(
+        *launched.covered_roots.borrow(),
+        vec![Some(vec![REPO.to_owned()])]
+    );
+    // A commit is never covered by the standing approval: it asks in the
+    // dialog (approved here), and the worker gets no pin.
     let launched = launcher(&port);
     crate::full_control_dispatch::run_in_worker_pinned(
         &port,
@@ -1792,7 +1817,7 @@ fn fc_dispatch_standing_covers_a_run_only_with_its_pinned_contents_and_file() {
         5,
         &|_| None,
     )
-    .expect("covered commit");
+    .expect("an approved commit");
     assert_eq!(*launched.pinned.borrow(), vec![None]);
 }
 
@@ -1807,7 +1832,7 @@ fn last_named(port: &FakePort) -> Option<StandingClaim> {
 }
 
 #[test]
-fn fc_dispatch_standing_covers_a_matching_run_and_commit_without_asking() {
+fn fc_dispatch_standing_covers_a_matching_run_but_a_commit_still_asks() {
     let port = standing_port(|_| {});
     let approval = FakeApproval::default();
     let client = client();
@@ -1820,22 +1845,24 @@ fn fc_dispatch_standing_covers_a_matching_run_and_commit_without_asking() {
             program: Some(test_pin(REPO_TOOL)),
         })
     );
+    // Founder decision of 2026-12-02: no standing approval covers a Git
+    // change; the commit asks in the dialog and names no standing approval.
+    let asked = approval.asked.borrow().len();
     dispatch_as(&port, &approval, &commit_op(REPO), Some(&client), false, 5)
-        .expect("covered commit");
+        .expect("an approved commit");
+    assert_eq!(approval.asked.borrow().len(), asked + 1, "a commit asks");
     assert_eq!(
         last_named(&port).map(|claim| claim.program),
-        Some(None),
-        "a commit names no program"
+        None,
+        "a commit names no standing approval"
     );
-    assert!(approval.asked.borrow().is_empty(), "nothing was asked");
+    assert_eq!(approval.asked.borrow().len(), 1, "only the commit asked");
     // Each covered dispatch still had its own audit-first Authorize.
     assert_eq!(port.0.borrow().authorized.len(), 2);
-    // fc.status shows the agent what will not ask.
+    // fc.status shows the agent what will not ask: the run, never the
+    // approval's Git operation.
     let status = crate::fc_requests::status(&port, &client, 5).expect("status");
-    assert_eq!(
-        status["standing"][0]["operations"],
-        json!(["run", "git_commit"])
-    );
+    assert_eq!(status["standing"][0]["operations"], json!(["run"]));
     assert_eq!(status["standing"][0]["folders"], json!([REPO]));
 }
 
@@ -2001,14 +2028,16 @@ fn fc_dispatch_standing_never_covers_a_remote_or_unidentified_caller() {
 #[test]
 fn fc_dispatch_a_refused_or_unconfirmed_standing_authorize_runs_nothing() {
     let client = client();
-    // A covered commit (no program to pin).
-    let run = commit_op(REPO);
+    // A covered run (its program pinned). No standing approval covers a Git
+    // change (founder decision of 2026-12-02).
+    let run = run_op(REPO_TOOL, REPO);
+    let pin = |path: &str| Some(test_pin(path));
     // The service refuses (no live indicator, revoked meanwhile, ...).
     let port = standing_port(|_| {});
     port.with(|service| service.refuse_standing = Some(FailureCode::IndicatorUnavailable));
     let approval = FakeApproval::default();
     let launched = launcher(&port);
-    let refused = dispatch_worker(
+    let refused = crate::full_control_dispatch::run_in_worker_pinned(
         &port,
         &launched,
         &approval,
@@ -2016,6 +2045,7 @@ fn fc_dispatch_a_refused_or_unconfirmed_standing_authorize_runs_nothing() {
         Some(&client),
         false,
         5,
+        &pin,
     );
     assert_eq!(code(refused), Some(FailureCode::IndicatorUnavailable));
     assert_eq!(launched.runs.get(), 0);
@@ -2032,7 +2062,7 @@ fn fc_dispatch_a_refused_or_unconfirmed_standing_authorize_runs_nothing() {
         }))
     });
     let launched = launcher(&port);
-    let refused = dispatch_worker(
+    let refused = crate::full_control_dispatch::run_in_worker_pinned(
         &port,
         &launched,
         &approval,
@@ -2040,9 +2070,49 @@ fn fc_dispatch_a_refused_or_unconfirmed_standing_authorize_runs_nothing() {
         Some(&client),
         false,
         5,
+        &pin,
     );
     assert_eq!(code(refused), Some(FailureCode::AuthorityUnavailable));
     assert_eq!(launched.runs.get(), 0);
+    // Salvaged from #847: an answer that confirms the approval but names no
+    // folders (an older service) or other folders than the service listed
+    // for it runs nothing either.
+    let standing_id = format!("sa-{}", "5".repeat(32));
+    for roots in [
+        Value::Null,
+        json!([]),
+        json!([r"C:\work"]),
+        json!([REPO, r"C:\work\other"]),
+    ] {
+        let port = standing_port(|_| {});
+        port.with(|service| {
+            service.answer = Some(json!({
+                "authorization_id": format!("az-{}", "1".repeat(32)),
+                "lease_id": lease('1', full_scope()).lease_id,
+                "job_id": format!("fcj-{}", "1".repeat(32)),
+                "job_handle": 0x4004,
+                "standing_id": standing_id,
+                "standing_roots": roots,
+            }))
+        });
+        let launched = launcher(&port);
+        let refused = crate::full_control_dispatch::run_in_worker_pinned(
+            &port,
+            &launched,
+            &approval,
+            &fc_request(&run),
+            Some(&client),
+            false,
+            5,
+            &pin,
+        );
+        assert_eq!(
+            code(refused),
+            Some(FailureCode::AuthorityUnavailable),
+            "{roots}"
+        );
+        assert_eq!(launched.runs.get(), 0, "{roots}");
+    }
     // An unreachable service lists nothing and refuses.
     let port = standing_port(|_| {});
     port.with(|service| service.unreachable = true);

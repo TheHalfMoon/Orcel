@@ -384,10 +384,14 @@ pub mod code {
     pub const OUTPUT_LIMIT: &str = "output_limit";
     pub const TIMEOUT: &str = "timeout";
     pub const PROVIDER_UNAVAILABLE: &str = "provider_unavailable";
-    /// Execution states of a raw input (spec section 7): human input arrived
-    /// after the bound tick so nothing was sent, and a delivery that may have
-    /// reached the target but whose result is lost.
-    pub const CANCELLED: &str = "cancelled";
+    /// Execution states of a raw input (spec section 7). `user_active`: the
+    /// three-second manual-intervention rule held the input, because the
+    /// person used the keyboard or pointer after the bound tick or within
+    /// three seconds of the first unit, or their activity cannot be read;
+    /// nothing was sent. (This host no longer emits `cancelled` for that.)
+    /// `outcome_unknown`: a delivery that may have reached the target but
+    /// whose result is lost.
+    pub const USER_ACTIVE: &str = "user_active";
     /// The vendored tool cannot deliver without taking the foreground (a GTK,
     /// WebKit or Chromium target with no real pointer backend in the session),
     /// or the target is covered. The host never takes the foreground.

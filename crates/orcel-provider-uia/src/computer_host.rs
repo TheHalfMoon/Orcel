@@ -631,6 +631,16 @@ fn remember_elements(
     }
 }
 
+/// The host codes that are execution states of a raw input or window
+/// action, returned as a `DesktopActionResult` rather than an error:
+/// `cancelled` (the person acted after the bound tick), `outcome_unknown`
+/// (it may have landed; never repeat it) and `user_active` (the three-second
+/// manual-intervention rule held it: the person is using the keyboard or
+/// pointer, and nothing was sent).
+fn is_input_outcome_state(code: &str) -> bool {
+    matches!(code, "cancelled" | "outcome_unknown" | "user_active")
+}
+
 fn map_host_error(error: HostError) -> UiaError {
     UiaError::new(
         map_refusal_code(error.generation, &error.code),
@@ -1901,7 +1911,7 @@ mod platform {
                     "computer host failed without typed error",
                 )
             })?;
-            if matches!(error.code.as_str(), "cancelled" | "outcome_unknown") {
+            if is_input_outcome_state(&error.code) {
                 return Ok(DesktopActionResult {
                     state: error.code,
                     action: operation,
@@ -1942,7 +1952,7 @@ mod platform {
                     "computer host failed without typed error",
                 )
             })?;
-            if matches!(error.code.as_str(), "cancelled" | "outcome_unknown") {
+            if is_input_outcome_state(&error.code) {
                 return Ok(DesktopActionResult {
                     state: error.code,
                     action: format!("window_{}", action.as_host_str()),
@@ -3250,6 +3260,33 @@ mod tests {
             button: "left".into(),
             count: 1,
         }
+    }
+
+    /// The three-second manual-intervention rule: a host that held the input
+    /// because the person is using the computer answers `user_active`, and
+    /// the adapter returns it as a typed execution state, not an error.
+    #[test]
+    fn a_user_active_hold_is_a_typed_state_not_an_error() {
+        let nonce = Arc::new(std::sync::atomic::AtomicU64::new(99));
+        let mut desktop = acting_desktop(nonce);
+        let (adapter, frames) = scripted("linux", move |frame| {
+            if frame["op"] == "input_click" {
+                return Some(native_refusal(frame, "user_active"));
+            }
+            desktop(frame)
+        });
+        let adapter = adapter.unwrap();
+        assert_eq!(adapter.list_processes().unwrap().len(), 1);
+        adapter.authorize_input(11, &click(4, 5)).unwrap();
+        let held = adapter.execute_raw_input(11, &click(4, 5), 7).unwrap();
+        assert_eq!(held.state, "user_active", "{held:?}");
+        assert_eq!(held.action, "input_click");
+        assert!(held.message.is_some());
+        assert_eq!(input_ops(&frames).len(), 1);
+        assert!(is_input_outcome_state("user_active"));
+        assert!(is_input_outcome_state("cancelled"));
+        assert!(is_input_outcome_state("outcome_unknown"));
+        assert!(!is_input_outcome_state("target_stale"));
     }
 
     /// XP-12: a raw input reaches a native host only under an approval armed

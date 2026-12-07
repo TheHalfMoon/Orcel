@@ -4721,6 +4721,263 @@ fn chain_writers_queued_in_this_process_all_append() -> TestResult {
     Ok(())
 }
 
+/// A given-up step becomes `Busy` only when it left nothing behind: one
+/// whose error names a file that stays keeps that text.
+#[test]
+fn chain_a_given_up_step_that_left_a_file_names_it() {
+    use orcel_platform::deadline::given_up;
+    use orcel_platform::swap::{found_changed, left_error};
+    use std::io;
+    let busy = crate::chain::io_error("open the new chain file", given_up(io::Error::other("why")));
+    assert_eq!(busy, ChainError::Busy);
+    let left = given_up(left_error(
+        io::ErrorKind::Other,
+        "the copy x.quarantine-1 stays: it could not be deleted".to_owned(),
+    ));
+    assert!(!found_changed(&left));
+    match crate::chain::io_error("open the new chain file", left) {
+        ChainError::Io(text) => {
+            assert!(text.starts_with("open the new chain file: "), "{text}");
+            assert!(text.contains("x.quarantine-1 stays"), "{text}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let failed = crate::chain::io_error("open the new chain file", io::Error::other("why"));
+    assert_eq!(
+        failed,
+        ChainError::Io("open the new chain file: why".to_owned())
+    );
+}
+
+/// Tests where another program holds an opportunistic lock on the chain or
+/// its lock file and never lets it go (on Windows; `cargo test -p
+/// orcel-audit chain_oplock`). Each operation gives up with `Busy` about
+/// [`LOCK_WAIT`](crate::chain) after it started, and the chain stays as it
+/// was.
+#[cfg(windows)]
+mod oplocked {
+    use super::*;
+    use orcel_platform::deadline::oplock_holder::Oplocked;
+    use std::time::{Duration, Instant};
+
+    /// The chain's own wait, and how much later than it giving up may come
+    /// on a busy machine.
+    const WAIT: Duration = Duration::from_secs(10);
+    const LATE: Duration = Duration::from_secs(10);
+
+    /// Runs `operation` while `held` is never let go: it must fail with
+    /// `Busy` about [`WAIT`] after it started, having asked for the lock.
+    fn busy_while<T: std::fmt::Debug>(
+        held: Oplocked,
+        operation: impl FnOnce() -> Result<T, ChainError>,
+    ) -> TestResult {
+        assert!(!held.broken());
+        let started = Instant::now();
+        let result = operation();
+        let took = started.elapsed();
+        assert!(matches!(result, Err(ChainError::Busy)), "{result:?}");
+        assert!(held.broken(), "the operation did not ask for the lock");
+        assert!(took >= WAIT - Duration::from_millis(50), "{took:?}");
+        assert!(took < WAIT + LATE, "{took:?}");
+        Ok(())
+    }
+
+    fn lock_of(path: &Path) -> PathBuf {
+        path.with_file_name("audit-chain.jsonl.lock")
+    }
+
+    #[test]
+    fn chain_oplock_on_the_lock_file_makes_a_writer_busy() -> TestResult {
+        let dir = sandbox("oplock-writer-lock")?;
+        let path = dir.join("audit-chain.jsonl");
+        let writer = write(&path, 3)?;
+        let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let held = Oplocked::hold(&lock_of(&path)).map_err(|e| e.to_string())?;
+        busy_while(held, || writer.append(draft(3)))?;
+        untouched(&dir, &path, &before, "busy")?;
+        writer.append(draft(3)).map_err(|e| e.to_string())?;
+        assert_eq!(
+            verify_file(&path).map_err(|e| e.to_string())?.verdict,
+            Verdict::Intact
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn chain_oplock_on_the_chain_file_makes_a_writer_busy() -> TestResult {
+        let dir = sandbox("oplock-writer-chain")?;
+        let path = dir.join("audit-chain.jsonl");
+        let writer = write(&path, 3)?;
+        let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+        // A writer that has read the file (it looks at its opening first),
+        // and a new one (it opens the file to read it from its start).
+        let fresh = ChainWriter::open(&path, ORCELD_LOG).map_err(|e| e.to_string())?;
+        for (case, writer) in [("read", &writer), ("new", &fresh)] {
+            let held = Oplocked::hold(&path).map_err(|e| e.to_string())?;
+            busy_while(held, || writer.append(draft(3)))?;
+            untouched(&dir, &path, &before, case)?;
+        }
+        writer.append(draft(3)).map_err(|e| e.to_string())?;
+        fresh.append(draft(4)).map_err(|e| e.to_string())?;
+        assert_eq!(
+            verify_file(&path).map_err(|e| e.to_string())?.verdict,
+            Verdict::Intact
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn chain_oplock_on_the_lock_file_makes_a_reset_busy() -> TestResult {
+        let dir = sandbox("oplock-reset-lock")?;
+        let path = dir.join("audit-chain.jsonl");
+        write(&path, 3)?;
+        let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let held = Oplocked::hold(&lock_of(&path)).map_err(|e| e.to_string())?;
+        busy_while(held, || crate::prepare_reset(&path, ORCELD_LOG))?;
+        untouched(&dir, &path, &before, "busy")?;
+        crate::prepare_reset(&path, ORCELD_LOG)
+            .map_err(|e| e.to_string())?
+            .abandon()
+            .map_err(|e| e.to_string())?;
+        untouched(&dir, &path, &before, "abandoned")?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn chain_oplock_on_the_chain_file_makes_a_reset_busy() -> TestResult {
+        let dir = sandbox("oplock-reset-chain")?;
+        let path = dir.join("audit-chain.jsonl");
+        write(&path, 3)?;
+        let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let held = Oplocked::hold(&path).map_err(|e| e.to_string())?;
+        busy_while(held, || crate::prepare_reset(&path, ORCELD_LOG))?;
+        untouched(&dir, &path, &before, "busy")?;
+        let held = Oplocked::hold(&path).map_err(|e| e.to_string())?;
+        busy_while(held, || move_aside(&path, ORCELD_LOG))?;
+        untouched(&dir, &path, &before, "moved aside")?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A lock taken on the chain file once a reset was made ready (one its
+    /// open handle shares) holds up the rename that ends it, and the delete
+    /// of the kept name after that: both are given up, and the old chain
+    /// stays at its path, whole, its kept name beside it.
+    #[test]
+    fn chain_oplock_on_the_chain_file_gives_up_a_reset_rename() -> TestResult {
+        let dir = sandbox("oplock-reset-rename")?;
+        let path = dir.join("audit-chain.jsonl");
+        write(&path, 3)?;
+        let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let ready = crate::prepare_reset(&path, ORCELD_LOG).map_err(|e| e.to_string())?;
+        let held = Oplocked::hold_handle(&path).map_err(|e| e.to_string())?;
+        let started = Instant::now();
+        let reset = json!({"event_digest": "c".repeat(64), "authority_seq": 9});
+        let opened = ready.open(reset);
+        let took = started.elapsed();
+        assert!(held.broken());
+        drop(held);
+        let error = opened.expect_err("given up");
+        assert!(
+            matches!(&error, ChainError::Io(message) if message.starts_with(
+                "audit chain busy: "
+            ) && message.contains("stays")),
+            "{error}"
+        );
+        assert!(took >= WAIT - Duration::from_millis(50), "{took:?}");
+        assert!(took < WAIT + LATE, "{took:?}");
+        assert_eq!(std::fs::read(&path).map_err(|e| e.to_string())?, before);
+        assert_eq!(
+            verify_file(&path).map_err(|e| e.to_string())?.verdict,
+            Verdict::Intact
+        );
+        let kept = kept_files(&dir)?;
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(
+            std::fs::read(dir.join(&kept[0])).map_err(|e| e.to_string())?,
+            before
+        );
+        assert_eq!(staged_files(&dir)?, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A writer whose open waits on a lock that is never let go keeps this
+    /// process's turn until it gives up, by its own deadline. A writer that
+    /// queued behind it meanwhile keeps its own whole wait: it appends when
+    /// the lock is let go before that wait is over, and otherwise gives up
+    /// with `Busy` about [`WAIT`] after it began, not before. Giving up is
+    /// not letting go of the chain's lock, so it gets no more than that:
+    /// were it a release, the queued writer would wait [`WAIT`] from then,
+    /// about `2 * WAIT - QUEUED_AFTER` (18 s) in all.
+    #[test]
+    fn chain_oplock_stalling_a_writer_leaves_a_queued_writer_its_wait() -> TestResult {
+        const QUEUED_AFTER: Duration = Duration::from_secs(2);
+        /// Well short of what a given-up writer taken for a release would
+        /// give the queued one, with room for a busy machine.
+        const NOT_EXTENDED: Duration = Duration::from_secs(15);
+        for let_go in [true, false] {
+            let dir = sandbox("oplock-queued")?;
+            let path = dir.join("audit-chain.jsonl");
+            let first = write(&path, 3)?;
+            let held = Oplocked::hold(&path).map_err(|e| e.to_string())?;
+            let queued = {
+                let path = path.clone();
+                std::thread::spawn(
+                    move || -> Result<(Duration, Result<(), ChainError>), String> {
+                        std::thread::sleep(QUEUED_AFTER);
+                        let writer =
+                            ChainWriter::open(&path, ORCELD_LOG).map_err(|e| e.to_string())?;
+                        let started = Instant::now();
+                        let appended = writer.append(draft(10)).map(drop);
+                        Ok((started.elapsed(), appended))
+                    },
+                )
+            };
+            let started = Instant::now();
+            let stalled = first.append(draft(3)).map(drop);
+            let took = started.elapsed();
+            assert_eq!(stalled, Err(ChainError::Busy), "let go: {let_go}");
+            assert!(took >= WAIT - Duration::from_millis(50), "{took:?}");
+            assert!(took < WAIT + LATE, "{took:?}");
+            assert!(held.broken());
+            // It queued after the stalled writer began, and still waits.
+            assert!(!queued.is_finished(), "let go: {let_go}");
+            let held = if let_go {
+                drop(held);
+                None
+            } else {
+                Some(held)
+            };
+            let (waited, appended) = queued.join().map_err(|_| "the queued writer panicked")??;
+            drop(held);
+            if let_go {
+                assert_eq!(appended, Ok(()), "{waited:?}");
+                assert!(waited < WAIT, "{waited:?}");
+            } else {
+                assert_eq!(appended, Err(ChainError::Busy));
+                assert!(waited >= WAIT - Duration::from_millis(50), "{waited:?}");
+                assert!(
+                    waited < NOT_EXTENDED,
+                    "{waited:?}: the give-up was a release"
+                );
+            }
+            let report = verify_file(&path).map_err(|e| e.to_string())?;
+            assert_eq!(report.verdict, Verdict::Intact);
+            let requests = events(&path)?
+                .iter()
+                .filter(|event| event.kind == AuditEventKind::Request)
+                .count();
+            assert_eq!(requests, if let_go { 4 } else { 3 });
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+}
+
 /// A writer waiting for the chain's lock gives up `LOCK_WAIT` after it began
 /// or after a writer in this process last let go of the lock, whichever is
 /// later, and never after more than its longest wait: `LOCK_WAIT_MOST` for an

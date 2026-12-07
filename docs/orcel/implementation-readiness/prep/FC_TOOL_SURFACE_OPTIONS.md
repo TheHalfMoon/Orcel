@@ -70,7 +70,7 @@ envelope (`isError: true`, `{ "error": { "code", "message" } }`, `apps/orcel-mcp
 
 | Situation | Code the client sees |
 | --- | --- |
-| No active lease, or the lease does not include this executor (files; or programs and Git, which need `shells`) | `LEASE_REQUIRED` / `CAPABILITY_DENIED` |
+| No active lease, or the lease does not include this executor (files and Git: `filesystem`, which covers Git reads without asking while every Git change still asks, founder decision of 2026-12-02; programs: `shells`) | `LEASE_REQUIRED` / `CAPABILITY_DENIED` |
 | Lease revoked, stopped or expired (also between authorize and start) | `LEASE_INVALID` |
 | Path outside the roots, a link, a hard link, a `.git` write | `PATH_ESCAPE` / `CAPABILITY_DENIED` |
 | The person said No, or the dialog could not be shown | `APPROVAL_DENIED` / `APPROVAL_UNAVAILABLE` |

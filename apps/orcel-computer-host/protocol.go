@@ -116,6 +116,11 @@ type hostRequest struct {
 	// with the origin of the capture that produced a frame of that size.
 	FrameWidth  int `json:"frame_width,omitempty"`
 	FrameHeight int `json:"frame_height,omitempty"`
+	// ownInput is the supervisor's record of Orcel's own last input, for
+	// the three-second rule (user_activity.go). It is never decoded from a
+	// request; the supervisor sets it and passes it to the worker through
+	// the worker's environment.
+	ownInput *ownInputRecord
 }
 
 // v2Frame is the strict /2 request shape. The window reference lives only
@@ -224,6 +229,10 @@ type hostResponse struct {
 	// Layout is the worker's layout read for a ref_tree observation. The
 	// supervisor folds it into RefTree and never forwards it.
 	Layout *semantic.Layout `json:"layout,omitempty"`
+	// OwnInput is the worker's record of the input it injected (the
+	// three-second rule, user_activity.go). The supervisor keeps it for the
+	// next input and never forwards it.
+	OwnInput *ownInputRecord `json:"own_input,omitempty"`
 }
 
 func success(id uint64) hostResponse {

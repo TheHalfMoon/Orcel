@@ -16,7 +16,7 @@
 //! where the frame named it; the approval is spent by that input; another
 //! input, a replay, an over-cap input, a hover, a chord and a rate-limited
 //! second input are refused and the application receives nothing; and an
-//! input on a human-input tick the person has moved past is `cancelled`.
+//! input on a human-input tick the person has moved past is `user_active`.
 
 #![cfg(unix)]
 
@@ -261,14 +261,14 @@ fn xp12_the_adapter_delivers_one_approved_input_and_nothing_else() {
     assert_eq!(outside.code, FailureCode::InvalidRequest, "{outside:?}");
     assert_nothing_arrived(&path, seen, "a point outside the window");
 
-    // Human input after the tick the kernel read: cancelled, not sent.
+    // Human input after the tick the kernel read: held (user_active), not sent.
     pace();
     adapter.authorize_input(hwnd, &click(100, 80)).unwrap();
     let stale = tick().wrapping_sub(60_000);
     let cancelled = adapter
         .execute_raw_input(hwnd, &click(100, 80), stale)
         .unwrap();
-    assert_eq!(cancelled.state, "cancelled", "{cancelled:?}");
+    assert_eq!(cancelled.state, "user_active", "{cancelled:?}");
     assert_nothing_arrived(&path, seen, "a stale tick");
 
     // The kernel paces raw input: a second sequence inside the interval is
