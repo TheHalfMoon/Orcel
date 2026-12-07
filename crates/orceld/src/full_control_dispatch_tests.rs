@@ -1350,6 +1350,33 @@ fn fc_dispatch_bounded_execution_uses_the_in_process_adapter_only_without_the_se
         .collect();
     assert_eq!(native.len(), 1, "one in-process adapter, on one route");
     assert!(gate < in_process && in_process < native[0] && native[0] < leased);
+    // SG-000036: the element and its pattern are resolved and bound into the
+    // digest before the person is asked; the deprecated route stays the
+    // in-process adapter only (it actuates nothing, SG132_SLICE7.md), and the
+    // resolution uses the computer host only when the service is installed.
+    let resolve = body
+        .find("resolve_execute_target(workspace, &binding)?")
+        .expect("the element resolution");
+    let digest = body
+        .find("execute_approval_digest(&workspace.id, POLICY_REVISION, &binding, &target)")
+        .expect("the digest binds the element");
+    let prompt = body.find(".request_token(&prompt)").expect("the prompt");
+    assert!(resolve < digest && digest < prompt && prompt < gate);
+    let in_process_route = &body[in_process..leased];
+    assert!(
+        !in_process_route.contains("computer_host"),
+        "the deprecated route never reaches the computer host"
+    );
+    assert!(!in_process_route.contains("require_full_user_desktop"));
+    let resolver_start = source
+        .find("fn resolve_execute_target(")
+        .expect("the resolver");
+    let resolver = &source[resolver_start..start];
+    let installed = resolver
+        .find("crate::authority_link::service_installed() && computer_host_selected()")
+        .expect("the resolver asks for the service");
+    let host = resolver.find("computer_host()?").expect("the host");
+    assert!(installed < host);
     let leased_route = &body[leased..];
     let require = leased_route
         .find("desktop_host_job::require_for(&lease_id)?")
