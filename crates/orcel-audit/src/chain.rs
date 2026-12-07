@@ -50,13 +50,11 @@
 //! writers too.
 //!
 //! Appending takes an OS lock on `<chain>.lock` (several orcelds append to
-//! one file), waiting for it at most [`LOCK_WAIT`] (writers in one process
-//! line up for it first and are served in the order they came, see
-//! `FairTurn`; opening the lock or the
-//! chain file is not bounded: a program running as the same user can make
-//! it wait without limit with an opportunistic lock it never lets go; so can
-//! [`prepare_reset`] and [`move_aside`], also at the link, the rename and
-//! the deletions that replace the file),
+//! one file), waiting for it until [`LOCK_WAIT`] passes in which no writer
+//! in this process let go of it, and at most [`LOCK_WAIT_MOST`] (writers in
+//! one process line up for it first and are served in the order they came,
+//! see `FairTurn`, so a line that keeps moving is not taken for a stuck
+//! holder),
 //! brings this writer's view up to the file's end (verifying
 //! what other writers added, and following a linked replacement), writes
 //! one whole line and `sync_data`s it before returning. A file that shrank,
@@ -81,6 +79,43 @@
 //! two files opened in one millisecond still have different ids (a file
 //! opened before there was a nonce has none, and verifies the same).
 //!
+//! On Windows, opening a file waits for another program to let go of an
+//! opportunistic lock on it, and so does renaming or deleting it; a program
+//! running as the same user can hold one without ever letting it go. Every
+//! such step is given up when it still waits at the deadline its operation
+//! had once it got this process's turn for the chain's lock (see [`Held`]):
+//! [`LOCK_WAIT`] after the operation began to wait or after a writer in this
+//! process last let go of the lock, whichever is later, and never later than
+//! the record's longest wait ([`LockWait`]); a step that begins after that
+//! deadline still gets about 1 s ([`STEP_GRACE`]). So a record can end about
+//! that much past its own bound: a [`LockWait::Brief`] record about 2 s
+//! after it began rather than 1 s. For an append these steps are opening the
+//! lock file, opening the chain file to read it or to write to it, and
+//! opening it and cutting a torn tail; a write and its flush are never given
+//! up, so [`ChainError::Busy`] means that nothing was appended. For
+//! [`move_aside`] and [`prepare_reset`] they are also holding the chain's
+//! folder, opening the chain to replace it, linking its kept name, creating
+//! the new file, the rename that puts it in place and the deletes that take
+//! names away again after a failure. What was given up did not happen: the
+//! old file stays at its path as it was, and the operation fails with
+//! [`ChainError::Busy`]. When the rename is given up, the names made ready
+//! are taken away by the same deadline (each delete with its grace), so one
+//! whose delete still waits then stays beside the chain and is named in the
+//! error (a [`ChainError::Io`] whose text holds the busy one). A reset's
+//! [`ResetReady::open`] and [`ResetReady::abandon`], which come after the
+//! Orcel Authority box closes, each get a fresh bound, [`LOCK_WAIT`] from
+//! then, and so does dropping a [`ResetReady`]. The link is made through the
+//! old file's handle, and while that is open no other program can hold a
+//! lock that linking waits for; it is bounded all the same.
+//!
+//! A writer whose step waits like this keeps this process's turn until it
+//! gives up, by its own deadline (or about 1 s after a step that began
+//! later). Giving a step up is not letting go of the lock: it does not move
+//! the deadline of the writers queued behind it, so each still has its own
+//! whole wait and no more, and gives up with [`ChainError::Busy`] only when
+//! that is over, [`LOCK_WAIT`] after it began or after the last writer that
+//! did let go, whichever is later.
+//!
 //! Every [`ANCHOR_INTERVAL_EVENTS`] events the writer asks its
 //! [`Anchorer`] to hold `(log, file id, seq, digest)` and records the answer
 //! as an `anchor` event (see [`crate::anchor`]).
@@ -98,6 +133,7 @@ use orcel_contracts::event::{
 use orcel_contracts::job::ExecutionState;
 use orcel_contracts::lease::DispatchAuthority;
 use orcel_contracts::Contract;
+use orcel_platform::deadline::{given_up, waited_too_long, watched};
 use orcel_platform::files::{sync_parent_dir, unique_token};
 use orcel_platform::swap::{open_itself, Kept, Place, Staged, SwapError};
 use serde_json::{json, Value};
@@ -113,8 +149,74 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const MAX_EVENT_BYTES: usize = 16 * 1024;
 /// The longest line a reader accepts.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
-/// How long an append waits for another writer's lock.
-const LOCK_WAIT: Duration = Duration::from_secs(10);
+/// How long an append waits for another writer's lock while no writer in
+/// this process lets go of it (see [`patience_ends`]); the opens it makes
+/// under the lock are given up by the same deadline (see [`Held`]). So do
+/// [`move_aside`] and [`prepare_reset`].
+pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(10);
+/// How long a step that can wait on another program and begins after its
+/// operation's deadline still has: one whose wait ends at once is not given
+/// up for starting late.
+const STEP_GRACE: Duration = Duration::from_secs(1);
+/// How long an append waits for the lock at most, also while writers ahead
+/// of it in this process keep letting go of it (a slow disk, a long line).
+pub(crate) const LOCK_WAIT_MOST: Duration = Duration::from_secs(60);
+/// How long the dispatch record of something that takes authority away
+/// waits for the lock at most ([`LockWait::Brief`]).
+pub(crate) const BRIEF_WAIT: Duration = Duration::from_secs(1);
+
+/// How long one record waits for the chain's lock at most, over every
+/// attempt it makes to take it (an append takes the lock two or three
+/// times: the opening check, the record, an anchor when one is due), all
+/// counted from when the record began. An anchor marker that a record
+/// makes due is written within the same record's wait: for a record that
+/// takes authority away, within what is left of its short wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockWait {
+    /// While the line of writers in this process keeps moving, up to
+    /// [`LOCK_WAIT_MOST`] (60 s): an ordinary dispatch, which is refused
+    /// when its record is not written.
+    Patient,
+    /// [`LOCK_WAIT`] (10 s) from when it began, however the line moves: a
+    /// record of something that takes authority away (a revoke, a task
+    /// stop), which must not wait long behind ordinary records.
+    Prompt,
+    /// [`BRIEF_WAIT`] (1 s) from when it began: the dispatch record of
+    /// something that takes authority away and runs whether or not it is
+    /// recorded, so that a busy chain delays it by about a second at most.
+    /// It is still written first whenever the lock is free. On Windows, a
+    /// step under the lock that waits on another program's opportunistic
+    /// lock still gets [`STEP_GRACE`] (1 s) when it begins near that bound,
+    /// so such a record can take about 2 s.
+    Brief,
+}
+
+impl LockWait {
+    fn most(self) -> Duration {
+        match self {
+            Self::Patient => LOCK_WAIT_MOST,
+            Self::Prompt => LOCK_WAIT,
+            Self::Brief => BRIEF_WAIT,
+        }
+    }
+}
+
+/// One record's wait for the chain's lock: every attempt it makes shares
+/// this start and this longest wait.
+#[derive(Clone, Copy)]
+struct Budget {
+    started: Instant,
+    most: Duration,
+}
+
+impl Budget {
+    fn from_now(wait: LockWait) -> Self {
+        Self {
+            started: Instant::now(),
+            most: wait.most(),
+        }
+    }
+}
 /// How long a writer waits for the holder to hold a reset file's opening.
 pub const OPENING_ANCHOR_WAIT: Duration = Duration::from_secs(3);
 /// How long a writer that asked already waits for what the holder holds: the
@@ -195,7 +297,15 @@ pub const RECOVERY_HINT: &str = "run `orceld audit-verify` to see where; \
 pub enum ChainError {
     /// The file could not be read or written.
     Io(String),
-    /// Another writer held the lock past [`LOCK_WAIT`].
+    /// The lock was not had in time: [`LOCK_WAIT`] passed in which no
+    /// writer in this process let go of it, or the writer's longest wait
+    /// was over ([`LOCK_WAIT_MOST`], 60 s, for an ordinary record; for one
+    /// that takes authority away, [`LOCK_WAIT`] from when it began, see
+    /// [`LockWait`]). Both bounds are per record, over the two or three
+    /// times one append takes the lock. Or an operation on the chain or its
+    /// lock still waited at its deadline (on Windows, another program did
+    /// not let go of an opportunistic lock on the file). Nothing was
+    /// appended or replaced.
     Busy,
     /// The file on disk does not verify at `seq`; nothing was appended.
     Broken { seq: u64, reason: String },
@@ -219,7 +329,11 @@ impl fmt::Display for ChainError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(message) | Self::OldChanged(message) => write!(f, "{IO_TEXT}{message}"),
-            Self::Busy => write!(f, "{BUSY_TEXT}another writer held its lock"),
+            Self::Busy => write!(
+                f,
+                "{BUSY_TEXT}another writer held its lock, or another program kept the chain or \
+                 its lock waiting"
+            ),
             Self::Broken { seq, reason } => write!(
                 f,
                 "{BROKEN_TEXT}{seq}: {reason}; nothing was appended ({RECOVERY_HINT})"
@@ -258,7 +372,28 @@ impl From<ChainError> for io::Error {
     }
 }
 
-fn io_error(what: &str, error: io::Error) -> ChainError {
+/// Runs `work`, giving up what in it still waits on another program at
+/// `deadline`, or [`STEP_GRACE`] from now if that is later. A step that ends
+/// given up is counted for this thread, so that the lock it was done under
+/// is not taken for let go ([`Held`]).
+fn give_up_at<T>(deadline: Instant, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let done = orcel_platform::deadline::bounded(deadline.max(Instant::now() + STEP_GRACE), work);
+    if done.as_ref().is_err_and(waited_too_long) {
+        note_given_up();
+    }
+    done
+}
+
+/// `error` of `what`; [`ChainError::Busy`] when it was given up at its
+/// deadline and left nothing behind. One that names a file it left (a
+/// partial copy or a new file whose delete was given up too) keeps its
+/// text, so that the file is told. Whether the old file was found changed
+/// is for the caller to tell first ([`orcel_platform::swap::found_changed`]
+/// sees through a given-up error).
+pub(crate) fn io_error(what: &str, error: io::Error) -> ChainError {
+    if waited_too_long(&error) && !orcel_platform::swap::left_behind(&error) {
+        return ChainError::Busy;
+    }
     ChainError::Io(format!("{what}: {error}"))
 }
 
@@ -770,9 +905,13 @@ pub(crate) fn held_conflict(
     }
 }
 
-/// The opening event of the file at `path`, if it has a whole first line.
-fn opening_of(path: &Path) -> io::Result<Option<(AuditEvent, Option<ChainLink>)>> {
-    let file = match File::open(path) {
+/// The opening event of the file at `path`, if it has a whole first line,
+/// opened by `deadline`.
+fn opening_of(
+    path: &Path,
+    deadline: Instant,
+) -> io::Result<Option<(AuditEvent, Option<ChainLink>)>> {
+    let file = match give_up_at(deadline, || File::open(path)) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
@@ -864,12 +1003,25 @@ impl FairTurn {
 
     /// Waits in line for the turn until `deadline`, then gives up with
     /// [`ChainError::Busy`] and leaves the line.
+    #[cfg(test)]
     pub(crate) fn take(&self, deadline: Instant) -> Result<Turn<'_>, ChainError> {
-        let mut queue = self.queue();
-        let me = queue.next;
-        queue.next = queue.next.wrapping_add(1);
-        queue.waiting.push_back(me);
+        self.take_until(|| deadline)
+    }
+
+    /// Waits in line as `take` does, with a deadline that may move:
+    /// `deadline` is asked again each time this waiter wakes, never while the
+    /// queue is held.
+    fn take_until(&self, deadline: impl Fn() -> Instant) -> Result<Turn<'_>, ChainError> {
+        let me = {
+            let mut queue = self.queue();
+            let me = queue.next;
+            queue.next = queue.next.wrapping_add(1);
+            queue.waiting.push_back(me);
+            me
+        };
         loop {
+            let deadline = deadline();
+            let mut queue = self.queue();
             if !queue.taken && queue.waiting.front() == Some(&me) {
                 queue.waiting.pop_front();
                 queue.taken = true;
@@ -883,11 +1035,14 @@ impl FairTurn {
                 self.changed.notify_all();
                 return Err(ChainError::Busy);
             }
-            queue = self
-                .changed
-                .wait_timeout(queue, deadline - now)
-                .map(|(queue, _)| queue)
-                .unwrap_or_else(|poisoned| poisoned.into_inner().0);
+            // Whatever changed meanwhile is checked again above, so no
+            // wake-up is lost while the queue is not held.
+            drop(
+                self.changed
+                    .wait_timeout(queue, deadline - now)
+                    .map(|(queue, _)| queue)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner().0),
+            );
         }
     }
 
@@ -914,7 +1069,8 @@ const PASS_ON_BUDGET: Duration = Duration::from_millis(50);
 /// its OS lock on.
 struct PathTurn {
     turn: FairTurn,
-    /// Had only by whoever has `turn`.
+    /// Changed only by whoever has `turn`; also read by writers waiting for
+    /// it, for when to give up (see [`Patience`]).
     passing: Mutex<Passing>,
 }
 
@@ -959,10 +1115,58 @@ pub(crate) fn waiting_for_turn(lock_path: &Path) -> usize {
     process_turn(lock_path).turn.waiting()
 }
 
+/// When a writer that began to wait for the chain's lock at `started` gives
+/// up with [`ChainError::Busy`], if this process last let go of the lock at
+/// `released`: [`LOCK_WAIT`] after it began or after the lock was last let go
+/// of, whichever is later, and never later than `most` after it began
+/// ([`LockWait`]). A line of writers in this process that keeps moving,
+/// however slowly each append goes (a slow disk syncing every line), is not
+/// a stuck holder; one that holds the lock and does not let go is, and so
+/// is a writer in another process that does not. A time past what an
+/// `Instant` can hold gives up at once (fail closed).
+pub(crate) fn patience_ends(
+    started: Instant,
+    released: Option<Instant>,
+    most: Duration,
+) -> Instant {
+    let moved = released
+        .filter(|released| *released > started)
+        .unwrap_or(started);
+    let last = started.checked_add(most).unwrap_or(started);
+    moved.checked_add(LOCK_WAIT).unwrap_or(started).min(last)
+}
+
+/// How long one attempt to take the chain's lock waits, see
+/// [`patience_ends`]; it counts from when its record began.
+#[derive(Clone, Copy)]
+struct Patience {
+    path_turn: &'static PathTurn,
+    started: Instant,
+    most: Duration,
+}
+
+impl Patience {
+    fn new(lock_path: &Path, budget: Budget) -> Self {
+        Self {
+            path_turn: process_turn(lock_path),
+            started: budget.started,
+            most: budget.most,
+        }
+    }
+
+    /// When to give up, as things are now: later each time a writer in this
+    /// process lets go of the lock.
+    fn deadline(&self) -> Instant {
+        let released = self.path_turn.passing().released;
+        patience_ends(self.started, released, self.most)
+    }
+}
+
 /// The chain's lock: this process's turn, then the file's OS lock, waiting
-/// up to [`LOCK_WAIT`] for both together (so a writer queued behind others in
-/// this process can get [`ChainError::Busy`] too, but only once its own wait
-/// is over: the turn is served in order); released when dropped, including
+/// for both together as [`Patience`] says (so a writer queued behind others
+/// in this process can get [`ChainError::Busy`] too, but only once the line
+/// stopped moving or its longest wait is over: the turn is served in
+/// order); released when dropped, including
 /// when the process dies. On Windows the lock file is open to nobody who
 /// would delete or rename it meanwhile, so no other lock file can take its
 /// name while it is held.
@@ -970,24 +1174,63 @@ struct Held {
     file: File,
     path_turn: &'static PathTurn,
     _turn: Turn<'static>,
+    /// What is done under the lock and can wait on another program is given
+    /// up at this deadline ([`give_up_at`]): the one [`Patience`] gave once
+    /// this writer had this process's turn, that is [`LOCK_WAIT`] after the
+    /// lock was last let go of in this process or after the record began,
+    /// whichever is later, and never later than the record's longest wait
+    /// ([`patience_ends`]). It stays where it is while the lock is held, as
+    /// nobody else in this process lets go of the lock meanwhile. It may be
+    /// near, or past, when the lock is had (a writer that got its turn near
+    /// its longest wait): each step still gets [`STEP_GRACE`].
+    deadline: Instant,
+    /// The thread that took the lock, and how many steps it had given up
+    /// then ([`given_up_steps`]).
+    holder: std::thread::ThreadId,
+    given_up_before: u64,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        // The OS lock goes with `file`, just after this and before the turn
-        // is given back.
-        self.path_turn.passing().released = Some(Instant::now());
+        // A holder that gave up a step did not let go in time: that is not a
+        // release, so it gives the writers queued behind it no more time
+        // (giving up is not a release, see `patience_ends`). One dropped on
+        // another thread than it was taken on cannot be told, and is not
+        // counted as one either.
+        let gave_up = std::thread::current().id() != self.holder
+            || given_up_steps() != Some(self.given_up_before);
+        if !gave_up {
+            // The OS lock goes with `file`, just after this and before the
+            // turn is given back.
+            self.path_turn.passing().released = Some(Instant::now());
+        }
     }
 }
 
-fn lock(lock_path: &Path) -> Result<Held, ChainError> {
-    lock_until(lock_path, Instant::now() + LOCK_WAIT)
+thread_local! {
+    /// How many steps this thread gave up at their deadline.
+    static GIVEN_UP_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// [`lock`], giving up with [`ChainError::Busy`] at `deadline`.
-fn lock_until(lock_path: &Path, deadline: Instant) -> Result<Held, ChainError> {
-    let path_turn = process_turn(lock_path);
-    let turn = path_turn.turn.take(deadline)?;
+/// How many steps this thread gave up at their deadline ([`give_up_at`],
+/// [`swap_by`]); `None` once its thread-locals are gone.
+fn given_up_steps() -> Option<u64> {
+    GIVEN_UP_STEPS.try_with(std::cell::Cell::get).ok()
+}
+
+/// Counts a step this thread gave up, for [`Held`]'s drop.
+fn note_given_up() {
+    let _ = GIVEN_UP_STEPS.try_with(|steps| steps.set(steps.get().wrapping_add(1)));
+}
+
+/// The chain's lock at `lock_path` ([`Held`]), giving up with
+/// [`ChainError::Busy`] as `patience` says.
+fn lock_until(lock_path: &Path, patience: Patience) -> Result<Held, ChainError> {
+    let path_turn = patience.path_turn;
+    let turn = path_turn.turn.take_until(|| patience.deadline())?;
+    // Nobody in this process lets go of the lock while this has the turn, so
+    // from here the deadline stays where it is.
+    let deadline = patience.deadline();
     // The OS lock is not served in order: a writer here that takes it the
     // moment the last one let go wins against writers in other processes,
     // which poll it. So after passing it straight on for a while, this
@@ -1016,6 +1259,9 @@ fn lock_until(lock_path: &Path, deadline: Instant) -> Result<Held, ChainError> {
         file,
         path_turn,
         _turn: turn,
+        deadline,
+        holder: std::thread::current().id(),
+        given_up_before: given_up_steps().unwrap_or_default(),
     })
 }
 
@@ -1039,7 +1285,7 @@ fn os_lock(lock_path: &Path, deadline: Instant) -> Result<File, ChainError> {
         const READ_AND_WRITE: u32 = 0x1 | 0x2;
         std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, READ_AND_WRITE);
     }
-    let file = open_itself(&mut options, lock_path)
+    let file = give_up_at(deadline, || open_itself(&mut options, lock_path))
         .map_err(|error| io_error("open the chain lock", error))?;
     loop {
         match fs4::FileExt::try_lock(&file) {
@@ -1259,20 +1505,21 @@ struct Old {
 }
 
 /// The chain's place, and its lock: its folder is held before the lock in it
-/// is opened.
+/// is opened. Both share one start: the hold is given up [`LOCK_WAIT`] after
+/// it, and the lock is waited for as [`Patience`] says from it.
 fn lock_place(path: &Path) -> Result<(Place, Held), ChainError> {
+    let lock_path = lock_path_of(path);
+    let patience = Patience::new(&lock_path, Budget::from_now(LockWait::Patient));
     let failed = |error| io_error("look at the chain's path", error);
-    let place = Place::hold(path).map_err(failed)?;
-    let lock = lock(&lock_path_of(path))?;
+    let place = give_up_at(patience.deadline(), || Place::hold(path)).map_err(failed)?;
+    let lock = lock_until(&lock_path, patience)?;
     place.contains(&lock.file).map_err(failed)?;
     Ok((place, lock))
 }
 
-/// The chain file at `place`, if there is one.
-fn open_old(place: &Place) -> Result<Option<File>, ChainError> {
-    place
-        .open()
-        .map_err(|error| io_error("open the chain", error))
+/// The chain file at `place`, if there is one, opened by `deadline`.
+fn open_old(place: &Place, deadline: Instant) -> Result<Option<File>, ChainError> {
+    give_up_at(deadline, || place.open()).map_err(|error| io_error("open the chain", error))
 }
 
 /// How [`finish`] opens the new file.
@@ -1289,6 +1536,8 @@ struct Opening<'a> {
 struct Ready {
     /// The old file, open to be replaced.
     old: Option<File>,
+    /// What can wait on another program is given up at this deadline.
+    deadline: Instant,
     kept: Option<(String, Kept)>,
     staged: Option<(String, Staged)>,
     /// The opening record's `moved_aside`.
@@ -1307,9 +1556,10 @@ impl Ready {
     fn undo(&mut self) -> Left {
         let mut left = Vec::new();
         let mut changed = false;
+        let deadline = self.deadline;
         if let Some((_, staged)) = self.staged.take() {
             // It names the file and says what happened to it.
-            if let Err(error) = staged.try_discard() {
+            if let Err(error) = give_up_at(deadline, || staged.try_discard()) {
                 left.push(error.to_string());
             }
         }
@@ -1317,7 +1567,7 @@ impl Ready {
         self.old = None;
         if let Some((_, kept)) = self.kept.take() {
             // It says which name stays, and why.
-            if let Err(error) = kept.try_remove_spare() {
+            if let Err(error) = give_up_at(deadline, || kept.try_remove_spare()) {
                 changed = orcel_platform::swap::found_changed(&error);
                 left.push(error.to_string());
             }
@@ -1358,6 +1608,9 @@ struct Left {
 
 impl Drop for Ready {
     fn drop(&mut self) {
+        // Dropped unused (a reset made ready and not opened), a while after
+        // the deadline it was made ready with, maybe.
+        self.deadline = self.deadline.max(Instant::now() + LOCK_WAIT);
         let _ = self.undo();
     }
 }
@@ -1366,17 +1619,24 @@ impl Drop for Ready {
 /// can be taken back: keeps the old file, if any, under a fresh name (it was
 /// opened to be replaced, which shows that it may be) and creates the new
 /// file beside it, empty. On an error nothing is kept (or, where the
-/// filesystem has no hard links, at most a whole copy).
-fn prepare(place: &Place, path: &Path, old: Option<Old>) -> Result<Ready, ChainError> {
+/// filesystem has no hard links, at most a whole copy). What still waits on
+/// another program at `deadline` is given up.
+fn prepare(
+    place: &Place,
+    path: &Path,
+    old: Option<Old>,
+    deadline: Instant,
+) -> Result<Ready, ChainError> {
     const ACTION: &str = "open the new chain file";
     let mut ready = Ready {
         old: None,
+        deadline,
         kept: None,
         staged: None,
         moved: None,
     };
     if let Some(old) = old {
-        let keep = |to: &Path| place.keep(&old.file, to);
+        let keep = |to: &Path| give_up_at(deadline, || place.keep(&old.file, to));
         let (name, kept) = keep_aside(path, old.what, old.action, keep)?;
         ready.moved = Some(json!({"file": &name, "stopped": old.stopped}));
         ready.kept = Some((name, kept));
@@ -1384,7 +1644,11 @@ fn prepare(place: &Place, path: &Path, old: Option<Old>) -> Result<Ready, ChainE
     }
     let staged = step("kept")
         .map_err(|error| io_error(ACTION, error))
-        .and_then(|()| keep_aside(path, "recovering-", ACTION, |to| place.stage(to)));
+        .and_then(|()| {
+            keep_aside(path, "recovering-", ACTION, |to| {
+                give_up_at(deadline, || place.stage(to))
+            })
+        });
     match staged {
         Ok(staged) => {
             ready.staged = Some(staged);
@@ -1420,15 +1684,21 @@ fn finish(
             Ok((name, file_id))
         }
         Err((error, true, _)) => {
+            // Given up, the check could not be made: the file may well be
+            // there.
+            let found = match error {
+                ChainError::Busy => {
+                    "whether it is still there could not be checked in time".to_owned()
+                }
+                error => format!("is not there now ({error})"),
+            };
             let kept = match ready.landed() {
                 Some(name) => {
                     format!("; the old chain's only name is now {name}, beside it: keep that file")
                 }
                 None => String::new(),
             };
-            Err(ChainError::Io(format!(
-                "{IN_PLACE} is not there now ({error}){kept}; {NEXT}"
-            )))
+            Err(ChainError::Io(format!("{IN_PLACE} {found}{kept}; {NEXT}")))
         }
         Err((error, false, changed)) => Err(ready.undone(error, changed)),
     }
@@ -1463,7 +1733,7 @@ fn write_and_swap(
             landed: false,
             changed: false,
         })
-        .and_then(|()| place.swap(staged, old.zip(kept)));
+        .and_then(|()| swap_by(place, staged, old.zip(kept), ready.deadline));
     match swapped {
         Ok(()) => Ok(event.digest),
         Err(SwapError {
@@ -1474,15 +1744,45 @@ fn write_and_swap(
     }
 }
 
-/// Puts a new file with its opening record at `path`, under the chain's lock:
+/// [`Place::swap`], given up as [`give_up_at`] gives up: then
+/// whether the rename was made is told as the swap found it.
+fn swap_by(
+    place: &Place,
+    staged: &Staged,
+    old: Option<(File, &Kept)>,
+    deadline: Instant,
+) -> Result<(), SwapError> {
+    match watched(deadline.max(Instant::now() + STEP_GRACE), || {
+        place.swap(staged, old)
+    }) {
+        Ok((Err(failed), true)) => {
+            note_given_up();
+            Err(SwapError {
+                error: given_up(failed.error),
+                landed: failed.landed,
+                changed: failed.changed,
+            })
+        }
+        Ok((swapped, _)) => swapped,
+        // Not tried: the old file is as it was.
+        Err(error) => Err(SwapError {
+            error,
+            landed: false,
+            changed: false,
+        }),
+    }
+}
+
+/// Puts a new file with its opening record at `path`, under `lock`:
 /// [`prepare`], then [`finish`].
 fn replace_file(
     place: &Place,
     path: &Path,
     old: Option<Old>,
     opening: Opening<'_>,
+    lock: &Held,
 ) -> Result<(Option<String>, String), ChainError> {
-    let ready = prepare(place, path, old)?;
+    let ready = prepare(place, path, old, lock.deadline)?;
     finish(place, path, ready, opening)
 }
 
@@ -1534,16 +1834,23 @@ impl ChainWriter {
         }
     }
 
-    /// The cursor and the chain's lock, waiting for both together at most
-    /// [`LOCK_WAIT`], so that every thread sharing this writer gives up with
-    /// [`ChainError::Busy`] after about that long, and none before its own
-    /// wait is over: they line up at the writer's entry first, so only the
-    /// first in line tries the cursor (which only the short [`Self::cursor`]
-    /// takes otherwise). The order is entry, cursor, this process's turn, OS
-    /// lock; the entry is let go once the cursor is had.
-    fn cursor_and_lock(&self) -> Result<(MutexGuard<'_, Cursor>, Held), ChainError> {
-        let deadline = Instant::now() + LOCK_WAIT;
-        let entry = self.entry.take(deadline)?;
+    /// The cursor and the chain's lock, waiting for both together as
+    /// [`Patience`] says, so that every thread sharing this writer gives up
+    /// with [`ChainError::Busy`] about [`LOCK_WAIT`] after the lock was last
+    /// let go of in this process (or after it began, if later), and none
+    /// while the line keeps moving, nor ever after more than
+    /// [`LOCK_WAIT_MOST`]: they line up at the writer's entry first, so only
+    /// the first in line tries the cursor (which only the short
+    /// [`Self::cursor`] takes otherwise). The order is entry, cursor, this
+    /// process's turn, OS lock; the entry is let go once the cursor is had.
+    /// Every attempt of one record shares its `budget`, so its bound holds
+    /// for the whole record, not for each attempt.
+    fn cursor_and_lock(
+        &self,
+        budget: Budget,
+    ) -> Result<(MutexGuard<'_, Cursor>, Held), ChainError> {
+        let patience = Patience::new(&self.lock_path, budget);
+        let entry = self.entry.take_until(|| patience.deadline())?;
         let cursor = loop {
             match self.cursor.try_lock() {
                 Ok(cursor) => break cursor,
@@ -1553,14 +1860,16 @@ impl ChainWriter {
                     cursor.verified = false;
                     break cursor;
                 }
-                Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                Err(std::sync::TryLockError::WouldBlock)
+                    if Instant::now() < patience.deadline() =>
+                {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 Err(std::sync::TryLockError::WouldBlock) => return Err(ChainError::Busy),
             }
         };
         drop(entry);
-        let lock = lock_until(&self.lock_path, deadline)?;
+        let lock = lock_until(&self.lock_path, patience)?;
         Ok((cursor, lock))
     }
 
@@ -1606,8 +1915,20 @@ impl ChainWriter {
     /// is due an anchor, asks the anchorer (outside the file lock) and
     /// records its answer as an `anchor` event.
     pub fn append(&self, draft: EventDraft) -> Result<Appended, ChainError> {
-        self.anchor_opening_if_due()?;
-        let (mut appended, link, reset) = self.append_one(draft, None)?;
+        self.append_waiting(draft, LockWait::Patient)
+    }
+
+    /// [`Self::append`], waiting for the chain's lock as `wait` says, over
+    /// every attempt this record makes to take it, from now: an anchor
+    /// marker it makes due gets only what is left of that wait.
+    pub fn append_waiting(
+        &self,
+        draft: EventDraft,
+        wait: LockWait,
+    ) -> Result<Appended, ChainError> {
+        let budget = Budget::from_now(wait);
+        self.anchor_opening_if_due(budget)?;
+        let (mut appended, link, reset) = self.append_one(draft, None, budget)?;
         if anchor_due(&appended.event) {
             let outcome = self
                 .anchorer()
@@ -1625,7 +1946,7 @@ impl ChainWriter {
             }
             let refused = refused.then(|| appended.at.clone());
             appended.anchor = Some(
-                self.append_one(marker, refused.as_ref())
+                self.append_one(marker, refused.as_ref(), budget)
                     .map(|_| outcome)
                     .map_err(|error| error.to_string()),
             );
@@ -1639,12 +1960,14 @@ impl ChainWriter {
         &self,
         draft: EventDraft,
         refused: Option<&AnchorRef>,
+        budget: Budget,
     ) -> Result<(Appended, Option<ChainLink>, Option<String>), ChainError> {
         let record_refusal = refused.is_some();
-        let (mut cursor, _lock) = self.cursor_and_lock()?;
+        let (mut cursor, lock) = self.cursor_and_lock(budget)?;
+        let deadline = lock.deadline;
         match refused {
-            Some(refused) => self.sync_to_record(&mut cursor, refused)?,
-            None => self.sync(&mut cursor)?,
+            Some(refused) => self.sync_to_record(&mut cursor, refused, deadline)?,
+            None => self.sync(&mut cursor, deadline)?,
         }
         if let (Some(reason), false) = (&cursor.refused, record_refusal) {
             return Err(ChainError::Broken {
@@ -1662,7 +1985,7 @@ impl ChainWriter {
             let reason = draft.detail["reason"].as_str().unwrap_or_default();
             cursor.refused = Some(refused_by_holder(reason));
         }
-        let appended = self.write_event(&mut cursor, draft)?;
+        let appended = self.write_event(&mut cursor, draft, deadline)?;
         Ok((appended, cursor.link.clone(), cursor.reset.clone()))
     }
 
@@ -1673,10 +1996,10 @@ impl ChainWriter {
     /// other writers or this one for long. A refusal fails the chain closed;
     /// no answer in time, or an unavailable holder, refuses this append and
     /// the next one tries again.
-    fn anchor_opening_if_due(&self) -> Result<(), ChainError> {
+    fn anchor_opening_if_due(&self, budget: Budget) -> Result<(), ChainError> {
         let pending = {
-            let (mut cursor, _lock) = self.cursor_and_lock()?;
-            self.sync(&mut cursor)?;
+            let (mut cursor, lock) = self.cursor_and_lock(budget)?;
+            self.sync(&mut cursor, lock.deadline)?;
             match (&cursor.file_id, cursor.opening_unanchored, &cursor.refused) {
                 (Some(file_id), true, None) => Some((file_id.clone(), cursor.reset.clone())),
                 _ => None,
@@ -1698,10 +2021,11 @@ impl ChainWriter {
                  holder did not hold it: {reason}"
             )));
         }
-        let (mut cursor, _lock) = self.cursor_and_lock()?;
+        let (mut cursor, lock) = self.cursor_and_lock(budget)?;
+        let deadline = lock.deadline;
         match &outcome {
-            AnchorOutcome::Refused { .. } => self.sync_to_record(&mut cursor, &at)?,
-            _ => self.sync(&mut cursor)?,
+            AnchorOutcome::Refused { .. } => self.sync_to_record(&mut cursor, &at, deadline)?,
+            _ => self.sync(&mut cursor, deadline)?,
         }
         if cursor.file_id.as_deref() != Some(at.file_id.as_str()) || !cursor.opening_unanchored {
             // Another writer recorded it, or the file changed meanwhile.
@@ -1713,6 +2037,7 @@ impl ChainWriter {
                 asserted_by_session: false,
                 ..EventDraft::new(AuditEventKind::Anchor, outcome.detail(&at))
             },
+            deadline,
         )?;
         cursor.opening_unanchored = false;
         if let AnchorOutcome::Refused { reason } = outcome {
@@ -1751,8 +2076,11 @@ impl ChainWriter {
     /// would have answered is not known, so from then on no answer is not
     /// taken for no holder: the refusals end when it answers, or when orceld
     /// restarts.
-    fn sync(&self, cursor: &mut Cursor) -> Result<(), ChainError> {
-        self.sync_to_end(cursor)?.map_or(Ok(()), Err)
+    ///
+    /// Opening the file is given up when it still waits at `deadline`, the
+    /// lock's.
+    fn sync(&self, cursor: &mut Cursor, deadline: Instant) -> Result<(), ChainError> {
+        self.sync_to_end(cursor, deadline)?.map_or(Ok(()), Err)
     }
 
     /// [`Self::sync`] to record that the holder refused the anchor `refused`:
@@ -1760,14 +2088,19 @@ impl ChainWriter {
     /// no answer, so that the refusal outlives this process. Then only if the
     /// file, read from its start, holds the record the anchor names (which no
     /// other file does) and the last one this writer had read of it.
-    fn sync_to_record(&self, cursor: &mut Cursor, refused: &AnchorRef) -> Result<(), ChainError> {
+    fn sync_to_record(
+        &self,
+        cursor: &mut Cursor,
+        refused: &AnchorRef,
+        deadline: Instant,
+    ) -> Result<(), ChainError> {
         let mut wanted = cursor.heads_of(&refused.file_id);
         wanted.push((refused.seq, refused.digest.clone()));
-        let Some(unchecked) = self.sync_to_end(cursor)? else {
+        let Some(unchecked) = self.sync_to_end(cursor, deadline)? else {
             return Ok(());
         };
         let failed = |error| io_error("read the chain", error);
-        let file = File::open(&self.path).map_err(failed)?;
+        let file = give_up_at(deadline, || File::open(&self.path)).map_err(failed)?;
         let mut scanner = Scanner::new(BufReader::new(file));
         while let Step::Event(event, _) = scanner.step().map_err(failed)? {
             wanted.retain(|(seq, digest)| (*seq, digest) != (event.seq, &event.digest));
@@ -1780,12 +2113,18 @@ impl ChainWriter {
     }
 
     /// [`Self::sync`], and as a value why the check it owes could not be made.
-    fn sync_to_end(&self, cursor: &mut Cursor) -> Result<Option<ChainError>, ChainError> {
+    fn sync_to_end(
+        &self,
+        cursor: &mut Cursor,
+        deadline: Instant,
+    ) -> Result<Option<ChainError>, ChainError> {
         if !cursor.verified {
             cursor.start_over();
         }
         if let Some(known) = cursor.file_id.clone() {
-            match opening_of(&self.path).map_err(|error| io_error("read the chain", error))? {
+            match opening_of(&self.path, deadline)
+                .map_err(|error| io_error("read the chain", error))?
+            {
                 Some((opening, _)) if opening.digest == known => {}
                 Some((_, Some(link))) if link.previous_file_id == known => {
                     // Moved aside and continued by a linked file, which must
@@ -1821,7 +2160,7 @@ impl ChainWriter {
                 }
             }
         }
-        let file = match File::open(&self.path) {
+        let file = match give_up_at(deadline, || File::open(&self.path)) {
             Ok(file) => Some(file),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(io_error("open the chain", error)),
@@ -1921,9 +2260,9 @@ impl ChainWriter {
         }
         cursor.verified = true;
         if let Some(bytes) = torn {
-            self.quarantine_tail(cursor, &bytes)?;
+            self.quarantine_tail(cursor, &bytes, deadline)?;
         }
-        self.open_file_if_empty(cursor)?;
+        self.open_file_if_empty(cursor, deadline)?;
         let (true, Some(file_id)) = (cursor.check_owed, cursor.file_id.clone()) else {
             return Ok(None);
         };
@@ -2026,7 +2365,12 @@ impl ChainWriter {
 
     /// Moves a torn last line aside, cuts it from the chain and records
     /// both in the chain.
-    fn quarantine_tail(&self, cursor: &mut Cursor, bytes: &[u8]) -> Result<(), ChainError> {
+    fn quarantine_tail(
+        &self,
+        cursor: &mut Cursor,
+        bytes: &[u8],
+        deadline: Instant,
+    ) -> Result<(), ChainError> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -2037,12 +2381,27 @@ impl ChainWriter {
         kept.write_all(bytes)
             .and_then(|()| kept.sync_all())
             .map_err(|error| io_error(action, error))?;
-        OpenOptions::new()
-            .write(true)
-            .open(&self.path)
-            .and_then(|file| file.set_len(cursor.len).and_then(|()| file.sync_all()))
-            .map_err(|error| io_error("cut the torn tail", error))?;
-        self.open_file_if_empty(cursor)?;
+        // The open and the cut are given up when they wait; the flush that
+        // follows is not. When the tail is not cut, the copy just made is
+        // named: the next try makes another.
+        give_up_at(deadline, || {
+            let file = OpenOptions::new().write(true).open(&self.path)?;
+            file.set_len(cursor.len).map(|()| file)
+        })
+        .and_then(|file| file.sync_all())
+        .map_err(|error| {
+            let why = match io_error("cut the torn tail", error) {
+                ChainError::Busy => "cut the torn tail: it was given up at its deadline".to_owned(),
+                ChainError::Io(text) => text,
+                other => other.to_string(),
+            };
+            ChainError::Io(format!(
+                "{why}; {name}, a copy of the torn tail made beside the chain, stays: the tail \
+                 is still in the chain, and the next try copies it again, so {name} can be \
+                 deleted"
+            ))
+        })?;
+        self.open_file_if_empty(cursor, deadline)?;
         let detail = json!({
             "action": "quarantined_torn_tail",
             "bytes": bytes.len(),
@@ -2055,25 +2414,38 @@ impl ChainWriter {
                 asserted_by_session: false,
                 ..EventDraft::new(AuditEventKind::Rotation, detail)
             },
+            deadline,
         )
         .map(|_| ())
     }
 
     /// Opens a first file where there is no record.
-    fn open_file_if_empty(&self, cursor: &mut Cursor) -> Result<(), ChainError> {
+    fn open_file_if_empty(&self, cursor: &mut Cursor, deadline: Instant) -> Result<(), ChainError> {
         if cursor.next_seq > 0 {
             return Ok(());
         }
         GENESIS_PREV_DIGEST.clone_into(&mut cursor.head);
-        self.write_event(cursor, opening_draft(&self.log, None, None, None))
+        self.write_event(cursor, opening_draft(&self.log, None, None, None), deadline)
             .map(|_| ())
     }
 
-    fn write_event(&self, cursor: &mut Cursor, draft: EventDraft) -> Result<Appended, ChainError> {
+    /// Appends `draft`, flushed to disk; opening the file is given up when it
+    /// still waits at `deadline`.
+    fn write_event(
+        &self,
+        cursor: &mut Cursor,
+        draft: EventDraft,
+        deadline: Instant,
+    ) -> Result<Appended, ChainError> {
         let (event, line) = event_line(draft, cursor.next_seq, &cursor.head)?;
-        let written = crate::open_options()
-            .open(&self.path)
-            .and_then(|mut file| file.write_all(&line).and_then(|()| file.sync_data()));
+        // Only the open is given up: once a byte may be written, the write
+        // and its flush run to their end, so a given-up append (Busy) wrote
+        // nothing. The test step runs after the open, outside its bound.
+        let mut file = give_up_at(deadline, || crate::open_options().open(&self.path))
+            .map_err(|error| io_error("open the chain", error))?;
+        let written = step("writing")
+            .and_then(|()| file.write_all(&line))
+            .and_then(|()| file.sync_data());
         if let Err(error) = written {
             // Part of the line may be on disk: read the file again next time.
             cursor.verified = false;
@@ -2192,8 +2564,8 @@ pub struct MovedAside {
 /// linked file. A continuation, never a clean slate: everything the old
 /// file held stays, and the gap is recorded.
 pub fn move_aside(path: &Path, log: &str) -> Result<MovedAside, ChainError> {
-    let (place, _lock) = lock_place(path)?;
-    let file = open_old(&place)?
+    let (place, lock) = lock_place(path)?;
+    let file = open_old(&place, lock.deadline)?
         .ok_or_else(|| io_error("open the chain", io::ErrorKind::NotFound.into()))?;
     let mut scanner = Scanner::new(BufReader::new(&file));
     let mut stopped = "end".to_owned();
@@ -2230,7 +2602,7 @@ pub fn move_aside(path: &Path, log: &str) -> Result<MovedAside, ChainError> {
         link: link.as_ref(),
         reset: None,
     };
-    let (moved_to, file_id) = replace_file(&place, path, Some(old), opening)?;
+    let (moved_to, file_id) = replace_file(&place, path, Some(old), opening, &lock)?;
     Ok(MovedAside {
         moved_to: moved_to.unwrap_or_default(),
         link,
@@ -2271,13 +2643,13 @@ pub fn open_after_reset(path: &Path, log: &str, reset: Value) -> Result<ResetOpe
 /// whole copy of the old file stays).
 pub fn prepare_reset(path: &Path, log: &str) -> Result<ResetReady, ChainError> {
     let (place, lock) = lock_place(path)?;
-    let old = open_old(&place)?.map(|file| Old {
+    let old = open_old(&place, lock.deadline)?.map(|file| Old {
         file,
         what: "quarantine-reset-",
         action: "move the abandoned chain aside",
         stopped: "abandoned by an owner anchor reset".to_owned(),
     });
-    let ready = prepare(&place, path, old)?;
+    let ready = prepare(&place, path, old, lock.deadline)?;
     Ok(ResetReady {
         ready,
         _lock: lock,
@@ -2309,11 +2681,12 @@ impl fmt::Debug for ResetReady {
 
 impl ResetReady {
     /// Opens the new first file, naming `reset` (the holder's reset record),
-    /// and puts it at the chain's path with one rename.
+    /// and puts it at the chain's path with one rename, which is given up when
+    /// it still waits [`LOCK_WAIT`] from now.
     pub fn open(self, reset: Value) -> Result<ResetOpened, ChainError> {
         // The lock is let go before the folder.
         let Self {
-            ready,
+            mut ready,
             place,
             _lock,
             path,
@@ -2324,12 +2697,14 @@ impl ResetReady {
             link: None,
             reset: Some(reset),
         };
+        ready.deadline = Instant::now() + LOCK_WAIT;
         let (moved_to, file_id) = finish(&place, &path, ready, opening)?;
         Ok(ResetOpened { moved_to, file_id })
     }
 
     /// Gives the reset up (it was not asked for, or refused): takes the
-    /// names made ready away again. An error tells which could not be.
+    /// names made ready away again, giving up a delete that still waits
+    /// [`LOCK_WAIT`] from now. An error tells which could not be.
     pub fn abandon(self) -> Result<(), ChainError> {
         let Self {
             mut ready,
@@ -2337,6 +2712,7 @@ impl ResetReady {
             _lock,
             ..
         } = self;
+        ready.deadline = Instant::now() + LOCK_WAIT;
         let Left { told, changed } = ready.undo();
         drop(ready);
         drop(_lock);

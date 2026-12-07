@@ -10,10 +10,12 @@
 //! current user and login session, and the kernel-reported credentials of a
 //! local socket peer.
 //! `swap` replaces one file in its directory and keeps the old one.
+//! `deadline` gives up a file operation that still waits at a deadline.
 //! `signature` reports, for display only, who signed an executable image file.
 
 #[cfg(any(windows, test))]
 mod acl;
+pub mod deadline;
 pub mod files;
 pub mod legacy;
 #[cfg(target_os = "macos")]

@@ -142,7 +142,30 @@ fn native_adapter_implements_no_actuation_capture_or_input() {
     unavailable(native.select_element(1, "1", true));
     unavailable(native.toggle_element(1, "1", true));
     unavailable(native.scroll_element(1, "1", "down", 1));
-    unavailable(native.execute_click(1, 1, 1));
+    let point = FramePoint {
+        x: 1,
+        y: 1,
+        frame_width: 8,
+        frame_height: 6,
+    };
+    unavailable(native.execute_click(
+        1,
+        point,
+        &ExecuteTarget {
+            runtime_id: "1".to_owned(),
+            control_type: "Button".to_owned(),
+            automation_id: String::new(),
+            name: String::new(),
+            pattern: ActivationPattern::Invoke,
+        },
+    ));
+    assert_eq!(
+        native
+            .element_at_point(1, point)
+            .expect_err("not live")
+            .code,
+        FailureCode::ProviderUnavailable
+    );
     assert_eq!(
         native.capture_window(1).expect_err("not live").code,
         FailureCode::ProviderUnavailable

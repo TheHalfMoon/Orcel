@@ -665,6 +665,12 @@ fn gone_on_unix(path: &Path, error: &std::io::Error) -> bool {
 }
 
 fn reject_links(dir: &Path, is_root: bool) -> Result<(), LifecycleError> {
+    reject_links_in(dir, is_root, "the Orcel install tree")
+}
+
+/// [`reject_links`] for the tree named `tree` in its refusal, such as the
+/// Full User authority folder.
+pub(crate) fn reject_links_in(dir: &Path, is_root: bool, tree: &str) -> Result<(), LifecycleError> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if !is_root && gone_on_unix(dir, &error) => return Ok(()),
@@ -686,12 +692,12 @@ fn reject_links(dir: &Path, is_root: bool) -> Result<(), LifecycleError> {
         };
         if metadata.file_type().is_symlink() || manifest::is_reparse_point(&metadata) {
             return Err(LifecycleError::state(format!(
-                "the Orcel install tree contains a link or reparse point and will not be modified: {}",
+                "{tree} contains a link or reparse point and will not be modified: {}",
                 path.display()
             )));
         }
         if metadata.is_dir() {
-            reject_links(&path, false)?;
+            reject_links_in(&path, false, tree)?;
         }
     }
     Ok(())

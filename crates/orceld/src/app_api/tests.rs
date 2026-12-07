@@ -2504,15 +2504,37 @@ fn f4_every_task_stop_attempt_is_audited_with_its_caller() {
             &request(method, json!({ "task_id": task })),
         ));
     }
-    let read = || -> Vec<Value> {
+    let read_all = || -> Vec<Value> {
         std::fs::read_to_string(&audit_path)
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
     };
+    // A stop whose dispatch record the chain did not take also leaves a
+    // `DISPATCHED_UNRECORDED` plain line, with the same caller, before its
+    // outcome. (Where the chain refuses the caller's start generation, as
+    // it does a Windows creation time, every attempt leaves one.) The
+    // outcomes are checked here; those lines are checked below.
+    let read = || -> Vec<Value> {
+        read_all()
+            .into_iter()
+            .filter(|record| record["outcome"] != "DISPATCHED_UNRECORDED")
+            .collect()
+    };
     let records = read();
     assert_eq!(records.len(), attempts.len(), "{records:?}");
+    for unrecorded in read_all()
+        .iter()
+        .filter(|record| record["outcome"] == "DISPATCHED_UNRECORDED")
+    {
+        assert_eq!(unrecorded["operation"], "task.stop", "{unrecorded}");
+        assert_eq!(
+            unrecorded["caller"]["pid"],
+            std::process::id(),
+            "{unrecorded}"
+        );
+    }
     let own_exe = std::env::current_exe().unwrap();
     let own_name = own_exe
         .file_name()

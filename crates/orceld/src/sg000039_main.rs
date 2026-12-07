@@ -137,6 +137,9 @@ mod fs_mutation;
 mod full_control_dispatch;
 #[cfg(test)]
 mod full_control_dispatch_tests;
+// Founder decision of 2026-12-02: Git in separately authorized operation
+// classes; the class gate and the execution evidence in the audit chain.
+mod git_classes;
 mod git_fetch;
 mod git_mutation;
 mod git_push;
@@ -431,6 +434,42 @@ fn advance_epoch_and_stop_browsers(
     Ok(epoch)
 }
 
+/// The emergency revoke's steps after the approval epoch moved: Full User
+/// desktop authority, then the remote-session leases. An emergency stop
+/// never skips a revoke: every step runs even when an earlier one failed
+/// (for example a Full User key that is refused as not private), and all
+/// the failures are reported together.
+fn revoke_every_authority<L>(
+    full_user: impl FnOnce() -> Result<Option<u64>, String>,
+    remote_leases: impl FnOnce() -> Result<L, String>,
+) -> Result<(Option<u64>, L), ProviderError> {
+    let full_user = full_user();
+    let remote_leases = remote_leases();
+    match (full_user, remote_leases) {
+        (Ok(full_user), Ok(remote_leases)) => Ok((full_user, remote_leases)),
+        (full_user, remote_leases) => {
+            let mut failures = Vec::new();
+            if let Err(message) = &full_user {
+                failures.push(format!(
+                    "Full User desktop authority could not be revoked: {message}"
+                ));
+            }
+            if let Err(message) = &remote_leases {
+                failures.push(format!(
+                    "remote-session leases could not be revoked: {message}"
+                ));
+            }
+            Err(ProviderError::new(
+                FailureCode::InternalError,
+                format!(
+                    "emergency revoke advanced the approval epoch and attempted every revoke, but {}",
+                    failures.join("; ")
+                ),
+            ))
+        }
+    }
+}
+
 /// CR-01 `request.completed` event data: the request's shape and outcome,
 /// never its arguments or result.
 fn request_event(response: &ResponseEnvelope, shape: Option<(String, String)>) -> Value {
@@ -461,8 +500,10 @@ fn app_api_capabilities(approval_available: bool) -> Vec<Value> {
     };
     vec![
         json!({ "id": "fs", "state": "available", "reason": null }),
-        match orcel_provider_git::confinement::require() {
-            Ok(()) => json!({ "id": "git", "state": "available", "reason": null }),
+        // Review of #885: Git is available only when the pinned Git program
+        // is found.
+        match orcel_provider_git::git_program() {
+            Ok(_) => json!({ "id": "git", "state": "available", "reason": null }),
             Err(error) => json!({ "id": "git", "state": "unavailable", "reason": error.message }),
         },
         json!({ "id": "clipboard", "state": "available", "reason": null }),
@@ -590,6 +631,14 @@ fn handle_envelope(
     // SG132_SLICE8.md: Full Control requests (`fc.*`) are local only. A
     // remote one is refused here, before any remote-session lease, policy
     // or dispatch step, and no `fc.*` request reaches the Safe dispatcher.
+    // Founder decision of 2026-12-02: a Git request (`git.*`, `fc.git`)
+    // whose class is not offered, or that names no Git operation Orcel
+    // offers, is refused here, before any remote-session lease, policy,
+    // approval or journal step.
+    if let Some(Err(error)) = git_classes::gate(&request) {
+        let _ = audit.record(&request, POLICY_REVISION, "DENIED");
+        return ResponseEnvelope::failure(request.request_id, error.code, error.message);
+    }
     if fc_requests::is_request(&request.capability) {
         return handle_full_control(
             policy,
@@ -599,16 +648,6 @@ fn handle_envelope(
             remote.is_some(),
             profile.as_deref(),
         );
-    }
-    // Founder decision of 2026-11-23: Git is off until it runs confined. A
-    // Git request, local or remote, is refused before any remote-session
-    // lease, policy, approval or journal step (`fc.git` above, by its own
-    // argument check; the provider refuses again for every other path).
-    if request.capability.starts_with("git.") {
-        if let Err(error) = orcel_provider_git::confinement::require() {
-            let _ = audit.record(&request, POLICY_REVISION, "DENIED");
-            return ResponseEnvelope::failure(request.request_id, error.code, error.message);
-        }
     }
     // SG-000108 slice 3c: a live shape the gate admitted (local,
     // `browser_structured`) is authorized in its live form and dispatched to
@@ -754,6 +793,23 @@ fn handle_envelope(
                 "requested workspace is not configured",
             );
         }
+        if takes_authority_away(&request) {
+            // A revoke runs whether or not it is recorded (see
+            // `run_taking_away`).
+            return run_taking_away(audit, request, POLICY_REVISION, |request| {
+                ctx.as_ref()
+                    .map_err(|error| ProviderError::new(error.code.clone(), error.message.clone()))
+                    .and_then(|ctx| {
+                        let trust_store = load_trust_store()?;
+                        remote_lease::dispatch_lease_management(
+                            ctx,
+                            approval,
+                            &trust_store,
+                            request,
+                        )
+                    })
+            });
+        }
         if let Err(refused) = audit_before_dispatch(audit, &request, POLICY_REVISION) {
             return *refused;
         }
@@ -886,23 +942,19 @@ fn handle_browser_lease(
     // authority service.
     let _ = approval;
     // WP1-03: the dispatch record first. A revoke only takes authority away,
-    // so, like `task.stop`, it is never withheld for want of a record: it
-    // runs, its outcome is `DISPATCHED_UNRECORDED` in the plain log, and the
-    // caller gets its real result.
-    let revoke = request.capability == "browser.lease.revoke";
-    let unrecorded = if revoke {
-        audit.record_dispatch(&request, POLICY_REVISION).is_err()
-    } else {
-        if let Err(refused) = audit_before_dispatch(audit, &request, POLICY_REVISION) {
-            return *refused;
-        }
-        false
-    };
+    // so, like `task.stop`, it is never withheld for want of a record (see
+    // `run_taking_away`).
+    if takes_authority_away(&request) {
+        return run_taking_away(audit, request, POLICY_REVISION, |request| {
+            let manager = authority_link::ServiceLeaseManager::for_this_build();
+            browser_lease::dispatch_management(&manager, request, orcel_approval::now_ms())
+        });
+    }
+    if let Err(refused) = audit_before_dispatch(audit, &request, POLICY_REVISION) {
+        return *refused;
+    }
     let manager = authority_link::ServiceLeaseManager::for_this_build();
     let result = browser_lease::dispatch_management(&manager, &request, orcel_approval::now_ms());
-    if unrecorded {
-        return finish_unrecorded(audit, request, result);
-    }
     finish(audit, request, POLICY_REVISION, result)
 }
 
@@ -1028,6 +1080,22 @@ fn handle_request(
         }
     };
 
+    if takes_authority_away(&request) {
+        // A trust revoke or the emergency revoke runs whether or not it is
+        // recorded (see `run_taking_away`).
+        return run_taking_away(audit, request, decision.policy_revision, |request| {
+            let browser_resolver = browser::system_resolver();
+            let mut stores = DefaultStores::default();
+            dispatch_with(
+                policy,
+                &decision.workspace,
+                approval,
+                &mut stores,
+                request,
+                &browser_resolver,
+            )
+        });
+    }
     if let Err(refused) = audit_before_dispatch(audit, &request, decision.policy_revision) {
         return *refused;
     }
@@ -1053,6 +1121,13 @@ fn handle_request(
 /// dispatch is refused, until the operator runs `orceld audit-verify` to
 /// see why and `orceld audit-move-aside`, which keeps the file and opens a
 /// new one linked to its last verifiable record.
+///
+/// The record waits for the chain's lock while the line of writers ahead
+/// of it in this orceld keeps moving, up to 60 s for the whole record (one
+/// record takes the lock two or three times; the bound covers them all,
+/// see `orcel_audit::LockWait`). A request that only takes authority away
+/// ([`takes_authority_away`]) never comes here: it is never refused for
+/// want of a record, see [`run_taking_away`].
 pub(crate) fn audit_before_dispatch(
     audit: &AuditLogger,
     request: &RequestEnvelope,
@@ -1070,19 +1145,115 @@ pub(crate) fn audit_before_dispatch(
         })
 }
 
+/// Whether `request` only takes authority away (a revoke of a lease, of a
+/// workspace's trust, or the emergency revoke), so that its audit records
+/// must not wait long for the chain's lock behind ordinary ones. (`task.stop`
+/// on the app API is recorded the same way, in `app_api`.)
+pub(crate) fn takes_authority_away(request: &RequestEnvelope) -> bool {
+    matches!(
+        (request.capability.as_str(), request.operation.as_str()),
+        ("browser.lease.revoke", "revoke")
+            | ("remote.lease.revoke", "revoke")
+            | ("workspace.trust.revoke", "revoke")
+            | ("trust.revoke_emergency", "revoke")
+    )
+}
+
+/// WP1-03 for a request that only takes authority away
+/// ([`takes_authority_away`]): its dispatch record first; then `run`,
+/// whether or not that record was written, since refusing a revoke for
+/// want of a record would leave the authority in place; then its outcome.
+/// Granting authority is not done here and stays refused without a
+/// record ([`audit_before_dispatch`]).
+///
+/// The dispatch record waits for the chain's lock about 1 s at most
+/// (`LockWait::Brief`), still first whenever the lock is free; the outcome
+/// record at most 10 s (`AuditLogger::taking_authority_away`). Each bound
+/// is per record, over every attempt it makes to take the lock (an anchor
+/// marker the record makes due included), never behind a long line of
+/// ordinary records. (On Windows, a step under the lock that waits on
+/// another program's opportunistic lock still gets about 1 s when it begins
+/// near that bound, so a dispatch record can then take about 2 s.) The caller
+/// always gets the real result: a revoke that ran is never reported failed
+/// because a record was not written. What the chain did not take is kept
+/// in the plain log for later: `DISPATCHED_UNRECORDED` when the dispatch
+/// record failed, or the outcome's own plain line (written whether or not
+/// the chain took it) when only the outcome record failed; and on stderr.
+pub(crate) fn run_taking_away(
+    audit: &AuditLogger,
+    request: RequestEnvelope,
+    policy_revision: &str,
+    run: impl FnOnce(&RequestEnvelope) -> Result<Value, ProviderError>,
+) -> ResponseEnvelope {
+    let audit = audit.taking_authority_away();
+    // Record first, but wait for the chain only about a second: the revoke
+    // runs either way, so a longer wait would only delay it.
+    let recorded = audit
+        .waiting(orcel_audit::LockWait::Brief)
+        .record_dispatch(&request, policy_revision)
+        .is_ok();
+    let result = run(&request);
+    if !recorded {
+        eprintln!(
+            "orceld: {} ran although its dispatch record could not be written to the audit chain",
+            request.capability
+        );
+        return finish_unrecorded(&audit, request, policy_revision, result);
+    }
+    let state = match &result {
+        Ok(_) => "SUCCESS",
+        Err(error) => outcome_state(error),
+    };
+    if let Err(error) = audit.record(&request, policy_revision, state) {
+        eprintln!(
+            "orceld: the outcome of {} ({state}) could not be written to the audit chain: {error}",
+            request.capability
+        );
+    }
+    respond(request, policy_revision, result)
+}
+
 /// The response of an authority-reducing request (a revoke) that ran
 /// although its dispatch record could not be written: the plain log says
-/// `DISPATCHED_UNRECORDED` (the chain cannot take it), and the caller gets
-/// the real result, never an internal error for want of a record.
+/// `DISPATCHED_UNRECORDED`, synced to disk before the chain is tried
+/// again (about 1 s at most), and the caller gets the real result, never
+/// an internal error for want of a record.
 fn finish_unrecorded(
     audit: &AuditLogger,
     request: RequestEnvelope,
+    policy_revision: &str,
     result: Result<Value, ProviderError>,
 ) -> ResponseEnvelope {
-    let _ = audit.record(&request, POLICY_REVISION, "DISPATCHED_UNRECORDED");
+    let _ = audit
+        .waiting(orcel_audit::LockWait::Brief)
+        .record_unrecorded_dispatch(&request, policy_revision, None);
+    respond(request, policy_revision, result)
+}
+
+/// The caller's response for `result`, recorded or not.
+fn respond(
+    request: RequestEnvelope,
+    policy_revision: &str,
+    result: Result<Value, ProviderError>,
+) -> ResponseEnvelope {
     match result {
-        Ok(value) => ResponseEnvelope::success(&request, value, POLICY_REVISION),
+        Ok(value) => ResponseEnvelope::success(&request, value, policy_revision),
         Err(error) => ResponseEnvelope::failure(request.request_id, error.code, error.message),
+    }
+}
+
+/// The audit outcome of a dispatch that failed with `error`.
+fn outcome_state(error: &ProviderError) -> &'static str {
+    match error.code {
+        FailureCode::ApprovalDenied => "APPROVAL_DENIED",
+        FailureCode::ApprovalUnavailable => "APPROVAL_UNAVAILABLE",
+        FailureCode::TargetStale => "TARGET_STALE",
+        FailureCode::HumanVerificationRequired => "HUMAN_VERIFICATION_REQUIRED",
+        FailureCode::HumanTakeover => "HUMAN_TAKEOVER",
+        FailureCode::ProcessTimeout => "PROCESS_TIMEOUT",
+        FailureCode::ProcessTerminationUnverified => "PROCESS_TERMINATION_UNVERIFIED",
+        FailureCode::OutputLimit => "OUTPUT_LIMIT",
+        _ => "FAILED",
     }
 }
 
@@ -1093,6 +1264,23 @@ fn finish(
     policy_revision: &str,
     result: Result<Value, ProviderError>,
 ) -> ResponseEnvelope {
+    // Founder decision of 2026-12-02: what a Git request did (its class and
+    // the refs and object ids Git reported) goes to the audit chain before
+    // its outcome record. A success whose evidence cannot be written is
+    // answered as an audit failure.
+    if let Some(Ok(class)) = git_classes::gate(&request) {
+        let written = audit
+            .chain()
+            .append(git_classes::evidence(&request, class, &result));
+        if let (Err(error), Ok(_)) = (&written, &result) {
+            let _ = audit.record(&request, policy_revision, "AUDIT_REFUSED");
+            return ResponseEnvelope::failure(
+                request.request_id,
+                FailureCode::InternalError,
+                format!("audit write of the Git execution evidence failed: {error}"),
+            );
+        }
+    }
     match result {
         Ok(value) => {
             if let Err(error) = audit.record(&request, policy_revision, "SUCCESS") {
@@ -1105,17 +1293,7 @@ fn finish(
             ResponseEnvelope::success(&request, value, policy_revision)
         }
         Err(error) => {
-            let state = match error.code {
-                FailureCode::ApprovalDenied => "APPROVAL_DENIED",
-                FailureCode::ApprovalUnavailable => "APPROVAL_UNAVAILABLE",
-                FailureCode::TargetStale => "TARGET_STALE",
-                FailureCode::HumanVerificationRequired => "HUMAN_VERIFICATION_REQUIRED",
-                FailureCode::HumanTakeover => "HUMAN_TAKEOVER",
-                FailureCode::ProcessTimeout => "PROCESS_TIMEOUT",
-                FailureCode::ProcessTerminationUnverified => "PROCESS_TERMINATION_UNVERIFIED",
-                FailureCode::OutputLimit => "OUTPUT_LIMIT",
-                _ => "FAILED",
-            };
+            let state = outcome_state(&error);
             let _ = audit.record(&request, policy_revision, state);
             ResponseEnvelope::failure(request.request_id, error.code, error.message)
         }
@@ -1350,30 +1528,20 @@ fn dispatch_trust(
                 digest.clone(),
             );
             let epoch = advance_epoch_and_stop_browsers(approval, &prompt)?;
-            let full_control_epoch =
-                orcel_policy::full_control_store::revoke_default_if_present().map_err(|error| {
-                    ProviderError::new(
-                        FailureCode::InternalError,
-                        format!(
-                            "emergency revoke advanced the approval epoch but Full User desktop authority could not be revoked: {}",
-                            error.message
-                        ),
-                    )
-                })?;
-            let leases_revoked = orcel_policy::remote_session::default_lease_store_path()
-                .map_err(|error| state_unavailable("remote-session lease store", &error))
-                .and_then(|lease_path| {
-                    remote_lease::revoke_all(&lease_path, orcel_approval::now_ms())
-                })
-            .map_err(|error| {
-                ProviderError::new(
-                    FailureCode::InternalError,
-                    format!(
-                        "emergency revoke advanced the approval epoch but remote-session leases could not be revoked: {}",
-                        error.message
-                    ),
-                )
-            })?;
+            let (full_control_epoch, leases_revoked) = revoke_every_authority(
+                || {
+                    orcel_policy::full_control_store::revoke_default_if_present()
+                        .map_err(|error| error.message)
+                },
+                || {
+                    orcel_policy::remote_session::default_lease_store_path()
+                        .map_err(|error| state_unavailable("remote-session lease store", &error))
+                        .and_then(|lease_path| {
+                            remote_lease::revoke_all(&lease_path, orcel_approval::now_ms())
+                        })
+                        .map_err(|error| error.message)
+                },
+            )?;
             Ok(Some(json!({
                 "workspace_id": request.workspace_id,
                 "revoke_epoch": epoch,
@@ -2050,23 +2218,164 @@ mod tests {
         let _ = fs::remove_dir_all(browser_root);
     }
 
-    /// Founder decision of 2026-11-23: Git is off until it runs confined.
+    /// Review: with the audit chain held (busy), a workspace trust revoke, the
+    /// emergency revoke (its first step: the epoch, and every browser session
+    /// ended) and a lease revoke each still take effect through
+    /// `run_taking_away` within a few seconds (their dispatch records wait
+    /// about a second), give the caller their real result, and are noted
+    /// `DISPATCHED_UNRECORDED` in the plain log.
     #[test]
-    fn app_api_reports_git_unavailable() {
-        for approval_available in [false, true] {
-            let rows = app_api_capabilities(approval_available);
-            let git: Vec<_> = rows.iter().filter(|row| row["id"] == "git").collect();
-            assert_eq!(
-                git,
-                [&json!({
-                    "id": "git",
-                    "state": "unavailable",
-                    "reason": "Git is off until it runs confined",
-                })]
+    fn take_aways_take_effect_while_the_audit_chain_is_busy() {
+        use orcel_approval::test_support::{broker_with_presence, TestPresenceVerifier};
+        use orcel_approval::{ApprovalError, ApprovalPrompt, ApprovedToken, ConsumeExpectation};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Revoker;
+        impl ApprovalBroker for Revoker {
+            fn request_token(&self, _: &ApprovalPrompt) -> Result<ApprovedToken, ApprovalError> {
+                Err(ApprovalError {
+                    code: FailureCode::ApprovalUnavailable,
+                    message: "test".into(),
+                })
+            }
+            fn consume(
+                &self,
+                _: &ApprovedToken,
+                _: &ConsumeExpectation,
+                _: u64,
+            ) -> Result<(), ApprovalError> {
+                Err(ApprovalError {
+                    code: FailureCode::ApprovalUnavailable,
+                    message: "test".into(),
+                })
+            }
+            fn emergency_revoke(&self, _: &ApprovalPrompt) -> Result<u64, ApprovalError> {
+                Ok(7)
+            }
+        }
+        let shaped = |id: &str, capability: &str, operation: &str| RequestEnvelope {
+            version: INTERNAL_PROTOCOL_VERSION,
+            request_id: id.into(),
+            client_session_id: "session".into(),
+            workspace_id: "default".into(),
+            capability: capability.into(),
+            operation: operation.into(),
+            target: Some(".".into()),
+            arguments: json!({}),
+        };
+        let root = temp_root();
+        git(&root, &["init", "-b", "main"]);
+        let workspace = Workspace {
+            id: "default".into(),
+            root: fs::canonicalize(&root).expect("canonical"),
+        };
+        let policy = policy_for(&workspace);
+        let trust_path = temp_trust_path();
+        let mut trust_store = trust_store_at(&trust_path);
+        let approval_path = temp_trust_path();
+        let broker = broker_with_presence(approval_path.clone(), TestPresenceVerifier::verified());
+        let browser_root = temp_browser_root("busy-take-aways");
+        // Trusted first, while the chain is free.
+        dispatch(
+            &policy,
+            &workspace,
+            &broker,
+            &mut trust_store,
+            &shaped("grant", "workspace.trust.grant", "grant"),
+            &public_browser_resolver(),
+            &browser_root,
+        )
+        .expect("grant");
+        assert!(trust_store.get("default").trusted);
+        let audit_dir = temp_root();
+        let plain = audit_dir.join("audit.jsonl");
+        let audit = AuditLogger::new(&plain).expect("audit");
+        audit
+            .record(&shaped("first", "fs.search", "search"), "p1", "SUCCESS")
+            .expect("first record");
+        let held = orcel_audit::prepare_reset(audit.chain().path(), orcel_audit::ORCELD_LOG)
+            .expect("hold the chain");
+        let began = std::time::Instant::now();
+        let emergency = {
+            let audit = audit.clone();
+            let request = shaped("emergency", "trust.revoke_emergency", "revoke");
+            std::thread::spawn(move || {
+                live_dispatch::ENDED_CALLS.with(|calls| calls.borrow_mut().clear());
+                let prompt =
+                    ApprovalPrompt::new_strong("default", "rev", "emergency revoke", "w", "s", "d");
+                let response = run_taking_away(&audit, request, POLICY_REVISION, |_| {
+                    advance_epoch_and_stop_browsers(&Revoker, &prompt)
+                        .map(|epoch| json!({ "revoke_epoch": epoch }))
+                });
+                let ended = live_dispatch::ENDED_CALLS.with(|calls| calls.borrow().clone());
+                (response, ended)
+            })
+        };
+        let lease = {
+            let audit = audit.clone();
+            let request = shaped("lease", "browser.lease.revoke", "revoke");
+            std::thread::spawn(move || {
+                let revoked = AtomicBool::new(false);
+                let response = run_taking_away(&audit, request, POLICY_REVISION, |_| {
+                    revoked.store(true, Ordering::SeqCst);
+                    Ok(json!({ "revoked": ["bl-1"] }))
+                });
+                (response, revoked.load(Ordering::SeqCst))
+            })
+        };
+        let trust = run_taking_away(
+            &audit,
+            shaped("trust", "workspace.trust.revoke", "revoke"),
+            POLICY_REVISION,
+            |request| {
+                dispatch(
+                    &policy,
+                    &workspace,
+                    &broker,
+                    &mut trust_store,
+                    request,
+                    &public_browser_resolver(),
+                    &browser_root,
+                )
+            },
+        );
+        let (emergency, ended) = emergency.join().expect("the emergency revoke panicked");
+        let (lease, revoked) = lease.join().expect("the lease revoke panicked");
+        let took = began.elapsed();
+        drop(held);
+        let plain_text = fs::read_to_string(&plain).expect("plain log");
+        let still_trusted = trust_store.get("default").trusted;
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&audit_dir);
+        let _ = fs::remove_file(&trust_path);
+        let _ = fs::remove_file(&approval_path);
+        let _ = fs::remove_dir_all(&browser_root);
+        assert!(trust.error.is_none(), "{:?}", trust.error);
+        assert!(!still_trusted, "the trust revoke did not take effect");
+        assert!(emergency.error.is_none(), "{:?}", emergency.error);
+        assert_eq!(
+            emergency
+                .result
+                .as_ref()
+                .map(|result| result["revoke_epoch"].clone()),
+            Some(json!(7))
+        );
+        assert_eq!(ended, vec![browser_broker::EndReason::EmergencyStop]);
+        assert!(lease.error.is_none(), "{:?}", lease.error);
+        assert!(revoked, "the lease revoke did not run");
+        // Each dispatch record and each retry waits about a second at most,
+        // not the 10 s an outcome record may wait.
+        assert!(
+            took < std::time::Duration::from_secs(8),
+            "the take-aways took {took:?} with the chain busy"
+        );
+        for id in ["trust", "emergency", "lease"] {
+            let noted = format!("\"request_id\":\"{id}\"");
+            assert!(
+                plain_text
+                    .lines()
+                    .any(|line| line.contains(&noted) && line.contains("DISPATCHED_UNRECORDED")),
+                "{id} is not noted unrecorded: {plain_text}"
             );
-            assert!(rows
-                .iter()
-                .any(|row| row["id"] == "fs" && row["state"] == "available"));
         }
     }
 
@@ -3449,6 +3758,59 @@ mod sg000055_envelope_tests {
             .find("revoke_default_if_present")
             .map(|at| arm + at);
         assert!(stop.is_some() && stop < later);
+    }
+
+    /// MAC-M2-01 review: an emergency revoke attempts every revoke. A Full
+    /// User step that fails (a key refused as not private) still lets the
+    /// remote-session leases be revoked, and every failure is reported.
+    #[test]
+    fn emergency_revoke_attempts_every_step_and_reports_every_failure() {
+        let remote_ran = std::cell::Cell::new(false);
+        let error = revoke_every_authority(
+            || Err("full-control authority key is not private".into()),
+            || {
+                remote_ran.set(true);
+                Ok(3usize)
+            },
+        )
+        .unwrap_err();
+        assert!(remote_ran.get(), "the remote leases were skipped");
+        assert_eq!(error.code, FailureCode::InternalError);
+        assert!(error.message.contains("Full User desktop authority could not be revoked: full-control authority key is not private"), "{}", error.message);
+        assert!(!error.message.contains("remote-session leases could not"));
+
+        let error = revoke_every_authority(
+            || Err("key refused".into()),
+            || Err::<usize, _>("lease store unavailable".into()),
+        )
+        .unwrap_err();
+        assert!(error.message.contains("key refused"), "{}", error.message);
+        assert!(
+            error
+                .message
+                .contains("remote-session leases could not be revoked: lease store unavailable"),
+            "{}",
+            error.message
+        );
+
+        let full_ran = std::cell::Cell::new(false);
+        let error = revoke_every_authority(
+            || {
+                full_ran.set(true);
+                Ok(Some(4))
+            },
+            || Err::<usize, _>("lease store unavailable".into()),
+        )
+        .unwrap_err();
+        assert!(full_ran.get());
+        assert!(!error
+            .message
+            .contains("Full User desktop authority could not"));
+
+        assert_eq!(
+            revoke_every_authority(|| Ok(None), || Ok::<_, String>(0usize)).unwrap(),
+            (None, 0)
+        );
     }
 
     /// SG-000135 OB-02: the broker shapes reach the broker only through the
