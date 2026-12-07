@@ -1171,7 +1171,9 @@ pub(crate) fn takes_authority_away(request: &RequestEnvelope) -> bool {
 /// record at most 10 s (`AuditLogger::taking_authority_away`). Each bound
 /// is per record, over every attempt it makes to take the lock (an anchor
 /// marker the record makes due included), never behind a long line of
-/// ordinary records. The caller
+/// ordinary records. (On Windows, a step under the lock that waits on
+/// another program's opportunistic lock still gets about 1 s when it begins
+/// near that bound, so a dispatch record can then take about 2 s.) The caller
 /// always gets the real result: a revoke that ran is never reported failed
 /// because a record was not written. What the chain did not take is kept
 /// in the plain log for later: `DISPATCHED_UNRECORDED` when the dispatch
