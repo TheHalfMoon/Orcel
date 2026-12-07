@@ -106,6 +106,14 @@ pub fn token_facts(token: &Owned) -> Result<(String, u64, u32, bool), AuthorityE
     let stats = token_info(token, TokenStatistics)?;
     // SAFETY: the buffer holds a TOKEN_STATISTICS.
     let luid = unsafe { (*(stats.as_ptr() as *const TOKEN_STATISTICS)).AuthenticationId };
+    // The logon LUID as one u64. It goes into the audit record
+    // (`Observed::logon_session_id`) and the signed lease body
+    // (`LeaseBody::logon_session_id`), both encoded as canonical JSON, which
+    // takes integers only up to 2^53 - 1. LUIDs are allocated upward from
+    // boot, so in practice the high part is 0 and the value is far below
+    // that, but Windows does not guarantee it. A value past the range would
+    // make the canonical encoding fail, so the record or lease is refused
+    // (fail closed); it is never silently left out of the chain.
     let logon = ((luid.HighPart as u32 as u64) << 32) | luid.LowPart as u64;
     let session = token_info(token, TokenSessionId)?;
     let ts_session = session.first().map(|word| *word as u32).unwrap_or(u32::MAX);

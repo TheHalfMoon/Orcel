@@ -371,6 +371,15 @@ impl AuditLogger {
 /// The chain's event for one plain record: the same fields, with the
 /// target and the caller's executable as labels and digests (spec 4.8).
 /// `dispatching` marks the record written before dispatch.
+///
+/// The caller's start generation is written as a decimal string (the plain
+/// log keeps the number). Canonical JSON takes integers only up to
+/// `2^53 - 1`, and a Windows start generation (a process creation time,
+/// about `1.3e17`) is past that, so as a number it could never be encoded
+/// and the record was refused. The string holds the same exact value for
+/// every platform. Records written before this change hold a JSON number
+/// (only where it was in range: Linux and macOS); both forms verify, since
+/// the digest covers whatever the record holds.
 fn chain_draft(
     event: &AuditEvent<'_>,
     request: &RequestEnvelope,
@@ -388,7 +397,7 @@ fn chain_draft(
         let executable = caller.executable.as_deref();
         serde_json::json!({
             "pid": caller.pid,
-            "start_generation": caller.start_generation,
+            "start_generation": caller.start_generation.to_string(),
             "generation_source": field_text(&caller.generation_source, MAX_FIELD_CHARS),
             "executable_name": executable.ok().and_then(image_name),
             "executable_sha256": executable.ok().map(|path| sha256_hex(path.as_bytes())),
