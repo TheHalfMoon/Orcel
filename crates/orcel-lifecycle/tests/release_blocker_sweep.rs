@@ -456,6 +456,12 @@ fn only_the_documented_ignored_tests_exist() {
                         && line.contains(
                             "requires the built browser worker and Edge; run by npm run browser-launcher:native",
                         ))
+                    // SG-000108: the Windows-only OS network confinement
+                    // evidence tests (AppContainer sockets and the engine).
+                    || (relative == "crates/orcel-browser-host/src/os_network_native_tests.rs"
+                        && line.contains(
+                            "native OS network evidence (needs ORCEL_SG108_NODE and an installed engine); run by npm run browser-launcher:native",
+                        ))
                     // SG-000128 slice 3: the Windows-only Tier C act test,
                     // run by the BM-02 Tier C GUI CI job.
                     || (relative == "crates/orceld/src/bm02_tier_c_act_tests.rs"
@@ -1761,16 +1767,6 @@ const TRANSIENT_TEMP_USES: &[(&str, &str, &str)] = &[
         "uninstall moves the running CLI out of the install root so the root can be removed",
     ),
     (
-        "crates/orcel-provider-git/src/mutation.rs",
-        "let path = std::env::temp_dir().join(format!(",
-        "empty hooks directory, created exclusively per git invocation and removed on drop",
-    ),
-    (
-        "crates/orcel-provider-git/src/push.rs",
-        "let path = std::env::temp_dir().join(format!(",
-        "empty hooks directory, created exclusively per push and removed on drop",
-    ),
-    (
         "crates/orcel-provider-git/src/push.rs",
         "let dir = std::env::temp_dir().join(format!(",
         "per-push askpass directory, created exclusively and removed on drop",
@@ -2129,6 +2125,10 @@ const STATE_ROOT_RESOLVERS: &[(&str, &str)] = &[
     (
         "crates/orceld/src/document_parse.rs",
         "document parsing's scratch",
+    ),
+    (
+        "crates/orcel-provider-git/src/hooks.rs",
+        "the empty Git hooks folders",
     ),
     (
         "crates/orceld/src/mutation_journal.rs",
@@ -2793,6 +2793,68 @@ fn the_app_api_client_crate_reaches_no_release_binary() {
     assert!(
         hits.is_empty(),
         "orcel-app-api-client must stay out of every release build:\n{}",
+        hits.join("\n")
+    );
+}
+
+/// WFP feasibility prototype (WFP_BROWSER_CONFINEMENT.md): `crates/orcel-wfp`
+/// never reaches a release binary. It is a root workspace member only so the
+/// elevated Windows CI step can build its tests. No other manifest may depend
+/// on it, no lock file package may list it, its `wfp-prototype` feature is
+/// never a default, and only its own files, `ci.yml` and documentation name
+/// that feature.
+#[test]
+fn the_wfp_prototype_crate_reaches_no_release_binary() {
+    const CRATE: &str = "orcel-wfp";
+    const OWN_DIR: &str = "crates/orcel-wfp/";
+    let root = repo_root();
+    let mut hits = Vec::new();
+    for manifest in ["Cargo.toml", "Cargo.lock"] {
+        let text = fs::read_to_string(root.join(manifest))
+            .unwrap()
+            .replace("\r\n", "\n");
+        if manifest == "Cargo.toml" {
+            for line in text.lines().filter(|line| line.contains(CRATE)) {
+                if line.trim() != "\"crates/orcel-wfp\"," {
+                    hits.push(format!("{manifest}: {}", line.trim()));
+                }
+            }
+        } else {
+            for block in text.split("\n[[package]]\n") {
+                let own = block.starts_with(&format!("name = \"{CRATE}\"\n"));
+                if !own && block.contains(&format!(" \"{CRATE}")) {
+                    hits.push(format!(
+                        "{manifest}: {}",
+                        block.lines().next().unwrap_or_default()
+                    ));
+                }
+            }
+        }
+    }
+    for (relative, text) in text_files(&root) {
+        if relative.starts_with(OWN_DIR) || relative == "Cargo.toml" {
+            continue;
+        }
+        if relative.ends_with("Cargo.toml") && text.contains(CRATE) {
+            hits.push(format!("{relative}: names {CRATE}"));
+        }
+        let documentation = relative.ends_with(".md");
+        if text.contains("wfp-prototype")
+            && !documentation
+            && relative != ".github/workflows/ci.yml"
+        {
+            hits.push(format!("{relative}: names the wfp-prototype feature"));
+        }
+    }
+    let own = fs::read_to_string(root.join("crates/orcel-wfp/Cargo.toml")).unwrap();
+    assert!(
+        !own.lines()
+            .any(|line| line.trim_start().starts_with("default")),
+        "orcel-wfp must have no default features"
+    );
+    assert!(
+        hits.is_empty(),
+        "orcel-wfp must stay out of every release build:\n{}",
         hits.join("\n")
     );
 }

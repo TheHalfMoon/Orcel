@@ -15,3 +15,7 @@ serde_json.workspace = true
 # are already in the graph (orceld, orcel-journal), same versions.
 sha2.workspace = true
 fs4.workspace = true
+
+[dev-dependencies]
+# Tests hold an opportunistic lock that is never let go, on Windows.
+orcel-platform = { path = "../orcel-platform", features = ["oplock-holder"] }

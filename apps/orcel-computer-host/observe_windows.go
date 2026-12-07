@@ -48,6 +48,10 @@ func nativeListWindows(req hostRequest) hostResponse {
 }
 
 func nativeObserveWindow(req hostRequest) hostResponse {
+	if req.X != nil && req.Y != nil {
+		// SG-000036: a point read of the bound window.
+		return nativeObserveAtPoint(req)
+	}
 	if _, _, err := validateBoundWindow(req); err != nil {
 		return errorResponse(req.ID, err)
 	}

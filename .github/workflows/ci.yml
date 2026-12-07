@@ -100,6 +100,51 @@ jobs:
           printf '%s\n' "$out"
           printf '%s\n' "$out" | grep -q "test windows_dialog::tests::an_unanswered_dialog_closes_itself_as_a_timeout ... ok"
           exit "${status:-0}"
+      # WFP feasibility prototype (WFP_BROWSER_CONFINEMENT.md): hosted
+      # Windows runners run elevated, so this is the one place the prototype
+      # adds WFP filters. Every object lives in a dynamic session under a
+      # random provider and is gone when the session ends; the runner's
+      # firewall is not otherwise changed. The tests print WFP-EVIDENCE lines;
+      # the step fails unless every test ran and passed and every listed
+      # property was printed, then lints the prototype build.
+      - name: WFP browser confinement prototype (Windows, elevated runner)
+        if: runner.os == 'Windows'
+        shell: bash
+        timeout-minutes: 20
+        env:
+          ORCEL_WFP_PROTOTYPE_CI: "1"
+        run: |
+          set -uo pipefail
+          out=$(cargo test -p orcel-wfp --features wfp-prototype --test wfp_confinement -- --nocapture --test-threads=1 2>&1) || status=$?
+          printf '%s\n' "$out"
+          for property in \
+            scoped_before_filters.tcp_loopback_other_v4 \
+            filters_added filters_visible_while_open \
+            established_connect_before_filters established_after_block \
+            scoped.tcp_loopback_permitted scoped.tcp_loopback_other_v4 scoped.tcp_loopback_other_v6 \
+            scoped.tcp_external_v4 scoped.tcp_external_v6 scoped.tcp_dns_53 \
+            scoped.udp_bind_any_v4 scoped.udp_bind_any_v6 scoped.udp_bind_loopback_v4 \
+            scoped.udp_dns_53 scoped.udp_quic_443 scoped.udp_send_loopback \
+            scoped.tcp_listen_v4 scoped.tcp_listen_v6 scoped.dns_system_resolver \
+            scoped.child_same_image.tcp_loopback_other_v4 scoped.child_other_image.tcp_loopback_other_v4 \
+            unscoped_sibling.tcp_loopback_permitted unscoped_sibling.tcp_loopback_other_v4 \
+            unscoped_sibling.tcp_loopback_other_v6 unscoped_sibling.udp_bind_any_v4 \
+            unscoped_parent.tcp_external_v4 \
+            session_close.filters_left session_close.provider session_close.sublayer \
+            scoped_after_close.tcp_loopback_other_v4 \
+            owner_kill.owner_ready owner_kill.filters_before owner_kill.filters_left \
+            owner_kill.provider owner_kill.cleanup_ms \
+            prefix.app_id_prefix prefix.filter_add prefix.first_in_dir prefix.second_in_dir prefix.outside_dir prefix.verdict \
+            listen_guard.port listen_guard.other_before listen_guard.other_image \
+            listen_guard.broker_image listen_guard.other_image_other_port \
+            arbitration.baseline arbitration.lower_sublayer_hard_permit \
+            arbitration.higher_sublayer_hard_permit; do
+            printf '%s\n' "$out" | grep -q "^WFP-EVIDENCE $property=" || { echo "::error::WFP-EVIDENCE $property was not printed" >&2; exit 1; }
+          done
+          # probe_entry (a no-op outside a probe) and the five WFP tests.
+          printf '%s\n' "$out" | grep -q "test result: ok. 6 passed; 0 failed" || { echo "::error::the WFP prototype tests did not all run and pass" >&2; exit 1; }
+          if [ "${status:-0}" != 0 ]; then exit "$status"; fi
+          cargo clippy -p orcel-wfp --features wfp-prototype --all-targets -- -D warnings
       # SG-000135 OB-04: the browser_structured reply golden tests and the
       # structured dispatch exist only in Windows live-browser-dev builds,
       # which the steps above never build. A scripted browser stands in for
@@ -223,6 +268,16 @@ jobs:
         env:
           ORCEL_W201_NATIVE_TESTS: ${{ runner.os == 'Windows' && '1' || '' }}
           ORCEL_W201_SEMANTIC_ACTIONS: ${{ runner.os == 'Windows' && '1' || '' }}
+          # The three-second rule: install and remove the low-level input
+          # hooks once on the runner (observe only; nothing is injected).
+          ORCEL_TAKEOVER_HOOK_TEST: ${{ runner.os == 'Windows' && '1' || '' }}
+          # One mouse move to the pointer's own position on the idle runner: the
+          # hook must count it as Orcel's own (its liveness canary), never
+          # as the person's.
+          ORCEL_TAKEOVER_INJECT_LIVE: ${{ runner.os == 'Windows' && '1' || '' }}
+          # Moving the focus between two disposable windows must leave the
+          # last-input tick where it was, and the guarded path must not hold.
+          ORCEL_TAKEOVER_FOCUS_LIVE: ${{ runner.os == 'Windows' && '1' || '' }}
         run: |
           set -euo pipefail
           cd apps/orcel-computer-host
@@ -230,15 +285,22 @@ jobs:
           # gofmt reports every file on Windows, where checkout converts to
           # CRLF; formatting is checked on the other two runners.
           if [ "$RUNNER_OS" != "Windows" ]; then
-            unformatted="$(gofmt -l third_party semantic_supervisor.go semantic_supervisor_test.go native_semantic_windows.go native_semantic_windows_test.go)"
+            unformatted="$(gofmt -l third_party semantic_supervisor.go semantic_supervisor_test.go native_semantic_windows.go native_semantic_windows_test.go native_point_windows.go semantic_hold.go bounded_execution_test.go user_activity.go user_activity_test.go user_activity_windows.go user_activity_windows_test.go)"
             if [ -n "$unformatted" ]; then echo "gofmt: $unformatted"; exit 1; fi
           fi
           go vet ./...
           go test -count=1 -v -skip 'TestSG95' ./... 2>&1 | tee "$RUNNER_TEMP/go-host.log"
           grep -q "^ok .*third_party/hcu/semantic" "$RUNNER_TEMP/go-host.log"
           grep -q -- "--- PASS: TestStaleSnapshotTargetIsRefusedBeforeDispatch" "$RUNNER_TEMP/go-host.log"
+          # SG-000036: the point read and point-bound semantic action shapes.
+          grep -q -- "--- PASS: TestPointReadNeedsAFramePointAndNothingElse" "$RUNNER_TEMP/go-host.log"
+          grep -q -- "--- PASS: TestFramePointFieldsDecodeStrictlyAndBoundsAreOptional" "$RUNNER_TEMP/go-host.log"
+          grep -q -- "--- PASS: TestOnlyActivationPatternsArePointBound" "$RUNNER_TEMP/go-host.log"
           if [ "$RUNNER_OS" = "Windows" ]; then
             grep -q -- "--- PASS: TestW201RefTreeAgainstDisposableWindow" "$RUNNER_TEMP/go-host.log"
+            grep -q -- "--- PASS: TestPersonInputHookInstallsAndStops" "$RUNNER_TEMP/go-host.log"
+            grep -q -- "--- PASS: TestOrcelsMarkedInjectionIsNotThePersonsLive" "$RUNNER_TEMP/go-host.log"
+            grep -q -- "--- PASS: TestFocusMoveLeavesTheLastInputTickLive" "$RUNNER_TEMP/go-host.log"
           fi
       # XP-08 (follow-up from the #348 judge): the Rust adapter's /2
       # negotiation test against the freshly built Go host, not a script. The
@@ -254,6 +316,32 @@ jobs:
           ORCEL_COMPUTER_HOST_BIN="$bin" cargo test -p orcel-provider-uia --lib -- --exact \
             computer_host::tests::configured_host_handshake_is_exact --nocapture 2>&1 | tee "$RUNNER_TEMP/handshake.log"
           grep -q "test result: ok. 1 passed" "$RUNNER_TEMP/handshake.log"
+      # SG-000036: the bounded click (`uia.input/execute`) end to end through
+      # the kernel registry, the adapter and the freshly built Go host,
+      # against a disposable Windows Forms window the test starts on this
+      # disposable runner. ORCEL_UIA_EXECUTE_LIVE makes the test fail rather
+      # than skip; each evidence line must appear, so a filter that matched
+      # nothing or a step that silently skipped fails the job.
+      - name: Bounded UIA click against the live Go host (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          ORCEL_UIA_EXECUTE_LIVE: "1"
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/orcel-host/orcel-computer-host.exe"
+          if [ ! -x "$bin" ]; then (cd apps/orcel-computer-host && go build -trimpath -o "$bin" .); fi
+          ORCEL_COMPUTER_HOST_BIN="$bin" cargo test -p orcel-provider-uia --test uia_execute_live -- --nocapture 2>&1 | tee "$RUNNER_TEMP/uia-execute.log"
+          for evidence in \
+            "SG36-LIVE frame-origin=" \
+            "SG36-LIVE text-field-click refused CapabilityDenied at resolution" \
+            "SG36-LIVE invoke-changed-state clicks=1 pattern=Invoke" \
+            "SG36-LIVE value-set Edit=after sg36" \
+            "SG36-LIVE stale-target refused TargetStale" \
+            "SG36-LIVE replaced-target fresh-lease clicks=2"; do
+            grep -qF -- "$evidence" "$RUNNER_TEMP/uia-execute.log" || { echo "missing evidence: $evidence"; exit 1; }
+          done
+          grep -q "test result: ok. 1 passed" "$RUNNER_TEMP/uia-execute.log"
       # XP-13b: the Linux Safe tier's cgroup path. Under a unit with
       # Delegate=yes the provider's unix tests must put the child in its own
       # cgroup (they fail instead of skipping when ORCEL_REQUIRE_SAFE_CGROUP
@@ -364,6 +452,50 @@ jobs:
             "MACOS-CLI-EVIDENCE mcp_host refused=true exit=8 stdout_empty=true home_untouched=true" \
             "MACOS-CLI-EVIDENCE activated self_check=not_installed not_activated=false"; do
             grep -qE "(^|\.\.\. )${line}\$" "$log" || { echo "::error::missing $line" >&2; exit 1; }
+          done
+      # MAC-M2-01: the macOS Full User lease in the library, before any
+      # activation (full_control_macos_tests.rs): the key from getentropy,
+      # the uid and audit session binding, a live runtime-session owner, the
+      # grant refused through the real broker with nobody to give STRONG
+      # presence (an APPROVAL_ code, no lease, epoch unchanged), revoke,
+      # expiry and restart. ORCEL_REQUIRE_MAC_M2_LEASE makes the STRONG test
+      # run instead of skipping. Each line is printed only after its
+      # assertions and is required whole. Also: the key and store are never
+      # read through a link and must be mode 600 exactly; a scripted broker
+      # that approves grants and one that denies does not; the
+      # MacosPlatform override still opens no runtime session (inert); a key
+      # or store refused as not private voids every lease by removing the
+      # store, never through a link (void_on_refusal).
+      - name: macOS Full User lease (MAC-M2-01)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          ORCEL_REQUIRE_MAC_M2_LEASE: "1"
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/mac-m2-01.log"
+          cargo test -p orcel-lifecycle --lib full_control:: -- --nocapture --test-threads=1 2>&1 | tee "$log"
+          cargo test -p orcel-lifecycle --lib unix_install::tests::macos_opens_no_runtime_session_until_activation -- --exact --nocapture 2>&1 | tee -a "$log"
+          cargo test -p orcel-policy --lib full_control -- --test-threads=1 2>&1 | tee -a "$log"
+          cargo test -p orcel-platform --lib files::tests::a_private -- --test-threads=1 2>&1 | tee -a "$log"
+          # The grant's code must be the broker's typed APPROVAL_ code, never
+          # the unnamed-code marker a code without a wire name would get.
+          if grep -q "unnamed-code" "$log"; then echo "::error::an approval code had no name" >&2; exit 1; fi
+          for line in \
+            "MAC-M2-01-EVIDENCE key source=getentropy bytes=32 nonzero=true mode=600 identity=macos-uid audit_session_bound=true session_owner=live" \
+            "MAC-M2-01-EVIDENCE no_follow key_link=refused store_link=refused status=refused revoke=voided grant=refused prompt_shown=false shared_store=refused target_unchanged=true" \
+            "MAC-M2-01-EVIDENCE grant_without_strong broker=local_approval_broker strong=refused code=APPROVAL_(UNAVAILABLE|DENIED|REQUIRED) lease_recorded=false epoch_unchanged=true status=safe" \
+            "MAC-M2-01-EVIDENCE grant_approved broker=scripted_approve asked=strong lease_recorded=true epoch_advanced=true check=active" \
+            "MAC-M2-01-EVIDENCE grant_not_approved denied=refused unanswered=refused code=APPROVAL_DENIED lease_recorded=false" \
+            "MAC-M2-01-EVIDENCE revoke active_before=true other_audit_session_refused=true other_uid_refused=true after_revoke=refused code=CAPABILITY_DENIED lease_recorded=false epoch_advanced=true" \
+            "MAC-M2-01-EVIDENCE expired before_expiry=active at_expiry=refused code=CAPABILITY_DENIED missing_store=refused missing_store_code=CAPABILITY_DENIED missing_key=refused status=safe" \
+            "MAC-M2-01-EVIDENCE restart new_session_voided_lease=true epoch_advanced=true old_session_refused=true approval_from_before_restart_refused=true exited_owner_refused=true" \
+            "MAC-M2-01-EVIDENCE void_on_refusal session_start=store_removed older_session_refused=true denied_grant_after_repair=no_lease revoke_while_refused=store_removed approval_before_void_refused=true linked_folder=refused target_unchanged=true" \
+            "MAC-M2-01-EVIDENCE inert begin_runtime_session=none session_record=absent lease_untouched=true"; do
+            grep -qE "(^|\.\.\. )${line}\$" "$log" || { echo "::error::missing $line" >&2; exit 1; }
+          done
+          for test in native_macos_uid_and_audit_session_bind_full_control macos_principal_shape_is_exact macos_key_comes_from_getentropy_and_is_private macos_runtime_session_binds_the_live_owner_instance linked_or_shared_state_files_are_refused_on_every_path a_void_removes_the_store_and_refuses_grants_approved_before_it a_void_never_follows_a_link a_private_read_refuses_links_fifos_and_other_modes macos_opens_no_runtime_session_until_activation; do
+            grep -qE "test [a-z_:]*${test} \.\.\. ok\$" "$log" || { echo "::error::$test did not pass" >&2; exit 1; }
           done
       - name: Live clipboard roundtrip (macOS)
         if: runner.os == 'macOS'

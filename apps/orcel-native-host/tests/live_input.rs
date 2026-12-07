@@ -445,13 +445,13 @@ fn xp12_raw_input_lands_where_approved_and_nowhere_else() {
         json!({"window": reference, "x": 10, "y": 10, "button": "left",
                "click_count": 1, "expected_last_input_tick": stale}),
     );
-    assert_refused(&reply, "cancelled", "a click on a stale tick");
+    assert_refused(&reply, "user_active", "a click on a stale tick");
     if keys {
         let reply = host.request(
             "input_type_text",
             json!({"window": reference, "text": "abc", "expected_last_input_tick": 1}),
         );
-        assert_refused(&reply, "cancelled", "typing on a stale tick");
+        assert_refused(&reply, "user_active", "typing on a stale tick");
     }
     assert_unchanged(&probe, &before, "stale ticks");
 
@@ -555,7 +555,7 @@ fn xp12_raw_input_lands_where_approved_and_nowhere_else() {
 }
 
 /// The person touches the pointer after the kernel read the tick: the input
-/// is cancelled and the application receives nothing. `xdotool` stands in for
+/// is held (`user_active`) and the application receives nothing. `xdotool` stands in for
 /// the person; its XTest motion moves the X server's idle clock the way a
 /// real device does.
 #[cfg(target_os = "linux")]
@@ -575,13 +575,13 @@ fn human_input_cancels(host: &mut Host, reference: &Value, probe: &Probe, keys: 
         json!({"window": reference, "x": 30, "y": 30, "button": "left",
                "click_count": 1, "expected_last_input_tick": read}),
     );
-    assert_refused(&reply, "cancelled", "a click after human input");
+    assert_refused(&reply, "user_active", "a click after human input");
     if keys {
         let reply = host.request(
             "input_type_text",
             json!({"window": reference, "text": "typed over a person", "expected_last_input_tick": read}),
         );
-        assert_refused(&reply, "cancelled", "typing after human input");
+        assert_refused(&reply, "user_active", "typing after human input");
     }
     assert_unchanged(probe, &before, "human input");
 
@@ -606,7 +606,7 @@ fn human_input_cancels(host: &mut Host, reference: &Value, probe: &Probe, keys: 
     );
     assert_refused(
         &reply,
-        "cancelled",
+        "user_active",
         "a click while the person is still moving",
     );
     mover.join().unwrap();

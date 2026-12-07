@@ -80,6 +80,16 @@ type mouseInput struct {
 	dwExtraInfo uintptr
 }
 
+// keybdInput is KEYBDINPUT. It overlays the first bytes of the INPUT union,
+// which mouseInput (the larger member) sizes.
+type keybdInput struct {
+	wVk         uint16
+	wScan       uint16
+	dwFlags     uint32
+	time        uint32
+	dwExtraInfo uintptr
+}
+
 type lastInputInfo struct {
 	cbSize uint32
 	dwTime uint32
@@ -100,28 +110,47 @@ func sendInputs(inputs []tagINPUT) error {
 	return nil
 }
 
+// Every event Orcel injects carries orcelInputMarker in dwExtraInfo, so the
+// low-level hook can tell it from the person's (user_activity_windows.go).
 func mouseEvent(flags uint32, dx, dy int32, data uint32) tagINPUT {
 	return tagINPUT{
 		inputType: inputMouse,
 		mi: mouseInput{
-			dx:        dx,
-			dy:        dy,
-			mouseData: data,
-			dwFlags:   flags,
+			dx:          dx,
+			dy:          dy,
+			mouseData:   data,
+			dwFlags:     flags,
+			dwExtraInfo: orcelInputMarker,
 		},
 	}
 }
 
-// KEYBDINPUT overlays the INPUT union's first bytes. This matches the pinned
-// donor layout and is covered by native Windows qualification.
+// KEYBDINPUT overlays the INPUT union's first bytes; keybdInput has the C
+// layout on every architecture, so its dwExtraInfo lands where Windows reads
+// it.
 func keyEvent(vk, scan uint16, flags uint32) tagINPUT {
-	return tagINPUT{
-		inputType: inputKeyboard,
-		mi: mouseInput{
-			dx: int32(vk) | int32(scan)<<16,
-			dy: int32(flags),
-		},
+	input := tagINPUT{inputType: inputKeyboard}
+	*(*keybdInput)(unsafe.Pointer(&input.mi)) = keybdInput{
+		wVk:         vk,
+		wScan:       scan,
+		dwFlags:     flags,
+		dwExtraInfo: orcelInputMarker,
 	}
+	return input
+}
+
+// guardedSend injects one batch of events at a guarded boundary: nothing is sent
+// once the person has been seen.
+func guardedSend(g *inputGuard, inputs []tagINPUT) error {
+	return g.deliver(len(inputs), func() error { return sendInputs(inputs) })
+}
+
+// releasePressed lets go of buttons or keys this action pressed, when it stopped
+// part way. It is not guarded: a button or modifier left down would turn the
+// person's own movement or typing into a drag or a shortcut. It sends only
+// the release of what this action pressed, nothing else.
+func releasePressed(inputs []tagINPUT) {
+	_ = sendInputs(inputs)
 }
 
 func mapVirtualKey(vk uint16) uint16 {
@@ -155,18 +184,67 @@ func currentLastInputTick() (uint32, error) {
 	return info.dwTime, nil
 }
 
-func requireExpectedLastInput(req hostRequest) error {
+// heldAction is one held input action of a worker: the hook that watches
+// for the person, the hold that waited for them to be idle, and the guard
+// over each delivery boundary.
+type heldAction struct {
+	hook     *personInputHook
+	guard    *inputGuard
+	userLast uint32
+}
+
+// beginHeldAction starts the hook and holds until the person has been idle
+// for userQuietMS since their last input. Any failure is a hold.
+func beginHeldAction(req hostRequest) (*heldAction, error) {
 	if req.ExpectedLastInputTick == nil {
-		return errors.New("fresh human-input tick binding is required")
+		return nil, userActive("no human-input tick binding was given, so the input is held and was not sent")
 	}
-	current, err := currentLastInputTick()
+	hook, err := startPersonInputHook()
 	if err != nil {
-		return err
+		return nil, userActive("the person's keyboard and pointer activity cannot be observed (%v), so the input is held and was not sent", err)
 	}
-	if current != *req.ExpectedLastInputTick {
-		return errors.New("human input changed after approval; input dispatch cancelled")
+	clock := systemActivityClock{}
+	baseline, userLast, seen, err := awaitUserQuiet(clock, hook, *req.ExpectedLastInputTick, workerOwnInputRecord())
+	if err != nil {
+		hook.stop()
+		return nil, err
 	}
-	return nil
+	guard, err := newInputGuard(clock, hook, baseline, seen)
+	if err != nil {
+		hook.stop()
+		return nil, err
+	}
+	return &heldAction{hook: hook, guard: guard, userLast: userLast}, nil
+}
+
+// end stops the hook and returns the record the supervisor keeps.
+func (h *heldAction) end() *ownInputRecord {
+	record := h.guard.finish(h.userLast)
+	h.hook.stop()
+	return record
+}
+
+// heldFailure turns an error into the response. user_active always means
+// nothing changed: a hold once Orcel has moved the focus or sent an event
+// is outcome_unknown, since the action is part done, and so is a focus
+// failure after the focus already moved.
+func heldFailure(req hostRequest, g *inputGuard, err error, code string) hostResponse {
+	changed := g != nil && g.hasChanged()
+	if g != nil && isUserActive(err) {
+		if _, ok := g.detector.(*personInputHook); ok {
+			err = userActive("%s (%s)", err.Error(), describePersonEvents())
+		}
+	}
+	if isUserActive(err) {
+		if !changed {
+			return failure(req.ID, userActiveCode, err.Error())
+		}
+		return failure(req.ID, "outcome_unknown", "the person took over part way through the action, after Orcel had already moved the focus or sent input, so the rest was not sent; observe the window again and do not repeat it ("+err.Error()+")")
+	}
+	if changed && code == "cancelled" {
+		return failure(req.ID, "outcome_unknown", "the focus moved but the action did not complete; observe the window again and do not repeat it ("+err.Error()+")")
+	}
+	return failure(req.ID, code, err.Error())
 }
 
 func nativeCursorPosition(req hostRequest) hostResponse {
@@ -202,28 +280,37 @@ func windowRelativePoint(rect windowRect, x, y int) (int, int, error) {
 	return int(rect.Left) + x, int(rect.Top) + y, nil
 }
 
-func focusBoundWindow(hwnd windows.HWND) error {
+// focusBoundWindow brings the exact window to the foreground. changed
+// reports whether it asked Windows to move the focus at all: once it has,
+// the person's screen is no longer as it was.
+func focusBoundWindow(hwnd windows.HWND) (changed bool, err error) {
 	current, _, _ := procGetForegroundWindow.Call()
 	if windows.HWND(current) == hwnd {
-		return nil
+		return false, nil
 	}
 	ok, _, _ := procSetForegroundWindow.Call(uintptr(hwnd))
 	if ok == 0 {
-		return errors.New("target window could not be brought to the foreground")
+		return false, errors.New("target window could not be brought to the foreground")
 	}
 	for attempt := 0; attempt < 10; attempt++ {
 		sleepMs(20)
 		current, _, _ = procGetForegroundWindow.Call()
 		if windows.HWND(current) == hwnd {
-			return nil
+			return true, nil
 		}
 	}
-	return errors.New("foreground focus did not bind to the exact target window")
+	return true, errors.New("foreground focus did not bind to the exact target window")
 }
 
-func realMouseMove(x, y int) error {
+// focusHeld moves the focus only at a guarded boundary, and records on the
+// guard that the focus moved, so a later stop is reported as a change.
+func focusHeld(g *inputGuard, hwnd windows.HWND) error {
+	return g.ownChange(func() (bool, error) { return focusBoundWindow(hwnd) })
+}
+
+func realMouseMove(g *inputGuard, x, y int) error {
 	nx, ny := virtualScreenNormalizedPoint(x, y)
-	if err := sendInputs([]tagINPUT{
+	if err := guardedSend(g, []tagINPUT{
 		mouseEvent(mouseeventfMove|mouseeventfAbsolute|mouseeventfVirtualDesk, nx, ny, 0),
 	}); err != nil {
 		return err
@@ -245,7 +332,7 @@ func mouseDownUpFlags(button string) (uint32, uint32, error) {
 	}
 }
 
-func realMouseClick(button string, count int) error {
+func realMouseClick(g *inputGuard, button string, count int) error {
 	down, up, err := mouseDownUpFlags(button)
 	if err != nil {
 		return err
@@ -254,11 +341,12 @@ func realMouseClick(button string, count int) error {
 		return errors.New("click count must be 1 or 2")
 	}
 	for i := 0; i < count; i++ {
-		if err := sendInputs([]tagINPUT{mouseEvent(down, 0, 0, 0)}); err != nil {
+		if err := guardedSend(g, []tagINPUT{mouseEvent(down, 0, 0, 0)}); err != nil {
 			return err
 		}
 		sleepMs(35)
-		if err := sendInputs([]tagINPUT{mouseEvent(up, 0, 0, 0)}); err != nil {
+		if err := guardedSend(g, []tagINPUT{mouseEvent(up, 0, 0, 0)}); err != nil {
+			releasePressed([]tagINPUT{mouseEvent(up, 0, 0, 0)})
 			return err
 		}
 		sleepMs(60)
@@ -266,43 +354,48 @@ func realMouseClick(button string, count int) error {
 	return nil
 }
 
-func realMouseDragButton(fromX, fromY, toX, toY int, button string) error {
-	if err := realMouseMove(fromX, fromY); err != nil {
+func realMouseDragButton(g *inputGuard, fromX, fromY, toX, toY int, button string) (err error) {
+	if err := realMouseMove(g, fromX, fromY); err != nil {
 		return err
 	}
 	down, up, err := mouseDownUpFlags(button)
 	if err != nil {
 		return err
 	}
-	if err := sendInputs([]tagINPUT{mouseEvent(down, 0, 0, 0)}); err != nil {
+	if err := guardedSend(g, []tagINPUT{mouseEvent(down, 0, 0, 0)}); err != nil {
 		return err
 	}
+	defer func() {
+		if err != nil {
+			releasePressed([]tagINPUT{mouseEvent(up, 0, 0, 0)})
+		}
+	}()
 	sleepMs(30)
 	const steps = 12
 	for i := 1; i <= steps; i++ {
 		x := fromX + int(math.Round(float64(toX-fromX)*(float64(i)/float64(steps))))
 		y := fromY + int(math.Round(float64(toY-fromY)*(float64(i)/float64(steps))))
 		nx, ny := virtualScreenNormalizedPoint(x, y)
-		if err := sendInputs([]tagINPUT{
+		if err := guardedSend(g, []tagINPUT{
 			mouseEvent(mouseeventfMove|mouseeventfAbsolute|mouseeventfVirtualDesk, nx, ny, 0),
 		}); err != nil {
 			return err
 		}
 		sleepMs(20)
 	}
-	return sendInputs([]tagINPUT{mouseEvent(up, 0, 0, 0)})
+	return guardedSend(g, []tagINPUT{mouseEvent(up, 0, 0, 0)})
 }
 
-func realWheel(dy, dx int) error {
+func realWheel(g *inputGuard, dy, dx int) error {
 	if dy != 0 {
-		if err := sendInputs([]tagINPUT{
+		if err := guardedSend(g, []tagINPUT{
 			mouseEvent(mouseeventfWheel, 0, 0, uint32(int32(dy))),
 		}); err != nil {
 			return err
 		}
 	}
 	if dx != 0 {
-		if err := sendInputs([]tagINPUT{
+		if err := guardedSend(g, []tagINPUT{
 			mouseEvent(mouseeventfHWheel, 0, 0, uint32(int32(dx))),
 		}); err != nil {
 			return err
@@ -315,13 +408,14 @@ func utf16Units(text string) []uint16 {
 	return utf16.Encode([]rune(text))
 }
 
-func realTypeText(text string) error {
+func realTypeText(g *inputGuard, text string) error {
 	for _, unit := range utf16Units(text) {
-		if err := sendInputs([]tagINPUT{keyEvent(0, unit, keyeventfUnicode)}); err != nil {
+		if err := guardedSend(g, []tagINPUT{keyEvent(0, unit, keyeventfUnicode)}); err != nil {
 			return err
 		}
 		sleepMs(5)
-		if err := sendInputs([]tagINPUT{keyEvent(0, unit, keyeventfUnicode|keyeventfKeyUp)}); err != nil {
+		if err := guardedSend(g, []tagINPUT{keyEvent(0, unit, keyeventfUnicode|keyeventfKeyUp)}); err != nil {
+			releasePressed([]tagINPUT{keyEvent(0, unit, keyeventfUnicode|keyeventfKeyUp)})
 			return err
 		}
 		sleepMs(5)
@@ -441,7 +535,7 @@ func realKeyForName(key string) ([]uint16, uint16, error) {
 	return modifiers, vk, nil
 }
 
-func realKeyChord(modifierVks []uint16, vk uint16) error {
+func realKeyChord(g *inputGuard, modifierVks []uint16, vk uint16) error {
 	chord := make([]struct{ vk, scan uint16 }, 0, len(modifierVks)+1)
 	downs := make([]tagINPUT, 0, len(modifierVks)+1)
 	for _, modifier := range modifierVks {
@@ -452,14 +546,19 @@ func realKeyChord(modifierVks []uint16, vk uint16) error {
 	scan := mapVirtualKey(vk)
 	chord = append(chord, struct{ vk, scan uint16 }{vk, scan})
 	downs = append(downs, keyEvent(vk, scan, keyeventfScancode))
-	if err := sendInputs(downs); err != nil {
+	if err := guardedSend(g, downs); err != nil {
 		return err
 	}
 	sleepMs(40)
 	for i := len(chord) - 1; i >= 0; i-- {
-		if err := sendInputs([]tagINPUT{
+		if err := guardedSend(g, []tagINPUT{
 			keyEvent(chord[i].vk, chord[i].scan, keyeventfScancode|keyeventfKeyUp),
 		}); err != nil {
+			ups := make([]tagINPUT, 0, i+1)
+			for j := i; j >= 0; j-- {
+				ups = append(ups, keyEvent(chord[j].vk, chord[j].scan, keyeventfScancode|keyeventfKeyUp))
+			}
+			releasePressed(ups)
 			return err
 		}
 	}
@@ -482,9 +581,27 @@ func nativeRawInput(req hostRequest) hostResponse {
 	if err := checkLayoutFrame(req); err != nil {
 		return failure(req.ID, "target_stale", err.Error())
 	}
-	if err := requireExpectedLastInput(req); err != nil {
-		return failure(req.ID, "cancelled", err.Error())
+	// The three-second rule: held until the person has been idle, and
+	// watched for them at every boundary until the worker returns.
+	held, err := beginHeldAction(req)
+	if err != nil {
+		return heldFailure(req, nil, err, userActiveCode)
 	}
+	// The hold can last up to three seconds: the window and its layout are
+	// checked again after it, so input never lands on a frame that moved.
+	if _, rect, err = validateBoundWindow(req); err == nil {
+		err = checkLayoutFrame(req)
+	}
+	if err != nil {
+		held.hook.stop()
+		return failure(req.ID, "target_stale", err.Error())
+	}
+	resp := deliverRawInput(req, rect, held.guard)
+	resp.OwnInput = held.end()
+	return resp
+}
+
+func deliverRawInput(req hostRequest, rect windowRect, g *inputGuard) hostResponse {
 	hwnd := windows.HWND(uintptr(req.HWND))
 
 	point := func(x, y *int) (int, int, error) {
@@ -500,22 +617,22 @@ func nativeRawInput(req hostRequest) hostResponse {
 		if err != nil {
 			return failure(req.ID, "invalid_request", err.Error())
 		}
-		if err := realMouseMove(x, y); err != nil {
-			return failure(req.ID, "outcome_unknown", err.Error())
+		if err := realMouseMove(g, x, y); err != nil {
+			return heldFailure(req, g, err, "outcome_unknown")
 		}
 	case "input_click":
 		x, y, err := point(req.X, req.Y)
 		if err != nil {
 			return failure(req.ID, "invalid_request", err.Error())
 		}
-		if err := focusBoundWindow(hwnd); err != nil {
-			return failure(req.ID, "cancelled", err.Error())
+		if err := focusHeld(g, hwnd); err != nil {
+			return heldFailure(req, g, err, "cancelled")
 		}
-		if err := realMouseMove(x, y); err != nil {
-			return failure(req.ID, "outcome_unknown", err.Error())
+		if err := realMouseMove(g, x, y); err != nil {
+			return heldFailure(req, g, err, "outcome_unknown")
 		}
-		if err := realMouseClick(req.Button, req.ClickCount); err != nil {
-			return failure(req.ID, "outcome_unknown", err.Error())
+		if err := realMouseClick(g, req.Button, req.ClickCount); err != nil {
+			return heldFailure(req, g, err, "outcome_unknown")
 		}
 	case "input_drag":
 		x, y, err := point(req.X, req.Y)
@@ -526,37 +643,34 @@ func nativeRawInput(req hostRequest) hostResponse {
 		if err != nil {
 			return failure(req.ID, "invalid_request", err.Error())
 		}
-		if err := focusBoundWindow(hwnd); err != nil {
-			return failure(req.ID, "cancelled", err.Error())
+		if err := focusHeld(g, hwnd); err != nil {
+			return heldFailure(req, g, err, "cancelled")
 		}
-		if err := realMouseDragButton(x, y, toX, toY, "left"); err != nil {
-			return failure(req.ID, "outcome_unknown", err.Error())
+		if err := realMouseDragButton(g, x, y, toX, toY, "left"); err != nil {
+			return heldFailure(req, g, err, "outcome_unknown")
 		}
 	case "input_scroll":
 		x, y, err := point(req.X, req.Y)
 		if err != nil {
 			return failure(req.ID, "invalid_request", err.Error())
 		}
-		if err := focusBoundWindow(hwnd); err != nil {
-			return failure(req.ID, "cancelled", err.Error())
+		if err := focusHeld(g, hwnd); err != nil {
+			return heldFailure(req, g, err, "cancelled")
 		}
-		if err := realMouseMove(x, y); err != nil {
-			return failure(req.ID, "outcome_unknown", err.Error())
+		if err := realMouseMove(g, x, y); err != nil {
+			return heldFailure(req, g, err, "outcome_unknown")
 		}
-		if err := realWheel(req.ScrollY*wheelDeltaUnit, req.ScrollX*wheelDeltaUnit); err != nil {
-			return failure(req.ID, "outcome_unknown", err.Error())
+		if err := realWheel(g, req.ScrollY*wheelDeltaUnit, req.ScrollX*wheelDeltaUnit); err != nil {
+			return heldFailure(req, g, err, "outcome_unknown")
 		}
 	case "input_type_text":
-		if err := focusBoundWindow(hwnd); err != nil {
-			return failure(req.ID, "cancelled", err.Error())
+		if err := focusHeld(g, hwnd); err != nil {
+			return heldFailure(req, g, err, "cancelled")
 		}
-		if err := realTypeText(req.Text); err != nil {
-			return failure(req.ID, "outcome_unknown", err.Error())
+		if err := realTypeText(g, req.Text); err != nil {
+			return heldFailure(req, g, err, "outcome_unknown")
 		}
 	case "input_key", "input_hotkey":
-		if err := focusBoundWindow(hwnd); err != nil {
-			return failure(req.ID, "cancelled", err.Error())
-		}
 		modifiers, vk, err := realKeyForName(req.Key)
 		if err != nil {
 			return failure(req.ID, "invalid_request", err.Error())
@@ -567,8 +681,11 @@ func nativeRawInput(req hostRequest) hostResponse {
 		if req.Op == "input_hotkey" && len(modifiers) == 0 {
 			return failure(req.ID, "invalid_request", "input_hotkey requires at least one modifier")
 		}
-		if err := realKeyChord(modifiers, vk); err != nil {
-			return failure(req.ID, "outcome_unknown", err.Error())
+		if err := focusHeld(g, hwnd); err != nil {
+			return heldFailure(req, g, err, "cancelled")
+		}
+		if err := realKeyChord(g, modifiers, vk); err != nil {
+			return heldFailure(req, g, err, "outcome_unknown")
 		}
 	default:
 		return failure(req.ID, "capability_denied", "raw input operation is not mapped")
