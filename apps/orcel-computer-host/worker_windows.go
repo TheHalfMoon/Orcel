@@ -47,10 +47,19 @@ func runSacrificialWorker(req hostRequest) hostResponse {
 		// losing its response. Never retry and risk duplicate physical input.
 		attempts = 1
 	}
+	timeout := time.Duration(workerTimeoutMS) * time.Millisecond
+	env := scrubbedWorkerEnv()
+	if isHeldOperation(req.Op) {
+		// The three-second hold runs inside the worker, before delivery.
+		timeout += time.Duration(userQuietMS) * time.Millisecond
+		if req.ownInput != nil {
+			env = append(env, ownInputEnv+"="+formatOwnInput(*req.ownInput))
+		}
+	}
 	for attempt := 0; attempt < attempts; attempt++ {
-		ctx, cancel := context.WithTimeout(context.Background(), workerTimeoutMS*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		cmd := exec.CommandContext(ctx, os.Args[0], "--worker")
-		cmd.Env = scrubbedWorkerEnv()
+		cmd.Env = env
 		cmd.Stdin = bytes.NewReader(append(payload, byte('\n')))
 		var stdout bytes.Buffer
 		cmd.Stdout = &stdout

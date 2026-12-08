@@ -147,8 +147,8 @@ func TestSG95NativeFreshnessAndBoundsFailClosed(t *testing.T) {
 	badTick := *req.ExpectedLastInputTick + 1
 	req.ExpectedLastInputTick = &badTick
 	cancelled := nativeRawInput(req)
-	if cancelled.OK || cancelled.Error == nil || cancelled.Error.Code != "cancelled" {
-		t.Fatalf("human-input drift did not cancel before dispatch: %+v", cancelled)
+	if cancelled.OK || cancelled.Error == nil || cancelled.Error.Code != userActiveCode {
+		t.Fatalf("human-input drift was not held as user_active before dispatch: %+v", cancelled)
 	}
 
 	scroll := sg95BoundRequest(t, fact, "input_scroll")

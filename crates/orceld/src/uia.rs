@@ -38,7 +38,8 @@ use orcel_provider_uia::{
     capture_approval_digest, coordinate_derivation_digest, execute_approval_digest,
     invoke_approval_digest, scroll_approval_digest, select_approval_digest, toggle_approval_digest,
     value_approval_digest, visual_proposal_digest, ComputerHostAdapter, DesktopInputAction,
-    DesktopWindowAction, NativeAdapter, UiaRegistry, VisualRegion, CAPTURE_SCOPE_TARGET_WINDOW,
+    DesktopWindowAction, ExecuteTarget, NativeAdapter, UiaRegistry, VisualRegion,
+    CAPTURE_SCOPE_TARGET_WINDOW,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -1510,6 +1511,93 @@ fn select_with_approval(
     )
 }
 
+/// SG-000036: resolves, before the approval, the element a granted lease's
+/// click acts on and the UIA pattern it is carried out with (read only).
+/// Only the service route can click (SG132_SLICE7.md: the deprecated route
+/// actuates nothing), so the computer host resolves only when the authority
+/// service is installed and a host is configured; otherwise the in-process
+/// adapter refuses as unavailable, before anyone is asked to approve a click
+/// that would not run. An element without an activation pattern is refused
+/// here and never becomes a coordinate click.
+fn resolve_execute_target(
+    workspace: &Workspace,
+    binding: &orcel_provider_uia::ExecuteBinding,
+) -> Result<ExecuteTarget, ProviderError> {
+    let now = orcel_approval::now_ms();
+    let resolved = if crate::authority_link::service_installed() && computer_host_selected() {
+        let adapter = computer_host()?;
+        locked_registry()?.resolve_input_target(
+            adapter,
+            &binding.lease_id,
+            &workspace.id,
+            POLICY_REVISION,
+            now,
+        )
+    } else {
+        locked_registry()?.resolve_input_target(
+            &NativeAdapter::new(),
+            &binding.lease_id,
+            &workspace.id,
+            POLICY_REVISION,
+            now,
+        )
+    };
+    resolved.map_err(|error| ProviderError::new(error.code, error.message))
+}
+
+/// The Unicode general category Cf (format characters: bidirectional
+/// controls, zero-width and invisible characters, tags), as of Unicode 15.1,
+/// plus the line and paragraph separators (Zl, Zp) and U+180E.
+const PROMPT_HIDDEN_RANGES: &[(char, char)] = &[
+    ('\u{00AD}', '\u{00AD}'),
+    ('\u{0600}', '\u{0605}'),
+    ('\u{061C}', '\u{061C}'),
+    ('\u{06DD}', '\u{06DD}'),
+    ('\u{070F}', '\u{070F}'),
+    ('\u{0890}', '\u{0891}'),
+    ('\u{08E2}', '\u{08E2}'),
+    ('\u{180E}', '\u{180E}'),
+    ('\u{200B}', '\u{200F}'),
+    ('\u{2028}', '\u{202E}'),
+    ('\u{2060}', '\u{2064}'),
+    ('\u{2066}', '\u{206F}'),
+    ('\u{FEFF}', '\u{FEFF}'),
+    ('\u{FFF9}', '\u{FFFB}'),
+    ('\u{110BD}', '\u{110BD}'),
+    ('\u{110CD}', '\u{110CD}'),
+    ('\u{13430}', '\u{1343F}'),
+    ('\u{1BCA0}', '\u{1BCA3}'),
+    ('\u{1D173}', '\u{1D17A}'),
+    ('\u{E0001}', '\u{E0001}'),
+    ('\u{E0020}', '\u{E007F}'),
+];
+
+/// The element's name as the approval prompt shows it: bounded, with
+/// control characters, line and paragraph separators and every format
+/// character (category Cf: bidirectional, invisible, tag) replaced by a
+/// space, so a long or crafted name cannot add lines to the prompt or
+/// reorder or hide what it shows. The prompt quotes it (`{:?}`), which
+/// escapes quotes and backslashes. The digest binds the full name.
+fn prompt_element_name(name: &str) -> String {
+    const MAX: usize = 120;
+    fn hidden(ch: char) -> bool {
+        ch.is_control()
+            || PROMPT_HIDDEN_RANGES
+                .iter()
+                .any(|&(low, high)| (low..=high).contains(&ch))
+    }
+    let shown: String = name
+        .chars()
+        .take(MAX)
+        .map(|ch| if hidden(ch) { ' ' } else { ch })
+        .collect();
+    if name.chars().count() > MAX {
+        format!("{shown}...")
+    } else {
+        shown
+    }
+}
+
 fn execute_with_approval(
     workspace: &Workspace,
     approval: &impl ApprovalBroker,
@@ -1553,20 +1641,27 @@ fn execute_with_approval(
             )
             .map_err(|error| ProviderError::new(error.code, error.message))?
     };
-    let digest = execute_approval_digest(&workspace.id, POLICY_REVISION, &binding);
+    // The click is a UIA pattern on the element under the coordinates,
+    // resolved now and bound into the approval: the person approves that
+    // element and that pattern, never a bare coordinate.
+    let target = resolve_execute_target(workspace, &binding)?;
+    let digest = execute_approval_digest(&workspace.id, POLICY_REVISION, &binding, &target);
     let prompt = ApprovalPrompt::new(
         workspace.id.clone(),
         POLICY_REVISION,
         "execute bounded click",
         coord_id.clone(),
         format!(
-            "coord={} derivation_generation={} window={} coordinates={},{} operation={} lease={} interruption_epoch={} action=execute",
+            "coord={} derivation_generation={} window={} coordinates={},{} operation={} element={:?} control_type={} pattern={} lease={} interruption_epoch={} action=execute",
             binding.coord_id,
             binding.derivation_generation,
             binding.window_id,
             binding.x,
             binding.y,
             binding.operation,
+            prompt_element_name(&target.name),
+            prompt_element_name(&target.control_type),
+            target.pattern.pattern_name(),
             binding.lease_id,
             binding.interruption_epoch,
         ),
@@ -1597,10 +1692,11 @@ fn execute_with_approval(
             // SG132_SLICE7.md: with the authority service installed this is
             // a lease-gated desktop action (service lease, `Authorize`, the
             // lease's host in its Job Object, the host generation on every
-            // message); the in-process adapter runs only where no service is
-            // installed (deprecated, unchanged).
+            // message); the in-process adapter runs only where no service
+            // is installed (deprecated, unchanged: it actuates nothing).
             // The service's audit digest covers the resolved click the
-            // person approved, not only the coordinate identity.
+            // person approved (element and pattern included), not only the
+            // coordinate identity.
             let resolved = json!({
                 "process_id": binding.process_id,
                 "window_id": binding.window_id,
@@ -1609,12 +1705,18 @@ fn execute_with_approval(
                 "x": binding.x,
                 "y": binding.y,
                 "operation": binding.operation,
+                "pattern": target.pattern.pattern_name(),
+                "element_control_type": target.control_type,
                 "input_lease_id": binding.lease_id,
                 "approval_digest": approved_digest,
             });
             let route = crate::authority_link::bounded_execution_gate(request, &resolved)?;
             let evidence = match route {
                 BoundedExecution::InProcess => {
+                    // DEPRECATED route (no service installed), unchanged: the
+                    // in-process adapter, which actuates nothing
+                    // (SG132_SLICE7.md). Whether this route should ever click
+                    // is a founder decision; it is not inferred here.
                     let adapter = NativeAdapter::new();
                     locked_registry()?.execute_input(
                         &adapter,
@@ -2382,5 +2484,55 @@ mod xp12_prompt_tests {
             count: 2,
         });
         assert_eq!(click, "left click x2 at (4, 5)");
+    }
+}
+
+#[cfg(test)]
+mod sg000036_prompt_tests {
+    use super::prompt_element_name;
+
+    /// An element name cannot add lines to the bounded-click prompt, reorder
+    /// what it shows with bidirectional controls, hide text with invisible
+    /// characters, or break out of its quotes.
+    #[test]
+    fn element_names_cannot_reshape_the_prompt() {
+        let crafted =
+            "Save\u{202E}\"evil\"\nline2\r\u{2028}\u{2066}x\u{2069}\u{200B}\u{061C}\t\\end\u{00AD}\u{E0041}\u{2029}";
+        let shown = prompt_element_name(crafted);
+        for hidden in [
+            '\u{202E}',
+            '\n',
+            '\r',
+            '\u{2028}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{200B}',
+            '\u{061C}',
+            '\t',
+            '\u{00AD}',
+            '\u{E0041}',
+            '\u{2029}',
+        ] {
+            assert!(!shown.contains(hidden), "{hidden:?} reached the prompt");
+        }
+        assert!(shown.starts_with("Save "), "{shown:?}");
+        // As the prompt formats it: quoted, with quotes and backslashes
+        // escaped, all on one line.
+        let quoted = format!("element={shown:?}");
+        assert!(quoted.contains(r#"\"evil\""#), "{quoted}");
+        assert!(quoted.contains(r"\\end"), "{quoted}");
+        assert!(!quoted.contains('\n'));
+        assert_eq!(
+            quoted.matches('"').count() - quoted.matches("\\\"").count(),
+            2
+        );
+    }
+
+    #[test]
+    fn element_names_are_bounded() {
+        let long = "n".repeat(500);
+        let shown = prompt_element_name(&long);
+        assert_eq!(shown, format!("{}...", "n".repeat(120)));
+        assert_eq!(prompt_element_name("OK"), "OK");
     }
 }

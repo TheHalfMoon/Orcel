@@ -128,8 +128,41 @@ impl UiaAdapter for FakeInterruptAdapter {
             })
     }
 
-    fn execute_click(&self, hwnd: u64, x: u64, y: u64) -> Result<(), UiaError> {
-        self.state.borrow_mut().clicks.push((hwnd, x, y));
+    fn element_at_point(&self, _hwnd: u64, point: FramePoint) -> Result<PointElement, UiaError> {
+        let bounds = FrameRect {
+            x: 0,
+            y: 0,
+            width: i64::from(point.frame_width),
+            height: i64::from(point.frame_height),
+        };
+        let element = NativeElement {
+            runtime_id: "42.100.7".to_owned(),
+            control_type: "Button".to_owned(),
+            automation_id: "ok".to_owned(),
+            name: "OK".to_owned(),
+            enabled: true,
+            selected: false,
+            toggled: false,
+            scroll_horizontal_percent: 0,
+            scroll_vertical_percent: 0,
+            patterns: vec!["Invoke".to_owned()],
+            value: None,
+            value_is_password: false,
+            children: Vec::new(),
+        };
+        Ok(PointElement { element, bounds })
+    }
+
+    fn execute_click(
+        &self,
+        hwnd: u64,
+        point: FramePoint,
+        _target: &ExecuteTarget,
+    ) -> Result<(), UiaError> {
+        self.state
+            .borrow_mut()
+            .clicks
+            .push((hwnd, point.x, point.y));
         Ok(())
     }
 }
@@ -192,8 +225,10 @@ fn setup_coord() -> (FakeInterruptAdapter, UiaRegistry, String, u64) {
     (adapter, registry, coord_id, derivation_generation)
 }
 
+/// Grants a lease and resolves its element (a fake button with Invoke), as
+/// dispatch does before it asks for the approval.
 fn grant(registry: &mut UiaRegistry, coord_id: &str, derivation_generation: u64) -> ExecuteBinding {
-    registry
+    let binding = registry
         .grant_input_lease(
             coord_id,
             derivation_generation,
@@ -202,7 +237,27 @@ fn grant(registry: &mut UiaRegistry, coord_id: &str, derivation_generation: u64)
             POLICY,
             NOW,
         )
-        .expect("lease grant")
+        .expect("lease grant");
+    registry
+        .resolve_input_target(
+            &FakeInterruptAdapter::default(),
+            &binding.lease_id,
+            WORKSPACE,
+            POLICY,
+            NOW,
+        )
+        .expect("element resolution");
+    binding
+}
+
+fn fake_target() -> ExecuteTarget {
+    ExecuteTarget {
+        runtime_id: "42.100.7".to_owned(),
+        control_type: "Button".to_owned(),
+        automation_id: "ok".to_owned(),
+        name: "OK".to_owned(),
+        pattern: ActivationPattern::Invoke,
+    }
 }
 
 #[test]
@@ -394,13 +449,13 @@ fn replayed_pre_interruption_lease_never_executes_twice() {
 fn pre_interruption_approval_digest_does_not_survive_override() {
     let (_adapter, mut registry, coord_id, derivation_generation) = setup_coord();
     let before = grant(&mut registry, &coord_id, derivation_generation);
-    let digest_before = execute_approval_digest(WORKSPACE, POLICY, &before);
+    let digest_before = execute_approval_digest(WORKSPACE, POLICY, &before, &fake_target());
     assert_eq!(digest_before.len(), 64);
     registry
         .report_human_interruption("human-mouse-button", WORKSPACE, POLICY, NOW + 1)
         .unwrap();
     let after = grant(&mut registry, &coord_id, derivation_generation);
-    let digest_after = execute_approval_digest(WORKSPACE, POLICY, &after);
+    let digest_after = execute_approval_digest(WORKSPACE, POLICY, &after, &fake_target());
     assert_eq!(digest_after.len(), 64);
     assert_ne!(
         digest_before, digest_after,

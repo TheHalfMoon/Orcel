@@ -22,6 +22,7 @@ members = [
   "crates/orcel-search",
   "crates/orcel-authority",
   "crates/orcel-browser-session",
+  "crates/orcel-wfp",
 ]
 
 [workspace.package]

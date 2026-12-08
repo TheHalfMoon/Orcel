@@ -1429,7 +1429,7 @@ mod tests {
             .map(|path| path.display().to_string())
             .collect();
         assert!(named.is_empty(), "{named:?}");
-        let guard = r#"|| (file == "unix_rehearsal.rs" && unix_test_only("unix_rehearsal")),"#;
+        let guard = r#"|| admitted(&unix_test_module("unix_rehearsal"), file),"#;
         let pins = std::fs::read_to_string(&qualification).unwrap();
         let mentions: Vec<&str> = pins
             .lines()

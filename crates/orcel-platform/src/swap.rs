@@ -14,12 +14,18 @@
 //! still change (its names, attributes, extended attributes, named streams,
 //! owner, group and DACL) is checked when it is made and again just before
 //! the rename; each check holds when it runs, and nothing else about it
-//! (its SACL, timestamps, object id) is checked. Opening a file can wait
-//! without limit on an opportunistic lock that another program running as
-//! the same user holds and never lets go, and so can linking, renaming or
-//! deleting it (the rename that puts the new file in place included). On
-//! Unix, where no elevated command does this, names are checked just before
-//! they are used. A process that writes to the
+//! (its SACL, timestamps, object id) is checked. On Windows, opening a file
+//! waits for another program to let go of an opportunistic lock on it, and
+//! so does renaming or deleting it (the rename that puts the new file in
+//! place included), and a program running as the same user can hold one
+//! without ever letting it go. Nothing here limits that wait: a caller that
+//! must not wait without limit calls these under
+//! [`crate::deadline::bounded`], which gives up what still waits at its
+//! deadline, as the audit chain does. A link is made through the old file's
+//! handle: while that is open, another program can hold only a lock that
+//! linking does not wait for (read, or read and handle caching, on the file
+//! or its folder). On Unix, where no elevated command does this, names are
+//! checked just before they are used. A process that writes to the
 //! directory without taking the lock can still interfere; what it puts at
 //! one of the names is neither copied nor linked nor deleted nor taken for
 //! the new file, but it can be replaced by it in the moment between the last
@@ -188,14 +194,46 @@ fn changed_error(kind: io::ErrorKind, message: String) -> io::Error {
     io::Error::new(kind, FoundChanged(message))
 }
 
+/// What an error carries when, after it, a file the failed step made could
+/// not be taken away again: its text names the file and says it stays.
+#[derive(Debug)]
+struct LeftBehind(String);
+
+impl std::fmt::Display for LeftBehind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LeftBehind {}
+
+/// An error whose `message` names a file that the failed step made and that
+/// stays: [`left_behind`] tells it.
+pub fn left_error(kind: io::ErrorKind, message: String) -> io::Error {
+    io::Error::new(kind, LeftBehind(message))
+}
+
+/// `error`'s own mark, also when it was given up at a deadline.
+fn is_marked<T: std::error::Error + 'static>(error: &io::Error) -> bool {
+    let error = crate::deadline::work_error(error).unwrap_or(error);
+    error.get_ref().is_some_and(|inner| inner.is::<T>())
+}
+
+/// Whether `error` (from [`Place::keep`] or [`Place::stage`]) says that a
+/// file the step made stays, named in its text, because it could not be
+/// taken away again; also when the step was given up at a deadline. Told
+/// by the error's type, not by its text.
+pub fn left_behind(error: &io::Error) -> bool {
+    is_marked::<LeftBehind>(error)
+}
+
 /// Whether `error` (from [`Place::keep`], [`Place::swap`] or
 /// [`Kept::try_remove_spare`]) says that the old file, kept as a copy, was
 /// found changed after it was copied: the copy is then the only whole one of
-/// the file as it was. Told by the error's type, not by its text.
+/// the file as it was; also when the step was given up at a deadline. Told
+/// by the error's type, not by its text.
 pub fn found_changed(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .is_some_and(|inner| inner.is::<FoundChanged>())
+    is_marked::<FoundChanged>(error)
 }
 
 /// Why [`Place::swap`] failed.
@@ -406,7 +444,7 @@ impl Place {
                 Err(left) if found_changed(&left) => {
                     Err(changed_error(error.kind(), format!("{error}; {left}")))
                 }
-                Err(left) => Err(io::Error::new(error.kind(), format!("{error}; {left}"))),
+                Err(left) => Err(left_error(error.kind(), format!("{error}; {left}"))),
             },
         }
     }
@@ -443,7 +481,7 @@ impl Place {
             Ok(copied) => Ok((copied, copy)),
             Err(error) => Err(match copy.try_discard() {
                 Ok(()) => error,
-                Err(left) => io::Error::new(error.kind(), format!("{error}; {left}")),
+                Err(left) => left_error(error.kind(), format!("{error}; {left}")),
             }),
         }
     }
@@ -481,18 +519,19 @@ impl Place {
             Ok(born) => born,
             Err(error) => {
                 // Deleted through the handle that made it.
-                let left = win::delete(&file);
-                return Err(io::Error::new(
-                    error.kind(),
-                    match left {
-                        Ok(()) => format!("{what} {}: {error}", to.display()),
-                        Err(left) => format!(
+                return Err(match win::delete(&file) {
+                    Ok(()) => {
+                        io::Error::new(error.kind(), format!("{what} {}: {error}", to.display()))
+                    }
+                    Err(left) => left_error(
+                        error.kind(),
+                        format!(
                             "{what} {}: {error}; it stays: it could not be deleted ({left}); it \
                              can be deleted",
                             to.display()
                         ),
-                    },
-                ));
+                    ),
+                });
             }
         };
         let staged = Staged {
@@ -506,7 +545,7 @@ impl Place {
             Ok(()) => Ok(staged),
             Err(error) => Err(match staged.try_discard() {
                 Ok(()) => error,
-                Err(left) => io::Error::new(error.kind(), format!("{error}; {left}")),
+                Err(left) => left_error(error.kind(), format!("{error}; {left}")),
             }),
         }
     }
@@ -536,7 +575,13 @@ impl Place {
         })?;
         renamed();
         is_at(&staged.file, &self.path).map_err(|error| SwapError {
-            error,
+            error: io::Error::new(
+                error.kind(),
+                format!(
+                    "the rename was made, but whether the new file is at the place could not be \
+                     checked: {error}"
+                ),
+            ),
             landed: true,
             changed: false,
         })

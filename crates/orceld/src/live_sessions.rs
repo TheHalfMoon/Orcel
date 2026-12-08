@@ -208,7 +208,7 @@ fn cleaned(mut record: SessionRecord) -> SessionRecord {
 
 /// Opens `path` itself: a link or reparse point is opened as itself and then fails the
 /// plain-file check, and on Unix a FIFO can't block the open.
-fn open_no_follow(path: &Path) -> io::Result<std::fs::File> {
+pub(crate) fn open_no_follow(path: &Path) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

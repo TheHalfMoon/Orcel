@@ -56,7 +56,9 @@ So the residual is closed by routing, not by documentation.
     refuses too.
   - **No service installed:** unchanged (DEPRECATED). The in-process route as before; the deprecated store is not
     consulted, as it never was for this shape (unlike slice 2's desktop gate, which consults it for the shapes that
-    always called `require_full_user_desktop`).
+    always called `require_full_user_desktop`). It actuates nothing. Since PR #903 it refuses before the prompt: the
+    click's element is resolved before the approval, and only the service route resolves through the computer host.
+    Whether this route should ever click is an open founder question; it is not inferred from any other approval.
 - `uia.rs` `execute_with_approval`, in the journaled dispatch step (after the SG-000036 input lease was minted and the
   per-action approval consumed, where every sibling shape takes its gate):
   - leased route: refuses unless the computer host is selected (`ORCEL_COMPUTER_HOST_BIN`), then
@@ -69,12 +71,18 @@ So the residual is closed by routing, not by documentation.
   does" (standing approvals are WP1-14, not built). The approval prompt is orceld's Windows dialog, as before; nothing
   here approves anything.
 
-**What actually actuates today.** Neither adapter implements `UiaAdapter::execute_click`: `NativeAdapter` and
-`ComputerHostAdapter` both inherit the trait default, which refuses `PROVIDER_UNAVAILABLE`
-(`sg000063_tests` asserts it for `NativeAdapter`). So this shape clicked nothing before this slice and clicks nothing
-after it; on the leased route the service records the dispatch and then its failed outcome. The residual was latent:
-this slice makes sure that whenever a click is implemented, it can only run under the service lease, in the leased
-host, with the generation check.
+**What actually actuates.** Until PR #903 neither adapter implemented `UiaAdapter::execute_click`, so this shape
+clicked nothing. Since PR #903 **the service route actuates**, and only it:
+- **Before the approval:** the Windows computer host reads the element under the lease's frame point, mapped with the
+  capture's origin. The element must lie inside the bound window and process, and the whole proposed region must lie on
+  it. orceld then picks its UIA pattern (Invoke, Toggle, SelectionItem, ExpandCollapse) and binds the element and the
+  pattern into the approval digest.
+- **At execution:** the host checks again, at the point, that the element there is still the approved one, then calls
+  that one pattern. No pointer input is ever sent.
+- **No service:** `NativeAdapter` still refuses `PROVIDER_UNAVAILABLE` (`sg000063_tests`), so nothing actuates there.
+
+The click therefore runs only under the service lease, in the leased host, with the generation check, as this slice
+required.
 
 ## 3. Protocol changes
 
@@ -94,7 +102,8 @@ Test names: `full_control_dispatch_tests` in `crates/orceld/src/`.
 | --- | --- | --- |
 | An agent reaches desktop input through the SG-000036 bounded execution shape and skips the service lease (slice 6 residual 5) | With the service installed the shape needs a service lease admitting desktop input and the calling client, and the service's audit-first `Authorize`; any refusal refuses the action | `fc_dispatch_bounded_execution_with_the_service_needs_a_lease_and_authorize` (no lease, a lease without desktop input, a lease bound to another client, an unreachable service, a refused `Authorize`) |
 | The shape actuates through the in-process adapter while the service is installed | The in-process adapter is built only on the deprecated route; the leased route runs only in the lease's host after `require_for` | `fc_dispatch_bounded_execution_uses_the_in_process_adapter_only_without_the_service` (structural, over `uia.rs`); `bounded_execution_gate` returns the deprecated route only when the service is not installed (`fc_dispatch_bounded_execution_without_the_service_is_unchanged`) |
-| The shape's dispatch leaves no audit outcome | The service authorization is reported with the request's outcome like every other desktop action (in production `Failed` today, since no adapter implements the click, section 2) | `fc_dispatch_bounded_execution_with_the_service_needs_a_lease_and_authorize` (an outcome is reported for the authorization; the fake gate call itself succeeds) |
+| The shape's dispatch leaves no audit outcome | The service authorization is reported with the request's outcome like every other desktop action (since PR #903 the click can succeed on the service route; a refused or stale click reports `Failed`) | `fc_dispatch_bounded_execution_with_the_service_needs_a_lease_and_authorize` (an outcome is reported for the authorization; the fake gate call itself succeeds) |
+| The deprecated route clicks after PR #903 | It stays the in-process adapter, which actuates nothing; the element resolution uses the computer host only when the service is installed | `fc_dispatch_bounded_execution_uses_the_in_process_adapter_only_without_the_service` (structural: the deprecated route never reaches the computer host or `require_full_user_desktop`; the resolver asks for the service first) |
 | The service's audit names only the coordinate identity, not the click | The action digest the service records covers the server-resolved click the person approved: process, window, window generation, handle, coordinates, operation, SG-000036 input lease and approval digest | `fc_dispatch_bounded_execution_audit_names_the_resolved_click` (other coordinates or another handle give another digest) |
 | A host outside the lease's job, or replaced mid-action, receives the click | The leased route uses `require_for` (lease host, generation on every message) and `computer_host()` (refuses another host) | `fc_dispatch_bounded_execution_runs_only_in_the_leases_host` (the gate's lease gets its host started into that lease's job after `Authorize`; a refused host job starts nothing; fake service and launcher); the `uia.rs` wiring: structural, `fc_dispatch_bounded_execution_uses_the_in_process_adapter_only_without_the_service`; the generation check itself: `computer_host::tests::a_required_host_generation_is_checked_on_every_message` |
 | Removing the service store fallback widens the deprecated path | Without the service nothing changes: no store check was ever made for this shape and none is added | `fc_dispatch_bounded_execution_without_the_service_is_unchanged` (no store check, nothing authorized) |
@@ -104,7 +113,7 @@ Test names: `full_control_dispatch_tests` in `crates/orceld/src/`.
 1. **The deprecated route stays outside any lease where no service is installed.** By the task's rule (as slice 2 did
    for the desktop gate), behaviour without the service is unchanged: the shape relies on its SG-000036 input lease and
    per-action approval only, and it actuates nothing (section 2). It disappears with the deprecated store (slice 6 next
-   step 2).
+   step 2). Enabling clicks there is an open founder question (PR #903).
 2. **The approval is asked before the service gate.** As for every sibling shape, the per-action approval is consumed
    first and the service gate runs in the dispatch step, so with the service installed and no lease the person can
    approve a prompt that then refuses. This is the spec's order (`Authorize` checks the action's own approval) and
@@ -113,6 +122,14 @@ Test names: `full_control_dispatch_tests` in `crates/orceld/src/`.
    then the lease's host in its job) are tested behaviourally with the fake service and launcher; no unit test drives
    the native host (as slice 6's `require_for` wiring).
 4. Slice 6 residuals 1 to 4 and 6 stand unchanged.
+5. **PR #903, the point check and the pattern call are not atomic.** The host checks the element at the point and
+   then calls the pattern, so an application that swaps the element between the two can still receive the pattern
+   call on the approved element at its new place (never on another element: the pattern is called on the element found
+   by its runtime id). UIA offers no atomic hit-test-and-act.
+6. **PR #903, runtime ids can be reused within the bound application.** A UIA runtime id is unique only while its
+   element lives. An application that destroys the approved element and gives a new one the same id at the same point,
+   with the same control type, automation id and name, passes every check. The window binding (pid, start generation,
+   nonce) still confines this to the approved application's own window.
 
 ## 6. Not done; next steps
 
