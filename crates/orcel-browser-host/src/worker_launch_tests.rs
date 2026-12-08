@@ -678,6 +678,336 @@ fn a_confined_lifetime_holds_no_network_endpoint_but_loopback() {
     assert_profile_gone(report.profile_removed, &profile);
 }
 
+/// D-1 diagnostic arms: the production confined lifetime (worker, job,
+/// navigation), then the engine alone on the same argv and fixture page
+/// (no worker, no job), then the engine alone with the known UDP users of
+/// the engine also turned off.
+const D1_ARMS: [&str; 3] = ["confined", "standalone", "standalone-extra"];
+/// Engine features with known UDP use in the browser or network service:
+/// the built-in DNS client and its HTTPS-record and secure-DNS lookups,
+/// network prediction, and local discovery. Unknown names are ignored by
+/// the engine. Appended to the production list, as the engine reads only
+/// the last `--disable-features`.
+const D1_EXTRA_FEATURES: &str = "AsyncDns,UseDnsHttpsSvcb,DnsOverHttpsUpgrade,NetworkPrediction,PreconnectToSearch,LoadingPredictorUseOptimizationGuide,EnableMDNS,LocalNetworkAccessChecks,OptimizationHints,NetworkTimeServiceQuerying";
+/// Switches that turn off background and discovery networking.
+const D1_EXTRA_SWITCHES: [&str; 6] = [
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-domain-reliability",
+    "--disable-device-discovery-notifications",
+    "--dns-prefetch-disable",
+    "--no-pings",
+];
+
+/// A process's type (`--utility-sub-type=` or `--type=`) or image file
+/// name, read now; never other arguments (they hold the profile path).
+/// The flag says whether it is a typed helper.
+fn d1_kind(pid: u32) -> (String, bool) {
+    match crate::worker_process::inspect(pid) {
+        Ok(Some(process)) => {
+            let typed = process
+                .argv
+                .iter()
+                .any(|arg| arg.starts_with("--type=") || arg.starts_with("--utility-sub-type="));
+            (member_kind(&process), typed)
+        }
+        Ok(None) => ("exited".to_owned(), false),
+        Err(_) => ("unreadable".to_owned(), false),
+    }
+}
+
+/// Seconds from FILETIME `base` to FILETIME `at`, or `unknown`.
+fn d1_seconds(at: Option<i64>, base: Option<u64>) -> String {
+    match (at, base) {
+        (Some(at), Some(base)) => format!("{:.1}", (at as f64 - base as f64) / 1e7),
+        _ => "unknown".to_owned(),
+    }
+}
+
+/// D-1: poll `members()` every 250 ms for `idle`, and print a
+/// `D1-EVIDENCE` line for every non-loopback endpoint any of them holds:
+/// its first sighting in full (protocol, endpoints, holder pid and type
+/// when it was first seen and now, job membership and identity, the
+/// socket's creation time against its process and the engine, its owning
+/// module, seconds since launch), then how often it was seen. Every member
+/// that is not a typed helper (the worker, the browser, or another image)
+/// is named once, with its start against the engine's. Returns how many
+/// distinct endpoints were seen. Reports; never fails on a sighting.
+fn d1_scan(
+    arm: &str,
+    run: u32,
+    launched: Instant,
+    engine_started: Option<u64>,
+    idle: Duration,
+    job: Option<HANDLE>,
+    members: impl Fn() -> Vec<u32>,
+) -> usize {
+    let start = Instant::now();
+    let mut kinds = BTreeMap::<u32, String>::new();
+    let mut created = BTreeMap::<u32, Option<u64>>::new();
+    let mut seen = BTreeMap::<Endpoint, (u32, f64, f64)>::new();
+    let mut polls = 0u32;
+    while start.elapsed() < idle {
+        let pids = members();
+        for pid in &pids {
+            if kinds.contains_key(pid) {
+                continue;
+            }
+            let started = creation_time(*pid);
+            let (kind, typed) = d1_kind(*pid);
+            if !typed {
+                println!(
+                    "D1-EVIDENCE member run={run} arm={arm} pid={pid} image={kind} process_after_engine_s={} first_seen_after_launch_s={:.1}",
+                    d1_seconds(started.map(|time| time as i64), engine_started),
+                    launched.elapsed().as_secs_f64()
+                );
+            }
+            created.insert(*pid, started);
+            kinds.insert(*pid, kind);
+        }
+        let found = non_loopback_endpoints(&pids);
+        polls += 1;
+        if !found.is_empty() {
+            let at = launched.elapsed().as_secs_f64();
+            let modules = udp_owner_modules();
+            for endpoint in found {
+                let entry = seen.entry(endpoint.clone()).or_insert((0, at, at));
+                entry.0 += 1;
+                entry.2 = at;
+                if entry.0 > 1 {
+                    continue;
+                }
+                let recorded = created.get(&endpoint.pid).copied().flatten();
+                let membership = match job {
+                    Some(job) => holder_check(job, endpoint.pid, recorded),
+                    None => {
+                        let same = match (recorded, creation_time(endpoint.pid)) {
+                            (Some(before), Some(now)) => (before == now).to_string(),
+                            _ => "unreadable".to_owned(),
+                        };
+                        format!("no job (standalone tree), same process as recorded: {same}")
+                    }
+                };
+                let (socket_created, module) = if endpoint.kind == "udp" {
+                    match modules.get(&(endpoint.local, endpoint.pid)) {
+                        Some((socket_created, module)) => (Some(*socket_created), module.clone()),
+                        None => (None, "not-in-owner-module-table".to_owned()),
+                    }
+                } else {
+                    (None, "n/a".to_owned())
+                };
+                println!(
+                    "D1-EVIDENCE sighting run={run} arm={arm} proto={} local={} remote={} pid={} kind={} holder_now={} membership=\"{membership}\" socket_after_process_s={} socket_after_engine_s={} module={module} first_seen_after_launch_s={at:.1}",
+                    endpoint.kind,
+                    endpoint.local,
+                    endpoint.remote.map_or("-".to_owned(), |peer| peer.to_string()),
+                    endpoint.pid,
+                    kinds.get(&endpoint.pid).map_or("unknown", String::as_str),
+                    d1_kind(endpoint.pid).0,
+                    d1_seconds(socket_created, recorded),
+                    d1_seconds(socket_created, engine_started),
+                );
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    for (endpoint, (count, first, last)) in &seen {
+        println!(
+            "D1-EVIDENCE endpoint run={run} arm={arm} proto={} local={} remote={} pid={} polls={count}/{polls} first_s={first:.1} last_s={last:.1}",
+            endpoint.kind,
+            endpoint.local,
+            endpoint.remote.map_or("-".to_owned(), |peer| peer.to_string()),
+            endpoint.pid,
+        );
+    }
+    let types: BTreeSet<&str> = kinds.values().map(String::as_str).collect();
+    println!(
+        "D1-EVIDENCE run={run} arm={arm} idle_s={} polls={polls} processes={} types={types:?} endpoints={}",
+        idle.as_secs(),
+        kinds.len(),
+        seen.len()
+    );
+    seen.len()
+}
+
+/// D-1, arm `confined`: the production lifetime, as the endpoint test runs
+/// it: the window starts once the fixture page has loaded. A failed launch
+/// or navigation is reported, and the run counts as failed (`None`).
+fn d1_confined(fixture: &HttpsFixture, run: u32, idle: Duration) -> Option<usize> {
+    let profile = temp_profile("d1-confined");
+    let mut launch = spec(&profile, true);
+    launch.test_trusted_spki = Some(fixture.spki.clone());
+    let launched = Instant::now();
+    let mut worker = match launch_worker(&launch, &Policy(PolicyKeyState::Absent)) {
+        Ok(worker) => worker,
+        Err(error) => {
+            println!("D1-EVIDENCE failed run={run} arm=confined step=launch error={error:?}");
+            let _ = std::fs::remove_dir_all(&profile);
+            return None;
+        }
+    };
+    let engine_started = creation_time(worker.browser_pid());
+    let found = match worker.navigate("https://fixture.test/reports") {
+        Ok(_) => {
+            let job = worker.process.job_handle();
+            Some(d1_scan(
+                "confined",
+                run,
+                launched,
+                engine_started,
+                idle,
+                Some(job),
+                || {
+                    worker
+                        .job_processes()
+                        .map(|processes| processes.iter().map(|process| process.pid).collect())
+                        .unwrap_or_default()
+                },
+            ))
+        }
+        Err(error) => {
+            println!("D1-EVIDENCE failed run={run} arm=confined step=navigate error={error:?}");
+            None
+        }
+    };
+    let report = worker.shutdown();
+    if !report.job_empty || !report.profile_removed || profile.exists() {
+        println!(
+            "D1-EVIDENCE shutdown run={run} arm=confined job_empty={} profile_removed={} profile_exists={}",
+            report.job_empty,
+            report.profile_removed,
+            profile.exists()
+        );
+    }
+    found
+}
+
+/// An engine started outside any job: its whole process tree is ended when
+/// this guard drops, a panic included.
+struct EngineTree(std::process::Child);
+impl Drop for EngineTree {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &self.0.id().to_string(), "/T", "/F"])
+            .output();
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// D-1, arms `standalone` and `standalone-extra`: the engine on the
+/// production argv (no pipe, as nothing drives it) opening the fixture page
+/// itself, outside any job; with `extra`, the known UDP users are off too.
+/// A failed start is reported, and the run counts as failed (`None`).
+fn d1_standalone(fixture: &HttpsFixture, run: u32, idle: Duration, extra: bool) -> Option<usize> {
+    let arm = if extra { D1_ARMS[2] } else { D1_ARMS[1] };
+    let profile = temp_profile("d1-standalone");
+    let destinations =
+        [
+            AdmittedDestination::fixture("fixture.test", IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .expect("fixture destination"),
+        ];
+    let mut argv = crate::confinement::build_worker_argv(&profile, &destinations).expect("argv");
+    argv.retain(|arg| arg != "--remote-debugging-pipe");
+    // The initial page is the last argument.
+    argv.pop();
+    if extra {
+        for arg in argv.iter_mut() {
+            if arg.starts_with("--disable-features=") {
+                arg.push(',');
+                arg.push_str(D1_EXTRA_FEATURES);
+            }
+        }
+        argv.extend(D1_EXTRA_SWITCHES.iter().map(|switch| switch.to_string()));
+    }
+    argv.push(test_certificate_flag(&fixture.spki));
+    argv.push("https://fixture.test/reports".to_owned());
+    let launched = Instant::now();
+    let found = match std::process::Command::new(engine().path())
+        .args(&argv)
+        .spawn()
+    {
+        Ok(child) => {
+            let tree = EngineTree(child);
+            let root = tree.0.id();
+            let engine_started = creation_time(root);
+            let found = d1_scan(arm, run, launched, engine_started, idle, None, || {
+                descendants(root)
+            });
+            drop(tree);
+            Some(found)
+        }
+        Err(error) => {
+            println!("D1-EVIDENCE failed run={run} arm={arm} step=launch error={error}");
+            None
+        }
+    };
+    std::thread::sleep(Duration::from_secs(2));
+    let _ = std::fs::remove_dir_all(&profile);
+    found
+}
+
+#[test]
+#[ignore = "requires the built browser worker and Edge; run by npm run browser-launcher:native"]
+fn d1_repeated_lifetimes_report_every_non_loopback_endpoint() {
+    // D-1: one CI job saw a UDP endpoint on 0.0.0.0 held by a member of a
+    // confined lifetime's job, and no rerun saw it again. Off unless
+    // ORCEL_D1_DIAG_RUNS is set (a report-only CI step sets it): then it
+    // runs that many lifetimes, rotating the arms, and prints D1-EVIDENCE
+    // lines. It never fails on a sighting or a failed run; the endpoint
+    // test is the check.
+    let runs = match std::env::var("ORCEL_D1_DIAG_RUNS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+    {
+        Some(runs) if runs > 0 => runs.min(90),
+        _ => {
+            println!("D1-EVIDENCE skipped: ORCEL_D1_DIAG_RUNS is not set");
+            return;
+        }
+    };
+    // The endpoint test's window by default.
+    let idle = Duration::from_secs(
+        std::env::var("ORCEL_D1_DIAG_IDLE_SECONDS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(90)
+            .clamp(5, 90),
+    );
+    let _ = engine();
+    println!(
+        "D1-EVIDENCE config runs={runs} idle_s={} arms={D1_ARMS:?} extra_features={D1_EXTRA_FEATURES} extra_switches={D1_EXTRA_SWITCHES:?}",
+        idle.as_secs()
+    );
+    let fixture = HttpsFixture::start();
+    // Per arm: lifetimes, failed runs, lifetimes with an endpoint, endpoints.
+    let mut totals = BTreeMap::<&str, (u32, u32, u32, usize)>::new();
+    for run in 0..runs {
+        let arm = D1_ARMS[run as usize % D1_ARMS.len()];
+        let found = match arm {
+            "confined" => d1_confined(&fixture, run, idle),
+            "standalone" => d1_standalone(&fixture, run, idle, false),
+            _ => d1_standalone(&fixture, run, idle, true),
+        };
+        let total = totals.entry(arm).or_insert((0, 0, 0, 0));
+        total.0 += 1;
+        match found {
+            None => total.1 += 1,
+            Some(found) => {
+                if found > 0 {
+                    total.2 += 1;
+                }
+                total.3 += found;
+            }
+        }
+    }
+    for (arm, (lifetimes, failed, with_endpoint, endpoints)) in &totals {
+        println!(
+            "D1-EVIDENCE summary arm={arm} lifetimes={lifetimes} failed={failed} with_endpoint={with_endpoint} endpoints={endpoints}"
+        );
+    }
+}
+
 /// This host's own non-loopback IPv4 address, if it has one (a UDP
 /// "connect" sends nothing; it only selects the route).
 fn lan_address() -> Option<Ipv4Addr> {
@@ -783,6 +1113,54 @@ fn a_page_cannot_reach_the_lan_through_webrtc_fetch_or_sockets() {
     assert_profile_gone(report.profile_removed, &profile);
 }
 
+/// `root` and every process descended from it, by parent process id and
+/// creation time (a process snapshot; an engine started outside any job).
+fn descendants(root: u32) -> Vec<u32> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    // SAFETY: snapshot of all processes; closed below.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    let mut pairs = Vec::new();
+    // SAFETY: an all-zero PROCESSENTRY32W with dwSize set is valid input.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    // SAFETY: `snap` is a process snapshot; `entry` is writable.
+    let mut more = unsafe { Process32FirstW(snap, &mut entry) } != 0;
+    while more {
+        pairs.push((entry.th32ProcessID, entry.th32ParentProcessID));
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(snap, &mut entry) } != 0;
+    }
+    // SAFETY: `snap` was opened above and is closed exactly once.
+    unsafe { CloseHandle(snap) };
+    // A parent id names a process only if the child started at or after
+    // it: an exited parent's id can be reused by a later, unrelated
+    // process. A process whose start cannot be read is left out.
+    let mut tree = vec![root];
+    let mut started = BTreeMap::<u32, Option<u64>>::new();
+    started.insert(root, creation_time(root));
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for (pid, parent) in &pairs {
+            if !tree.contains(parent) || tree.contains(pid) {
+                continue;
+            }
+            let child = *started.entry(*pid).or_insert_with(|| creation_time(*pid));
+            let born = started.get(parent).copied().flatten();
+            if let (Some(child), Some(born)) = (child, born) {
+                if child >= born {
+                    tree.push(*pid);
+                    grew = true;
+                }
+            }
+        }
+    }
+    tree
+}
+
 #[test]
 #[ignore = "requires the built browser worker and Edge; run by npm run browser-launcher:native"]
 fn the_endpoint_scan_detects_an_unconfined_engine() {
@@ -791,39 +1169,6 @@ fn the_endpoint_scan_detects_an_unconfined_engine() {
     // reaches out (a Microsoft account, Cast devices on the LAN), it must
     // find the leak; ORCEL_SG108_EXPECT_LEAK=1 makes that a requirement.
     // Elsewhere the result is reported only.
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
-    fn descendants(root: u32) -> Vec<u32> {
-        // SAFETY: snapshot of all processes; closed below.
-        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-        let mut pairs = Vec::new();
-        // SAFETY: an all-zero PROCESSENTRY32W with dwSize set is valid input.
-        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        // SAFETY: `snap` is a process snapshot; `entry` is writable.
-        let mut more = unsafe { Process32FirstW(snap, &mut entry) } != 0;
-        while more {
-            pairs.push((entry.th32ProcessID, entry.th32ParentProcessID));
-            // SAFETY: as above.
-            more = unsafe { Process32NextW(snap, &mut entry) } != 0;
-        }
-        // SAFETY: `snap` was opened above and is closed exactly once.
-        unsafe { CloseHandle(snap) };
-        let mut tree = vec![root];
-        let mut grew = true;
-        while grew {
-            grew = false;
-            for (pid, parent) in &pairs {
-                if tree.contains(parent) && !tree.contains(pid) {
-                    tree.push(*pid);
-                    grew = true;
-                }
-            }
-        }
-        tree
-    }
     let profile = temp_profile("endpoints-control");
     let destinations =
         [
