@@ -131,3 +131,7 @@ status with that token instead of `GITHUB_TOKEN`. The ruleset's required check i
 `integration_id`. A workflow in a pull request branch cannot use the environment, so it cannot post as the App; only
 main's gate can. This needs the owner to create the App, store the key and edit the ruleset, and is not part of this
 change.
+
+**Update 2026-12-04:** designed and implemented as a check run (`checks: write`, published by the `publish` job alone)
+rather than a commit status; see `docs/governance/2026-12-04-review-authority-app.md` for the design, the founder steps
+and the switch-over order. Owner follow-up 2 above (`integration_id` 15368) is superseded by that note.
