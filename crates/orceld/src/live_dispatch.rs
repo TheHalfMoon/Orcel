@@ -2230,6 +2230,9 @@ mod full {
                     .worker
                     .full_access_status()
                     .unwrap_or(Value::Null);
+                // WPB-01a: the engine the session runs on, and any engine
+                // passed over for it; a fallback is never silent.
+                let engine = broker.peek(client, session)?.worker.engine_status();
                 let mut status = broker.status(client, session)?;
                 if let Value::Object(map) = &mut status {
                     map.insert("needs_you".into(), needs_you);
@@ -2238,6 +2241,7 @@ mod full {
                     // the agent comes from (`visible_window` or `none`).
                     map.insert("takeover_input".into(), json!(takeover_input));
                     map.insert("full_access".into(), lease);
+                    map.insert("engine".into(), engine);
                     // SG-000135 OB-05 (FA-J): the browser family's peak
                     // memory, from its job (read-only).
                     if let Some(Value::Object(measured)) = map.get_mut("measured") {

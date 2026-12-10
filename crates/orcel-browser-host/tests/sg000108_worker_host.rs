@@ -171,10 +171,21 @@ fn open(host: &mut LiveWorkerHost, fixture: &Fixture, profile_root: &Path) -> Op
         return None;
     }
     match reply {
-        WorkerHostReply::Opened { lifetime, pinned } => {
+        WorkerHostReply::Opened {
+            lifetime,
+            pinned,
+            engine,
+        } => {
             assert_eq!(lifetime.len(), 32, "a 128-bit lifetime nonce");
             assert!(lifetime.bytes().all(|b| b.is_ascii_hexdigit()));
             assert_eq!(pinned, "127.0.0.1");
+            // WPB-01a: the lifetime names the qualified engine it runs on.
+            let engine = engine.expect("the engine report");
+            assert!(
+                ["edge", "chromium"].contains(&engine.engine.as_str()),
+                "{engine:?}"
+            );
+            eprintln!("WPB01A-EVIDENCE lifetime engine: {engine:?}");
             Some(lifetime)
         }
         other => panic!("open refused: {other:?}"),
