@@ -67,6 +67,9 @@ actions, remote browser path, takeover or challenge detection.
 | OB-09 | Remote `browser_full` mapping for ChatGPT ([`OB09_REMOTE_BROWSER_FULL.md`](OB09_REMOTE_BROWSER_FULL.md)) | D |
 | OB-10 | BrowserOS human browser, packaging, consented import (later, on a Chromium-sized build volume) | A, B, K, Shadow 7 |
 
+The engines behind the broker (browser-harness and browser-use, agent-browser, Stagehand and Obscura), their state
+on main and their next slices are mapped in [`ORCEL_BROWSER_ENGINE_MAP.md`](ORCEL_BROWSER_ENGINE_MAP.md).
+
 Dependencies:
 
 - PR #794 (contracts) must merge before OB-01 and OB-08.
